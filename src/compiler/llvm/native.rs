@@ -184,6 +184,7 @@ fn native_libs(triple: &str) -> Vec<String> {
             "-luserenv",
             "-lws2_32",
             "-ldbghelp",
+            "-lsynchronization",
             "-lmingwex",
             "-lmsvcrt",
         ]
@@ -195,6 +196,7 @@ fn native_libs(triple: &str) -> Vec<String> {
             "-luserenv",
             "-lws2_32",
             "-ldbghelp",
+            "-lsynchronization",
         ]
     } else {
         &[
@@ -243,12 +245,18 @@ fn run_tool(mut cmd: Command, what: &str) -> Result<(), String> {
         .output()
         .map_err(|err| format!("failed to run {} ({}): {}", program, what, err))?;
     if !out.status.success() {
-        return Err(format!(
-            "{} failed ({}):\n{}",
-            program,
-            what,
-            String::from_utf8_lossy(&out.stderr).trim_end()
-        ));
+        // MSVC's link.exe reports unresolved symbols on stdout, and clang
+        // passes that through, so both streams are part of the error.
+        let mut msg = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr = stderr.trim_end();
+        if !stderr.is_empty() {
+            if !msg.is_empty() {
+                msg.push('\n');
+            }
+            msg.push_str(stderr);
+        }
+        return Err(format!("{} failed ({}):\n{}", program, what, msg));
     }
     Ok(())
 }
