@@ -1267,20 +1267,109 @@ impl<'a> FunctionEmitter<'a> {
                     body_bb,
                     exit_bb,
                 } => {
-                    // vars = base(state, ctrl); stop on nil, else ctrl = vars[0].
-                    let iter_fn = self.eval_place(&Place::local(*base));
-                    let st = self.eval_place(&Place::local(*state));
-                    let ct = self.eval_place(&Place::local(*ctrl));
+                    // Generated functions (tag 6) run directly as `base(state,
+                    // ctrl)` (and `print`, tag 7, prints); everything else —
+                    // direct table iteration (`for k, v in t`), `pairs(t)`,
+                    // `ipairs(t)` or a non-callable value — goes through
+                    // `__nyk_tfor_step`, matching the VM's `tfor_call`.
+                    let id = self.label_id();
+                    let lbl_fn = format!("tfor_fn_{}", id);
+                    let lbl_other = format!("tfor_oth_{}", id);
+                    let lbl_prt = format!("tfor_prt_{}", id);
+                    let lbl_rt = format!("tfor_rt_{}", id);
+                    let lbl_join = format!("tfor_join_{}", id);
+
+                    let base_ptr = self.slot_ptr(*base);
+                    let state_ptr = self.slot_ptr(*state);
+                    let ctrl_ptr = self.slot_ptr(*ctrl);
+                    let iter_fn = self.tmp();
+                    let _ = writeln!(self.out, "  {} = load %NykVal, ptr {}", iter_fn, base_ptr);
+                    let tag = self.tmp();
+                    let _ = writeln!(self.out, "  {} = extractvalue %NykVal {}, 0", tag, iter_fn);
+                    let is_fn = self.tmp();
+                    let _ = writeln!(self.out, "  {} = icmp eq i8 {}, 6", is_fn, tag);
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {}, label %{}, label %{}",
+                        is_fn, lbl_fn, lbl_other
+                    );
+
+                    // Direct closure call: `iter_fn(state, ctrl)`.
+                    let _ = writeln!(self.out, "{}:", lbl_fn);
+                    let st = self.tmp();
+                    let _ = writeln!(self.out, "  {} = load %NykVal, ptr {}", st, state_ptr);
+                    let ct = self.tmp();
+                    let _ = writeln!(self.out, "  {} = load %NykVal, ptr {}", ct, ctrl_ptr);
                     let argv = self.emit_argv(&[st, ct]);
-                    let n = self.emit_call(&iter_fn, &argv, "2");
+                    let raw_ptr = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = extractvalue %NykVal {}, 1",
+                        raw_ptr, iter_fn
+                    );
+                    let env = self.tmp();
+                    let _ = writeln!(self.out, "  {} = inttoptr i64 {} to ptr", env, raw_ptr);
+                    let fn_ptr = self.tmp();
+                    let _ = writeln!(self.out, "  {} = load ptr, ptr {}", fn_ptr, env);
+                    let fn_n = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = call i32 {}(ptr {}, ptr {}, i32 2)",
+                        fn_n, fn_ptr, env, argv
+                    );
+                    let _ = writeln!(self.out, "  br label %{}", lbl_join);
+
+                    // Non-closure: `print` (tag 7) or runtime `__nyk_tfor_step`.
+                    let _ = writeln!(self.out, "{}:", lbl_other);
+                    let is_prt = self.tmp();
+                    let _ = writeln!(self.out, "  {} = icmp eq i8 {}, 7", is_prt, tag);
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {}, label %{}, label %{}",
+                        is_prt, lbl_prt, lbl_rt
+                    );
+
+                    let _ = writeln!(self.out, "{}:", lbl_prt);
+                    let st_p = self.tmp();
+                    let _ = writeln!(self.out, "  {} = load %NykVal, ptr {}", st_p, state_ptr);
+                    let ct_p = self.tmp();
+                    let _ = writeln!(self.out, "  {} = load %NykVal, ptr {}", ct_p, ctrl_ptr);
+                    let argv_p = self.emit_argv(&[st_p, ct_p]);
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @__nyk_print_list(ptr {}, i32 2)",
+                        argv_p
+                    );
+                    let _ = writeln!(self.out, "  br label %{}", lbl_join);
+
+                    let _ = writeln!(self.out, "{}:", lbl_rt);
+                    let rt_n = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = call i32 @__nyk_tfor_step(ptr {}, ptr {}, ptr {}, i32 {})",
+                        rt_n,
+                        base_ptr,
+                        state_ptr,
+                        ctrl_ptr,
+                        vars.len()
+                    );
+                    let _ = writeln!(self.out, "  br label %{}", lbl_join);
+
+                    let _ = writeln!(self.out, "{}:", lbl_join);
+                    let n = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = phi i32 [ {}, %{} ], [ 0, %{} ], [ {}, %{} ]",
+                        n, fn_n, lbl_fn, lbl_prt, rt_n, lbl_rt
+                    );
                     let vals = self.read_results(&n, vars.len().max(1));
                     let first = vals[0].clone();
                     self.store_call_results(vars, &vals);
                     self.store_local(*ctrl, &first);
-                    let tag = self.tmp();
-                    let _ = writeln!(self.out, "  {} = extractvalue %NykVal {}, 0", tag, first);
+                    let ftag = self.tmp();
+                    let _ = writeln!(self.out, "  {} = extractvalue %NykVal {}, 0", ftag, first);
                     let is_nil = self.tmp();
-                    let _ = writeln!(self.out, "  {} = icmp eq i8 {}, 0", is_nil, tag);
+                    let _ = writeln!(self.out, "  {} = icmp eq i8 {}, 0", is_nil, ftag);
                     let _ = writeln!(
                         self.out,
                         "  br i1 {}, label %{}, label %{}",

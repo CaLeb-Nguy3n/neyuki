@@ -4,8 +4,11 @@
 //!
 //! The generated code keeps arithmetic, comparisons and `print` inline and
 //! calls the functions here for everything that needs the heap or global
-//! state. Globals, closures, tables, strings built by `..`, `#`, varargs,
-//! multiple return values, the `select` builtin and `require` of the modules
+//! state. Globals, closures, tables, table iteration (`next`, `pairs`,
+//! `ipairs` and `for k, v in t`), strings built by `..`, `#`, varargs,
+//! multiple return values, core builtins (`type`, `typeof`, `tostring`,
+//! `tonumber`, `int`, `float`, `assert`, `error`, `warn`, `select`,
+//! `rawequal`, `rawget`, `rawset`, `rawlen`) and `require` of the modules
 //! the program was built with work; `import_get` is a stub for now.
 //!
 //! # ABI
@@ -50,18 +53,19 @@
 //!
 //! A table (tag 5) points to a leaked [`Table`]: a growable array part for
 //! keys `1..=n` and a hash map for every other key, split and trimmed like
-//! the VM's so `#t`, nil keys, NaN keys and `t[1.0]` behave the same. Its
-//! address is its identity, so `==` stays pointer equality, and its
-//! elements are plain [`NykVal`]s, so it holds strings, functions and other
-//! tables alike. Tables are never freed yet, like strings and closures.
-//! Not supported: metatables, frozen tables, and indexing a string (reads
-//! nil).
+//! the VM's so `#t`, nil keys, NaN keys, `t[1.0]` and deterministic `next`
+//! iteration order behave the same. Its address is its identity, so `==`
+//! stays pointer equality, and its elements are plain [`NykVal`]s, so it
+//! holds strings, functions and other tables alike. Tables are never freed
+//! yet, like strings and closures. Not supported: metatables, frozen tables,
+//! and indexing a string (reads nil).
 //!
 //! `src/compiler/llvm/runtime.rs` in the `neyuki` crate declares the same
 //! signatures.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
@@ -99,6 +103,27 @@ impl NykVal {
         NykVal::new(TAG_INT, i)
     }
 
+    fn bool(b: bool) -> Self {
+        NykVal::new(TAG_BOOL, i64::from(b))
+    }
+
+    fn float(f: f64) -> Self {
+        NykVal::new(TAG_FLOAT, f.to_bits() as i64)
+    }
+
+    fn native(idx: usize) -> Self {
+        NykVal::new(TAG_NATIVE, idx as i64)
+    }
+
+    /// A string value backed by a static NUL-terminated C string.
+    fn static_str(s: &'static CStr) -> Self {
+        NykVal::new(TAG_STRING, s.as_ptr() as usize as i64)
+    }
+
+    fn is_truthy(self) -> bool {
+        self.tag != TAG_NIL && !(self.tag == TAG_BOOL && self.raw == 0)
+    }
+
     /// A string value owning a copy of `bytes`. Strings are NUL-terminated
     /// for the generated code and are never freed (there is no collector
     /// yet).
@@ -129,6 +154,29 @@ impl NykVal {
             TAG_STRING => "string",
             TAG_TABLE => "table",
             _ => "function",
+        }
+    }
+
+    fn type_cstr(&self) -> &'static CStr {
+        match self.tag {
+            TAG_NIL => c"nil",
+            TAG_BOOL => c"boolean",
+            TAG_INT | TAG_FLOAT => c"number",
+            TAG_STRING => c"string",
+            TAG_TABLE => c"table",
+            _ => c"function",
+        }
+    }
+
+    fn typeof_cstr(&self) -> &'static CStr {
+        match self.tag {
+            TAG_NIL => c"nil",
+            TAG_BOOL => c"boolean",
+            TAG_INT => c"bigint",
+            TAG_FLOAT => c"float",
+            TAG_STRING => c"string",
+            TAG_TABLE => c"table",
+            _ => c"function",
         }
     }
 }
@@ -208,8 +256,8 @@ pub unsafe extern "C" fn __nyk_global_get(out: *mut NykVal, name: *const c_char)
         .or_else(|| {
             NATIVES
                 .iter()
-                .position(|(native, _)| native.as_bytes() == name)
-                .map(|idx| NykVal::new(TAG_NATIVE, idx as i64))
+                .position(|entry| entry.global && entry.name.as_bytes() == name)
+                .map(NykVal::native)
         })
         .unwrap_or(NykVal::NIL);
     // SAFETY: guaranteed by the caller.
@@ -462,6 +510,10 @@ struct Table {
     array: Vec<NykVal>,
     /// `(key as the script gave it, value)`, never holding a nil value.
     hash: HashMap<Key, (NykVal, NykVal)>,
+    /// The array's length before trailing nils were last trimmed off, so
+    /// `next` can tell a key removed from the end of the array from a
+    /// removed hash key. Zero when nothing was trimmed.
+    array_peak: usize,
 }
 
 impl Table {
@@ -501,10 +553,15 @@ impl Table {
                 return Ok(());
             }
         }
+        let k = Key::of(key);
         if val.tag == TAG_NIL {
-            self.hash.remove(&Key::of(key));
+            self.hash.remove(&k);
         } else {
-            self.hash.insert(Key::of(key), (key, val));
+            // A new key inside the trimmed range would read as an array slot.
+            if matches!(k, Key::Int(i) if i >= 1 && i as u64 <= self.array_peak as u64) {
+                self.array_peak = 0;
+            }
+            self.hash.insert(k, (key, val));
         }
         Ok(())
     }
@@ -512,6 +569,7 @@ impl Table {
     /// Drops trailing nils off the array part, so `#t` shrinks with
     /// `t[#t] = nil`.
     fn trim(&mut self) {
+        self.array_peak = self.array_peak.max(self.array.len());
         while self.array.last().is_some_and(|v| v.tag == TAG_NIL) {
             self.array.pop();
         }
@@ -527,6 +585,122 @@ impl Table {
             }
         }
     }
+
+    /// The keys outside the array part, in the VM's deterministic iteration
+    /// order: numbers ascending, strings lexicographically, booleans, then
+    /// reference values by identity.
+    fn sorted_hash_keys(&self) -> Vec<NykVal> {
+        let mut keys: Vec<NykVal> = self.hash.values().map(|&(k, _)| k).collect();
+        keys.sort_by(|&a, &b| compare_keys(a, b));
+        keys
+    }
+
+    /// The entry after `key` in iteration order, matching the VM's
+    /// `table::next_entry`. `key` need not still be in the table.
+    fn next_entry(&self, key: NykVal) -> Result<Option<(NykVal, NykVal)>, &'static str> {
+        let array_start = match key.tag {
+            TAG_NIL => Some(0),
+            TAG_INT if key.raw >= 1 && (key.raw as u64) <= self.array.len() as u64 => {
+                Some(key.raw as usize)
+            }
+            TAG_INT
+                if key.raw >= 1
+                    && (key.raw as u64) <= self.array_peak as u64
+                    && !self.hash.contains_key(&Key::Int(key.raw)) =>
+            {
+                Some(self.array.len())
+            }
+            TAG_FLOAT if f64::from_bits(key.raw as u64).is_nan() => {
+                return Err("invalid key to 'next'");
+            }
+            _ => None,
+        };
+        if let Some(start) = array_start {
+            for (i, &v) in self.array.iter().enumerate().skip(start) {
+                if v.tag != TAG_NIL {
+                    return Ok(Some((NykVal::int((i + 1) as i64), v)));
+                }
+            }
+            if self.hash.is_empty() {
+                return Ok(None);
+            }
+        }
+        let after = if array_start.is_some() {
+            None
+        } else {
+            Some(key)
+        };
+        let mut best: Option<(NykVal, NykVal)> = None;
+        for &(k, v) in self.hash.values() {
+            if after.is_some_and(|a| compare_keys(k, a) != Ordering::Greater) {
+                continue;
+            }
+            if best.is_none_or(|(bk, _)| compare_keys(k, bk) == Ordering::Less) {
+                best = Some((k, v));
+            }
+        }
+        Ok(best)
+    }
+}
+
+/// Where a non-array key sorts (matching `src/vm/table.rs`): numbers first,
+/// then strings, booleans, and reference values by identity.
+fn key_rank(key: NykVal) -> u8 {
+    match key.tag {
+        TAG_INT | TAG_FLOAT => 0,
+        TAG_STRING => 1,
+        TAG_BOOL => 2,
+        _ => 3,
+    }
+}
+
+/// Exact comparison of a 64-bit integer and a non-NaN `f64`, without losing
+/// the low bits of large integers.
+fn cmp_int_float(i: i64, f: f64) -> Ordering {
+    if f.is_nan() {
+        return Ordering::Equal;
+    }
+    // `-2^63` is exact in `f64`; `+2^63` is exact in `f64` and strictly
+    // above `i64::MAX`.
+    if f < -9_223_372_036_854_775_808.0 {
+        return Ordering::Greater;
+    }
+    if f >= 9_223_372_036_854_775_808.0 {
+        return Ordering::Less;
+    }
+    let trunc = f.trunc() as i64;
+    match i.cmp(&trunc) {
+        Ordering::Equal => {
+            let frac = f - (trunc as f64);
+            if frac > 0.0 {
+                Ordering::Less
+            } else if frac < 0.0 {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        ord => ord,
+    }
+}
+
+fn compare_keys(a: NykVal, b: NykVal) -> Ordering {
+    key_rank(a)
+        .cmp(&key_rank(b))
+        .then_with(|| match (a.tag, b.tag) {
+            (TAG_INT, TAG_INT) => a.raw.cmp(&b.raw),
+            (TAG_FLOAT, TAG_FLOAT) => {
+                let fa = f64::from_bits(a.raw as u64);
+                let fb = f64::from_bits(b.raw as u64);
+                fa.partial_cmp(&fb).unwrap_or(Ordering::Equal)
+            }
+            (TAG_INT, TAG_FLOAT) => cmp_int_float(a.raw, f64::from_bits(b.raw as u64)),
+            (TAG_FLOAT, TAG_INT) => cmp_int_float(b.raw, f64::from_bits(a.raw as u64)).reverse(),
+            // SAFETY: string values come from the program.
+            (TAG_STRING, TAG_STRING) => unsafe { a.str_bytes().cmp(b.str_bytes()) },
+            (TAG_BOOL, TAG_BOOL) => (a.raw != 0).cmp(&(b.raw != 0)),
+            _ => (a.tag, a.raw as usize).cmp(&(b.tag, b.raw as usize)),
+        })
 }
 
 /// The index in an array part of `len` elements of key `key`, if it has one.
@@ -567,6 +741,7 @@ pub unsafe extern "C" fn __nyk_table_new(out: *mut NykVal, array_cap: u32, field
     let table = Box::new(Table {
         array: Vec::with_capacity(array_cap as usize),
         hash: HashMap::with_capacity(fields_cap as usize),
+        array_peak: 0,
     });
     let ptr = Box::into_raw(table);
     // SAFETY: guaranteed by the caller.
@@ -648,8 +823,8 @@ pub unsafe extern "C" fn __nyk_table_append(t_tag: u8, t_raw: i64, v_tag: u8, v_
 
 // ---- strings -----------------------------------------------------------------
 
-/// A value as text for `..`, numbers formatted like the generated `print`
-/// does (`%lld` and `%g`).
+/// A value as text for `..` and `tostring`, numbers formatted like the
+/// generated `print` does (`%lld` and `%g`).
 fn to_text(val: NykVal) -> Vec<u8> {
     match val.tag {
         TAG_NIL => b"nil".to_vec(),
@@ -666,6 +841,14 @@ fn to_text(val: NykVal) -> Vec<u8> {
         // constants and from strings this runtime allocated.
         TAG_STRING => unsafe { val.str_bytes() }.to_vec(),
         TAG_TABLE => b"table".to_vec(),
+        TAG_BUILTIN_PRINT => b"native function(print)".to_vec(),
+        TAG_NATIVE => {
+            let name = usize::try_from(val.raw)
+                .ok()
+                .and_then(|idx| NATIVES.get(idx))
+                .map_or("unknown", |entry| entry.name);
+            format!("native function({})", name).into_bytes()
+        }
         _ => b"function".to_vec(),
     }
 }
@@ -792,8 +975,485 @@ pub unsafe extern "C" fn __nyk_closure(
 /// A builtin of this runtime: its arguments in, all its results out.
 type Native = for<'a> fn(&'a [NykVal]) -> Cow<'a, [NykVal]>;
 
-/// The builtins this runtime provides, as `(global name, function)`.
-static NATIVES: &[(&str, Native)] = &[("select", native_select), ("require", native_require)];
+struct NativeEntry {
+    name: &'static str,
+    /// Whether `__nyk_global_get` exposes this function as a global.
+    global: bool,
+    func: Native,
+}
+
+const NATIVE_NEXT: usize = 0;
+const NATIVE_IPAIRS_STEP: usize = 1;
+
+/// The builtins this runtime provides. `NATIVE_NEXT` and `NATIVE_IPAIRS_STEP`
+/// stay at indices 0 and 1 so `pairs`, `ipairs` and `__nyk_tfor_step` can
+/// identify them directly.
+static NATIVES: &[NativeEntry] = &[
+    NativeEntry {
+        name: "next",
+        global: true,
+        func: native_next,
+    },
+    NativeEntry {
+        name: "ipairs iterator",
+        global: false,
+        func: native_ipairs_step,
+    },
+    NativeEntry {
+        name: "select",
+        global: true,
+        func: native_select,
+    },
+    NativeEntry {
+        name: "require",
+        global: true,
+        func: native_require,
+    },
+    NativeEntry {
+        name: "type",
+        global: true,
+        func: native_type,
+    },
+    NativeEntry {
+        name: "typeof",
+        global: true,
+        func: native_typeof,
+    },
+    NativeEntry {
+        name: "tostring",
+        global: true,
+        func: native_tostring,
+    },
+    NativeEntry {
+        name: "tonumber",
+        global: true,
+        func: native_tonumber,
+    },
+    NativeEntry {
+        name: "int",
+        global: true,
+        func: native_int,
+    },
+    NativeEntry {
+        name: "float",
+        global: true,
+        func: native_float,
+    },
+    NativeEntry {
+        name: "assert",
+        global: true,
+        func: native_assert,
+    },
+    NativeEntry {
+        name: "error",
+        global: true,
+        func: native_error,
+    },
+    NativeEntry {
+        name: "warn",
+        global: true,
+        func: native_warn,
+    },
+    NativeEntry {
+        name: "rawequal",
+        global: true,
+        func: native_rawequal,
+    },
+    NativeEntry {
+        name: "rawget",
+        global: true,
+        func: native_rawget,
+    },
+    NativeEntry {
+        name: "rawset",
+        global: true,
+        func: native_rawset,
+    },
+    NativeEntry {
+        name: "rawlen",
+        global: true,
+        func: native_rawlen,
+    },
+    NativeEntry {
+        name: "pairs",
+        global: true,
+        func: native_pairs,
+    },
+    NativeEntry {
+        name: "ipairs",
+        global: true,
+        func: native_ipairs,
+    },
+];
+
+/// `type(v)`: `"nil"`, `"boolean"`, `"number"`, `"string"`, `"table"` or
+/// `"function"`.
+fn native_type(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    let val = args.first().copied().unwrap_or(NykVal::NIL);
+    Cow::Owned(vec![NykVal::static_str(val.type_cstr())])
+}
+
+/// `typeof(v)`: like `type`, telling integers (`"bigint"`) apart from floats
+/// (`"float"`), matching the VM.
+fn native_typeof(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    let val = args.first().copied().unwrap_or(NykVal::NIL);
+    Cow::Owned(vec![NykVal::static_str(val.typeof_cstr())])
+}
+
+/// `tostring(v)`: converts a value to a string.
+fn native_tostring(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    let val = args.first().copied().unwrap_or(NykVal::NIL);
+    let out = match val.tag {
+        TAG_STRING => val,
+        TAG_NIL => NykVal::static_str(c"nil"),
+        TAG_BOOL => NykVal::static_str(if val.raw != 0 { c"true" } else { c"false" }),
+        TAG_TABLE => NykVal::static_str(c"table"),
+        TAG_FN => NykVal::static_str(c"function"),
+        TAG_BUILTIN_PRINT => NykVal::static_str(c"native function(print)"),
+        _ => NykVal::string(&to_text(val)),
+    };
+    Cow::Owned(vec![out])
+}
+
+/// Parses an integer in `radix` (2..=36), matching `BigInt::parse_bytes` on
+/// the VM (`_` separators allowed after the first digit, no surrounding
+/// whitespace), wrapping to 64 bits on overflow as this backend's integers do.
+fn parse_radix_i64(s: &str, radix: u32, allow_sign: bool) -> Option<i64> {
+    let bytes = s.as_bytes();
+    let (neg, digits) = if allow_sign {
+        match bytes.first() {
+            Some(b'-') => (true, &bytes[1..]),
+            Some(b'+') => (false, &bytes[1..]),
+            _ => (false, bytes),
+        }
+    } else {
+        (false, bytes)
+    };
+    if digits.is_empty() || digits[0] == b'_' {
+        return None;
+    }
+    let base = u64::from(radix);
+    let mut acc: u64 = 0;
+    let mut saw_digit = false;
+    for &b in digits {
+        if b == b'_' {
+            continue;
+        }
+        let d = (b as char).to_digit(radix)?;
+        acc = acc.wrapping_mul(base).wrapping_add(u64::from(d));
+        saw_digit = true;
+    }
+    if !saw_digit {
+        return None;
+    }
+    let val = acc as i64;
+    Some(if neg { val.wrapping_neg() } else { val })
+}
+
+/// `tonumber(v, base?)`: converts a string (or number) to a number, or nil.
+fn native_tonumber(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    const MAX_LEN: usize = 65_536;
+    let val = args.first().copied().unwrap_or(NykVal::NIL);
+
+    if let Some(&base_val) = args.get(1)
+        && base_val.tag != TAG_NIL
+    {
+        let base = match base_val.tag {
+            TAG_INT => base_val.raw,
+            TAG_FLOAT => f64::from_bits(base_val.raw as u64) as i64,
+            _ => fail("bad argument #2 to 'tonumber' (base out of range)"),
+        };
+        if !(2..=36).contains(&base) {
+            fail("bad argument #2 to 'tonumber' (base out of range)");
+        }
+        if val.tag != TAG_STRING {
+            return Cow::Owned(vec![NykVal::NIL]);
+        }
+        // SAFETY: string values come from the program.
+        let Ok(s) = std::str::from_utf8(unsafe { val.str_bytes() }) else {
+            return Cow::Owned(vec![NykVal::NIL]);
+        };
+        if s.len() > MAX_LEN {
+            return Cow::Owned(vec![NykVal::NIL]);
+        }
+        let s_trimmed = s.trim();
+        let (neg, s_digits) = if let Some(stripped) = s_trimmed.strip_prefix('-') {
+            (true, stripped.trim_start())
+        } else if let Some(stripped) = s_trimmed.strip_prefix('+') {
+            (false, stripped.trim_start())
+        } else {
+            (false, s_trimmed)
+        };
+        let s_digits = if base == 16 {
+            s_digits
+                .strip_prefix("0x")
+                .or_else(|| s_digits.strip_prefix("0X"))
+                .unwrap_or(s_digits)
+        } else {
+            s_digits
+        };
+        if s_digits.is_empty() {
+            return Cow::Owned(vec![NykVal::NIL]);
+        }
+        let out = match parse_radix_i64(s_digits, base as u32, true) {
+            Some(i) => NykVal::int(if neg { i.wrapping_neg() } else { i }),
+            None => NykVal::NIL,
+        };
+        return Cow::Owned(vec![out]);
+    }
+
+    let out = match val.tag {
+        TAG_INT | TAG_FLOAT => val,
+        TAG_STRING => {
+            // SAFETY: string values come from the program.
+            let Ok(s) = std::str::from_utf8(unsafe { val.str_bytes() }) else {
+                return Cow::Owned(vec![NykVal::NIL]);
+            };
+            if s.len() > MAX_LEN {
+                return Cow::Owned(vec![NykVal::NIL]);
+            }
+            let s_trimmed = s.trim();
+            let (neg, s_rest) = if let Some(stripped) = s_trimmed.strip_prefix('-') {
+                (true, stripped.trim_start())
+            } else if let Some(stripped) = s_trimmed.strip_prefix('+') {
+                (false, stripped.trim_start())
+            } else {
+                (false, s_trimmed)
+            };
+            if let Some(stripped_hex) = s_rest
+                .strip_prefix("0x")
+                .or_else(|| s_rest.strip_prefix("0X"))
+                && !stripped_hex.is_empty()
+                && let Some(i) = parse_radix_i64(stripped_hex, 16, true)
+            {
+                return Cow::Owned(vec![NykVal::int(if neg { i.wrapping_neg() } else { i })]);
+            }
+            if let Some(i) = parse_radix_i64(s_trimmed, 10, true) {
+                NykVal::int(i)
+            } else if let Ok(f) = s_trimmed.parse::<f64>() {
+                NykVal::float(f)
+            } else {
+                NykVal::NIL
+            }
+        }
+        _ => NykVal::NIL,
+    };
+    Cow::Owned(vec![out])
+}
+
+/// `int(v)`: truncates a float toward zero or parses a decimal integer string.
+fn native_int(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    const MAX_LEN: usize = 65_536;
+    let val = args.first().copied().unwrap_or(NykVal::NIL);
+    let out = match val.tag {
+        TAG_INT => val,
+        TAG_FLOAT => {
+            let f = f64::from_bits(val.raw as u64);
+            // Matches `BigInt::from_f64(f.trunc()).unwrap_or_default()` on the VM.
+            NykVal::int(if f.is_finite() { f.trunc() as i64 } else { 0 })
+        }
+        TAG_STRING => {
+            // SAFETY: string values come from the program.
+            let bytes = unsafe { val.str_bytes() };
+            if bytes.len() > MAX_LEN {
+                fail("integer string exceeds maximum length limit (65536 bytes)");
+            }
+            let Ok(s) = std::str::from_utf8(bytes) else {
+                fail("invalid integer string");
+            };
+            match parse_radix_i64(s, 10, true) {
+                Some(i) => NykVal::int(i),
+                None => fail("invalid integer string"),
+            }
+        }
+        _ => fail("int expects number or string"),
+    };
+    Cow::Owned(vec![out])
+}
+
+/// `float(v)`: converts a number or numeric string to a float.
+fn native_float(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    let val = args.first().copied().unwrap_or(NykVal::NIL);
+    let out = match val.tag {
+        TAG_FLOAT => val,
+        TAG_INT => NykVal::float(val.raw as f64),
+        TAG_STRING => {
+            // SAFETY: string values come from the program.
+            let Ok(s) = std::str::from_utf8(unsafe { val.str_bytes() }) else {
+                fail("invalid float string");
+            };
+            match s.parse::<f64>() {
+                Ok(f) => NykVal::float(f),
+                Err(_) => fail("invalid float string"),
+            }
+        }
+        _ => fail("float expects number or string"),
+    };
+    Cow::Owned(vec![out])
+}
+
+/// `assert(cond, msg?)`: raises `msg` (default `"assertion failed"`) when
+/// `cond` is falsy, otherwise returns `cond` (matching the VM).
+fn native_assert(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    let cond = args.first().copied().unwrap_or(NykVal::NIL);
+    if !cond.is_truthy() {
+        match args.get(1) {
+            Some(&msg) => fail(&String::from_utf8_lossy(&to_text(msg))),
+            None => fail("assertion failed"),
+        }
+    }
+    Cow::Owned(vec![cond])
+}
+
+/// `error(msg?)`: raises `msg` (default `"error"`).
+fn native_error(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    match args.first() {
+        Some(&msg) => fail(&String::from_utf8_lossy(&to_text(msg))),
+        None => fail("error"),
+    }
+}
+
+/// `warn(...)`: writes `warning: ` and its arguments to stderr.
+fn native_warn(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    // SAFETY: `fflush(NULL)` flushes stdout so output stays ordered with `print`.
+    unsafe { fflush(std::ptr::null_mut()) };
+    let mut line = b"warning: ".to_vec();
+    for &arg in args {
+        line.extend_from_slice(&to_text(arg));
+    }
+    eprintln!("{}", String::from_utf8_lossy(&line));
+    Cow::Borrowed(&[])
+}
+
+/// `rawequal(a, b)`: compares two values without metamethods or int/float
+/// coercion, matching the VM's `builtin_rawequal`.
+fn native_rawequal(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    let a = args.first().copied().unwrap_or(NykVal::NIL);
+    let b = args.get(1).copied().unwrap_or(NykVal::NIL);
+    let eq = a.tag == b.tag
+        && match a.tag {
+            TAG_NIL => true,
+            TAG_BOOL => (a.raw != 0) == (b.raw != 0),
+            TAG_INT => a.raw == b.raw,
+            TAG_FLOAT => f64::from_bits(a.raw as u64) == f64::from_bits(b.raw as u64),
+            // SAFETY: string values come from the program.
+            TAG_STRING => unsafe { a.str_bytes() == b.str_bytes() },
+            _ => a.raw == b.raw,
+        };
+    Cow::Owned(vec![NykVal::bool(eq)])
+}
+
+/// `rawget(t, k)`: reads `t[k]` without metamethods.
+fn native_rawget(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    let Some(&tbl) = args.first() else {
+        fail("rawget expects a table");
+    };
+    if tbl.tag != TAG_TABLE {
+        fail("rawget expects a table");
+    }
+    let key = args.get(1).copied().unwrap_or(NykVal::NIL);
+    // SAFETY: `tbl` is a table of this runtime.
+    let val = unsafe { &*(tbl.raw as usize as *const Table) }.get(key);
+    Cow::Owned(vec![val])
+}
+
+/// `rawset(t, k, v)`: writes `t[k] = v` without metamethods and returns `t`.
+fn native_rawset(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    let Some(&tbl) = args.first() else {
+        fail("rawset expects a table");
+    };
+    if tbl.tag != TAG_TABLE {
+        fail("rawset expects a table");
+    }
+    let key = args.get(1).copied().unwrap_or(NykVal::NIL);
+    let val = args.get(2).copied().unwrap_or(NykVal::NIL);
+    // SAFETY: `tbl` is a table of this runtime and no other borrow exists.
+    if let Err(msg) = unsafe { &mut *(tbl.raw as usize as *mut Table) }.set(key, val) {
+        fail(msg);
+    }
+    Cow::Owned(vec![tbl])
+}
+
+/// `rawlen(v)`: raw length of a table or string.
+fn native_rawlen(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    let Some(&val) = args.first() else {
+        fail("rawlen expects 1 argument");
+    };
+    let len = match val.tag {
+        // SAFETY: `val` is a table of this runtime.
+        TAG_TABLE => unsafe { &*(val.raw as usize as *const Table) }.array.len() as i64,
+        // SAFETY: string values come from the program.
+        TAG_STRING => unsafe { val.str_bytes() }.len() as i64,
+        _ => fail("rawlen expects table, string, or buffer"),
+    };
+    Cow::Owned(vec![NykVal::int(len)])
+}
+
+/// `next(t, key?)`: the entry after `key` in deterministic iteration order,
+/// or nil at the end.
+fn native_next(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    let Some(&tbl) = args.first() else {
+        fail("next expects a table");
+    };
+    if tbl.tag != TAG_TABLE {
+        fail("next expects a table");
+    }
+    let key = args.get(1).copied().unwrap_or(NykVal::NIL);
+    // SAFETY: `tbl` is a table of this runtime.
+    let table = unsafe { &*(tbl.raw as usize as *const Table) };
+    match table.next_entry(key) {
+        Ok(Some((k, v))) => Cow::Owned(vec![k, v]),
+        Ok(None) => Cow::Owned(vec![NykVal::NIL]),
+        Err(msg) => fail(msg),
+    }
+}
+
+/// `pairs(t)`: returns `next, t, nil`.
+fn native_pairs(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    let Some(&tbl) = args.first() else {
+        fail("pairs expects a table");
+    };
+    if tbl.tag != TAG_TABLE {
+        fail("pairs expects a table");
+    }
+    Cow::Owned(vec![NykVal::native(NATIVE_NEXT), tbl, NykVal::NIL])
+}
+
+/// Iterator step returned by `ipairs(t)`.
+fn native_ipairs_step(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    let tbl = args.first().copied().unwrap_or(NykVal::NIL);
+    let index = match args.get(1) {
+        Some(&v) if v.tag == TAG_INT => v.raw.wrapping_add(1),
+        _ => 1,
+    };
+    let val = if tbl.tag == TAG_STRING {
+        NykVal::NIL
+    } else {
+        // SAFETY: a table value comes from this runtime.
+        match unsafe { table_mut(tbl, false) } {
+            Ok(table) => table.get(NykVal::int(index)),
+            Err(msg) => fail(&msg),
+        }
+    };
+    if val.tag == TAG_NIL {
+        Cow::Owned(vec![NykVal::NIL])
+    } else {
+        Cow::Owned(vec![NykVal::int(index), val])
+    }
+}
+
+/// `ipairs(t)`: returns `ipairs_step, t, 0`.
+fn native_ipairs(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    let tbl = args.first().copied().unwrap_or(NykVal::NIL);
+    if tbl.tag != TAG_TABLE && tbl.tag != TAG_STRING {
+        fail(&format!("ipairs expects a table, got {}", tbl.type_name()));
+    }
+    Cow::Owned(vec![
+        NykVal::native(NATIVE_IPAIRS_STEP),
+        tbl,
+        NykVal::int(0),
+    ])
+}
 
 /// `select(n, ...)`: the remaining arguments from the `n`th on (counting
 /// from the end when negative), or `select("#", ...)`: how many there are.
@@ -865,19 +1525,145 @@ fn set_results(vals: &[NykVal]) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __nyk_call_dyn(tag: u8, raw: i64, argc: u32, argv: *const NykVal) -> u32 {
     let callee = NykVal::new(tag, raw);
-    let native = match tag {
+    let entry = match tag {
         TAG_NATIVE => usize::try_from(raw).ok().and_then(|idx| NATIVES.get(idx)),
         _ => None,
     };
-    let Some((_, native)) = native else {
+    let Some(entry) = entry else {
         fail(&format!(
             "attempted to call non-function ({})",
             callee.type_name()
         ));
     };
     // SAFETY: guaranteed by the caller.
-    let results = native(unsafe { args(argc, argv) });
+    let results = (entry.func)(unsafe { args(argc, argv) });
     set_results(&results)
+}
+
+/// One step of direct table iteration (`for k, v in t` or `for k, v in pairs(t)`),
+/// matching the VM's `table_for_step_into`: `*state` holds the progress (nil
+/// before the first step, an integer while walking the array part, then a
+/// snapshot table of the remaining hash keys reversed). Single-variable loops
+/// (`retc == 1`) receive values; two-or-more-variable loops receive `(k, v)`.
+///
+/// # Safety
+///
+/// `table_val` must be a table of this runtime, and `state` must be valid for
+/// reads and writes.
+unsafe fn table_for_step(table_val: NykVal, state: *mut NykVal, retc: u32) -> u32 {
+    let table_ptr = table_val.raw as usize as *const Table;
+    // SAFETY: guaranteed by the caller.
+    let cur_state = unsafe { *state };
+    let mut next_index = match cur_state.tag {
+        TAG_INT => cur_state.raw as usize,
+        TAG_TABLE => usize::MAX,
+        _ => 0,
+    };
+    // SAFETY: `table_ptr` is a live table and no mutable borrow exists yet.
+    let array_len = unsafe { &*table_ptr }.array.len();
+    while next_index < array_len {
+        // SAFETY: `next_index < array_len`.
+        let v = unsafe { &*table_ptr }.array[next_index];
+        next_index += 1;
+        if v.tag != TAG_NIL {
+            let idx_val = NykVal::int(next_index as i64);
+            // SAFETY: guaranteed by the caller.
+            unsafe { *state = idx_val };
+            return if retc > 1 {
+                set_results(&[idx_val, v])
+            } else {
+                set_results(&[v])
+            };
+        }
+    }
+    let snapshot_ptr = if cur_state.tag == TAG_TABLE {
+        cur_state.raw as usize as *mut Table
+    } else {
+        // SAFETY: `table_ptr` is a live table.
+        let table = unsafe { &*table_ptr };
+        if table.hash.is_empty() {
+            return 0;
+        }
+        let mut keys = table.sorted_hash_keys();
+        keys.reverse();
+        let snapshot = Box::into_raw(Box::new(Table {
+            array: keys,
+            hash: HashMap::new(),
+            array_peak: 0,
+        }));
+        // SAFETY: guaranteed by the caller.
+        unsafe { *state = NykVal::new(TAG_TABLE, snapshot as usize as i64) };
+        snapshot
+    };
+    loop {
+        // Pop in its own scope so no mutable borrow of `snapshot_ptr` overlaps
+        // the shared read of `table_ptr`.
+        let key = {
+            // SAFETY: `snapshot_ptr` is a table allocated by this function.
+            unsafe { &mut *snapshot_ptr }.array.pop()
+        };
+        let Some(key) = key else {
+            return 0;
+        };
+        // SAFETY: `table_ptr` is a live table and the borrow above has ended.
+        let value = unsafe { &*table_ptr }.get(key);
+        if value.tag != TAG_NIL {
+            return if retc > 1 {
+                set_results(&[key, value])
+            } else {
+                set_results(&[value])
+            };
+        }
+    }
+}
+
+/// One step of a generic `for` loop whose iterator is not a generated function
+/// (or `print`), matching the VM's `tfor_call`: iterates a table directly,
+/// rewrites `pairs(t)` (`next`, `t`, `nil`) to direct table iteration so
+/// single-variable and multi-variable loops match the VM, and falls back to
+/// `__nyk_call_dyn(base, [state, ctrl])` for everything else (such as `ipairs`
+/// or a non-callable value).
+///
+/// # Safety
+///
+/// `base`, `state` and `ctrl` must be valid for reads and writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __nyk_tfor_step(
+    base: *mut NykVal,
+    state: *mut NykVal,
+    ctrl: *mut NykVal,
+    retc: u32,
+) -> u32 {
+    // SAFETY: guaranteed by the caller.
+    let base_val = unsafe { *base };
+    // SAFETY: guaranteed by the caller.
+    let state_val = unsafe { *state };
+    // SAFETY: guaranteed by the caller.
+    let ctrl_val = unsafe { *ctrl };
+
+    if base_val.tag == TAG_TABLE {
+        // SAFETY: `base_val` is a table of this runtime and `state` is valid.
+        return unsafe { table_for_step(base_val, state, retc) };
+    }
+    if base_val.tag == TAG_NATIVE
+        && base_val.raw == NATIVE_NEXT as i64
+        && ctrl_val.tag == TAG_NIL
+        && state_val.tag == TAG_TABLE
+    {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            *base = state_val;
+            *state = NykVal::NIL;
+        }
+        // SAFETY: `state_val` is a table of this runtime and `state` is valid.
+        return unsafe { table_for_step(state_val, state, retc) };
+    }
+    if base_val.tag != TAG_NATIVE {
+        fail("attempt to call a non-function value");
+    }
+    let call_args = [state_val, ctrl_val];
+    // SAFETY: `call_args` holds 2 values.
+    unsafe { __nyk_call_dyn(base_val.tag, base_val.raw, 2, call_args.as_ptr()) }
 }
 
 #[cfg(test)]
@@ -1207,5 +1993,269 @@ mod table_tests {
             t.set(float(f64::NAN), NykVal::int(1)),
             Err("table index is NaN")
         );
+    }
+
+    #[test]
+    fn next_order_and_deletion_match_the_vm() {
+        let mut t = Table {
+            array: vec![NykVal::int(10), NykVal::int(20), NykVal::int(30)],
+            ..Default::default()
+        };
+        t.set(NykVal::string(b"y"), NykVal::int(4)).unwrap();
+        t.set(NykVal::string(b"x"), NykVal::int(3)).unwrap();
+        t.set(NykVal::bool(true), NykVal::string(b"t")).unwrap();
+        t.set(float(0.5), NykVal::string(b"h")).unwrap();
+        t.set(NykVal::int(-1), NykVal::string(b"n")).unwrap();
+        t.set(NykVal::int(100), NykVal::string(b"far")).unwrap();
+
+        let mut drained = Vec::new();
+        let mut key = NykVal::NIL;
+        while let Some((k, v)) = t.next_entry(key).unwrap() {
+            drained.push(format!(
+                "{}={}",
+                String::from_utf8_lossy(&to_text(k)),
+                String::from_utf8_lossy(&to_text(v))
+            ));
+            t.set(k, NykVal::NIL).unwrap();
+            key = k;
+        }
+        assert_eq!(
+            drained.join(" "),
+            "1=10 2=20 3=30 -1=n 0.5=h 100=far x=3 y=4 true=t"
+        );
+        assert_eq!(t.next_entry(NykVal::NIL).unwrap(), None);
+        assert_eq!(t.next_entry(float(f64::NAN)), Err("invalid key to 'next'"));
+
+        // Trimming the end of the array keeps moving into hash keys below it.
+        let mut tail = Table {
+            array: vec![NykVal::int(1), NykVal::int(2)],
+            ..Default::default()
+        };
+        tail.set(float(0.5), NykVal::string(b"h")).unwrap();
+        let mut k = NykVal::NIL;
+        let mut seen = Vec::new();
+        while let Some((nk, _)) = tail.next_entry(k).unwrap() {
+            seen.push(String::from_utf8_lossy(&to_text(nk)).into_owned());
+            tail.set(nk, NykVal::NIL).unwrap();
+            k = nk;
+        }
+        assert_eq!(seen, ["1", "2", "0.5"]);
+    }
+
+    #[test]
+    fn cmp_int_float_keeps_64_bit_precision() {
+        assert_eq!(
+            cmp_int_float(9_007_199_254_740_993, 9_007_199_254_740_992.0),
+            Ordering::Greater
+        );
+        assert_eq!(cmp_int_float(0, -0.5), Ordering::Greater);
+        assert_eq!(cmp_int_float(-1, -0.5), Ordering::Less);
+        assert_eq!(cmp_int_float(0, 0.5), Ordering::Less);
+        assert_eq!(
+            cmp_int_float(i64::MAX, 9_223_372_036_854_775_808.0),
+            Ordering::Less
+        );
+        assert_eq!(
+            cmp_int_float(i64::MIN, -9_223_372_036_854_775_808.0),
+            Ordering::Equal
+        );
+    }
+}
+
+#[cfg(test)]
+mod builtin_tests {
+    use super::*;
+
+    fn str_of(v: NykVal) -> &'static [u8] {
+        assert_eq!(v.tag, TAG_STRING);
+        // SAFETY: `v` is a string produced by this runtime.
+        unsafe { v.str_bytes() }
+    }
+
+    fn call_all(name: &str, args: &[NykVal]) -> Vec<NykVal> {
+        let cname = std::ffi::CString::new(name).unwrap();
+        let mut callee = NykVal::NIL;
+        // SAFETY: valid out-pointer, NUL-terminated name and `args`.
+        unsafe {
+            __nyk_global_get(&mut callee, cname.as_ptr());
+            let n = __nyk_call_dyn(callee.tag, callee.raw, args.len() as u32, args.as_ptr());
+            std::slice::from_raw_parts(__nyk_ret_buf(0), n as usize).to_vec()
+        }
+    }
+
+    fn call(name: &str, args: &[NykVal]) -> NykVal {
+        call_all(name, args).first().copied().unwrap_or(NykVal::NIL)
+    }
+
+    #[test]
+    fn native_indices_and_visibility_match() {
+        assert_eq!(NATIVES[NATIVE_NEXT].name, "next");
+        assert!(NATIVES[NATIVE_NEXT].global);
+        assert_eq!(NATIVES[NATIVE_IPAIRS_STEP].name, "ipairs iterator");
+        assert!(!NATIVES[NATIVE_IPAIRS_STEP].global);
+
+        let mut internal = NykVal::NIL;
+        // SAFETY: valid out-pointer and NUL-terminated string.
+        unsafe { __nyk_global_get(&mut internal, c"ipairs iterator".as_ptr()) };
+        assert_eq!(internal, NykVal::NIL);
+    }
+
+    #[test]
+    fn type_typeof_and_tostring() {
+        let mut tbl = NykVal::NIL;
+        // SAFETY: valid out-pointer.
+        unsafe { __nyk_table_new(&mut tbl, 0, 0) };
+        let print_val = NykVal::new(TAG_BUILTIN_PRINT, 0);
+        let next_val = NykVal::native(NATIVE_NEXT);
+
+        assert_eq!(str_of(call("type", &[])), b"nil");
+        assert_eq!(str_of(call("type", &[NykVal::bool(true)])), b"boolean");
+        assert_eq!(str_of(call("type", &[NykVal::int(1)])), b"number");
+        assert_eq!(str_of(call("type", &[NykVal::float(1.5)])), b"number");
+        assert_eq!(str_of(call("type", &[NykVal::string(b"a")])), b"string");
+        assert_eq!(str_of(call("type", &[tbl])), b"table");
+        assert_eq!(str_of(call("type", &[print_val])), b"function");
+        assert_eq!(str_of(call("type", &[next_val])), b"function");
+
+        assert_eq!(str_of(call("typeof", &[NykVal::int(1)])), b"bigint");
+        assert_eq!(str_of(call("typeof", &[NykVal::float(1.5)])), b"float");
+        assert_eq!(str_of(call("typeof", &[tbl])), b"table");
+
+        assert_eq!(str_of(call("tostring", &[])), b"nil");
+        assert_eq!(str_of(call("tostring", &[NykVal::bool(false)])), b"false");
+        assert_eq!(str_of(call("tostring", &[NykVal::int(-42)])), b"-42");
+        assert_eq!(str_of(call("tostring", &[NykVal::float(1.5)])), b"1.5");
+        assert_eq!(str_of(call("tostring", &[tbl])), b"table");
+        assert_eq!(
+            str_of(call("tostring", &[print_val])),
+            b"native function(print)"
+        );
+        assert_eq!(
+            str_of(call("tostring", &[next_val])),
+            b"native function(next)"
+        );
+    }
+
+    #[test]
+    fn tonumber_int_and_float() {
+        assert_eq!(
+            call("tonumber", &[NykVal::string(b" 42 ")]),
+            NykVal::int(42)
+        );
+        assert_eq!(
+            call("tonumber", &[NykVal::string(b"- 0xff")]),
+            NykVal::int(-255)
+        );
+        assert_eq!(
+            call("tonumber", &[NykVal::string(b"1_000")]),
+            NykVal::int(1000)
+        );
+        assert_eq!(
+            call("tonumber", &[NykVal::string(b"ff"), NykVal::int(16)]),
+            NykVal::int(255)
+        );
+        assert_eq!(
+            call("tonumber", &[NykVal::string(b"ff"), NykVal::float(16.9)]),
+            NykVal::int(255)
+        );
+        assert_eq!(
+            call("tonumber", &[NykVal::string(b"z"), NykVal::int(36)]),
+            NykVal::int(35)
+        );
+        assert_eq!(call("tonumber", &[NykVal::string(b"abc")]), NykVal::NIL);
+        assert_eq!(call("tonumber", &[NykVal::string(b"- 5")]), NykVal::NIL);
+        assert_eq!(call("tonumber", &[NykVal::string(b"0x_10")]), NykVal::NIL);
+        assert_eq!(call("tonumber", &[NykVal::bool(true)]), NykVal::NIL);
+        assert_eq!(
+            call("tonumber", &[NykVal::string(b"-9223372036854775808")]),
+            NykVal::int(i64::MIN)
+        );
+
+        assert_eq!(call("int", &[NykVal::float(3.9)]), NykVal::int(3));
+        assert_eq!(call("int", &[NykVal::float(-3.9)]), NykVal::int(-3));
+        assert_eq!(call("int", &[NykVal::float(f64::NAN)]), NykVal::int(0));
+        assert_eq!(call("int", &[NykVal::float(f64::INFINITY)]), NykVal::int(0));
+        assert_eq!(call("int", &[NykVal::string(b"+1_000")]), NykVal::int(1000));
+        assert_eq!(
+            call("int", &[NykVal::string(b"-9223372036854775808")]),
+            NykVal::int(i64::MIN)
+        );
+        assert_eq!(call("float", &[NykVal::int(5)]), NykVal::float(5.0));
+        assert_eq!(
+            call("float", &[NykVal::string(b"3.25")]),
+            NykVal::float(3.25)
+        );
+    }
+
+    #[test]
+    fn raw_access_rawequal_and_assert() {
+        let mut t = NykVal::NIL;
+        // SAFETY: valid out-pointer.
+        unsafe { __nyk_table_new(&mut t, 0, 0) };
+        assert_eq!(call("rawset", &[t, NykVal::int(1), NykVal::int(10)]), t);
+        assert_eq!(
+            call("rawset", &[t, NykVal::string(b"k"), NykVal::int(20)]),
+            t
+        );
+        assert_eq!(call("rawget", &[t, NykVal::int(1)]), NykVal::int(10));
+        assert_eq!(call("rawget", &[t, NykVal::float(1.0)]), NykVal::int(10));
+        assert_eq!(call("rawget", &[t, NykVal::string(b"k")]), NykVal::int(20));
+        assert_eq!(call("rawlen", &[t]), NykVal::int(1));
+        assert_eq!(call("rawlen", &[NykVal::string(b"hello")]), NykVal::int(5));
+
+        assert_eq!(
+            call("rawequal", &[NykVal::int(1), NykVal::float(1.0)]),
+            NykVal::bool(false)
+        );
+        assert_eq!(
+            call("rawequal", &[NykVal::float(0.0), NykVal::float(-0.0)]),
+            NykVal::bool(true)
+        );
+        assert_eq!(
+            call(
+                "rawequal",
+                &[NykVal::float(f64::NAN), NykVal::float(f64::NAN)]
+            ),
+            NykVal::bool(false)
+        );
+        assert_eq!(
+            call("rawequal", &[NykVal::string(b"a"), NykVal::string(b"a")]),
+            NykVal::bool(true)
+        );
+        assert_eq!(
+            call_all("assert", &[NykVal::int(7), NykVal::int(8)]),
+            [NykVal::int(7)]
+        );
+    }
+
+    #[test]
+    fn tfor_step_iterates_tables_pairs_and_ipairs() {
+        let mut t = NykVal::NIL;
+        // SAFETY: valid out-pointers and table created above.
+        unsafe {
+            __nyk_table_new(&mut t, 2, 1);
+            __nyk_table_append(t.tag, t.raw, TAG_INT, 10);
+            __nyk_table_append(t.tag, t.raw, TAG_INT, 20);
+            let k = NykVal::string(b"a");
+            __nyk_table_set(t.tag, t.raw, k.tag, k.raw, TAG_INT, 30);
+        }
+
+        // Single-variable loop via `pairs(t)` rewrites to table iteration and yields values.
+        let p = call_all("pairs", &[t]);
+        assert_eq!(p.len(), 3);
+        let (mut base, mut state, mut ctrl) = (p[0], p[1], p[2]);
+        let mut vals = Vec::new();
+        loop {
+            // SAFETY: pointers are valid local variables.
+            let n = unsafe { __nyk_tfor_step(&mut base, &mut state, &mut ctrl, 1) };
+            if n == 0 {
+                break;
+            }
+            // SAFETY: `n >= 1` results live in the return area.
+            let v = unsafe { *__nyk_ret_buf(0) };
+            vals.push(v);
+            ctrl = v;
+        }
+        assert_eq!(vals, [NykVal::int(10), NykVal::int(20), NykVal::int(30)]);
     }
 }

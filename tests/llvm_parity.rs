@@ -1690,3 +1690,345 @@ print(load(n))
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn type_typeof_and_tostring_match_the_vm() {
+    check_extern_case(
+        "type_typeof_tostring",
+        "\
+local t = {}
+local function f() end
+local ip = ipairs(t)
+print(type(), type(nil), type(true), type(1), type(1.5), type(\"s\"), type(t), type(f), type(print), type(next), type(ip))
+print(typeof(), typeof(nil), typeof(false), typeof(1), typeof(1.5), typeof(\"s\"), typeof(t), typeof(f), typeof(print), typeof(next), typeof(ip))
+print(tostring(), tostring(nil), tostring(true), tostring(false), tostring(0), tostring(-42), tostring(1.5), tostring(\"hi\"))
+print(tostring(t), tostring(print), tostring(next), tostring(pairs), tostring(ip))
+print(t)
+",
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
+fn tonumber_int_and_float_match_the_vm() {
+    check_extern_case(
+        "tonumber_int_float",
+        "\
+print(tonumber(), tonumber(nil), tonumber(true), tonumber({}))
+print(tonumber(123), tonumber(1.5), tonumber(\" 42 \"), tonumber(\"+42\"), tonumber(\"-42\"))
+print(tonumber(\"1_000\"), tonumber(\"1_000\", 10), tonumber(\"1_0\", 16))
+print(tonumber(\"0xff\"), tonumber(\"- 0xff\"), tonumber(\"  + 0Xff  \", 16), tonumber(\"ff\", 16.9))
+print(tonumber(\"101\", 2), tonumber(\"z\", 36), tonumber(\"Z\", 36), tonumber(\"0x10\", 16))
+print(tonumber(\"3.25\"), tonumber(\"1e3\"), tonumber(\"1e3\", 10), tonumber(\"inf\"), tonumber(\"-inf\"))
+print(tonumber(\"abc\"), tonumber(\"- 5\"), tonumber(\"0x_10\"), tonumber(\"_\", 10), tonumber(\"\", 10))
+print(tonumber(\"-9223372036854775808\"), int(\"-9223372036854775808\"))
+print(int(5), int(3.9), int(-3.9), int(0 / 0), int(1 / 0), int(\"42\"), int(\"+42\"), int(\"-42\"), int(\"1_000\"), int(\"1_\"))
+print(float(5), float(1.25), float(\"3.5\"), float(\"-0.25\"))
+print(typeof(tonumber(\"42\")), typeof(tonumber(\"3.5\")), typeof(int(3.9)), typeof(float(5)))
+",
+        Expect::SameAsVm,
+    );
+    check_extern_case(
+        "tonumber_bad_base_low",
+        "print(tonumber(\"ff\", 1))\n",
+        Expect::Error("bad argument #2 to 'tonumber' (base out of range)"),
+    );
+    check_extern_case(
+        "tonumber_bad_base_high",
+        "print(tonumber(\"ff\", 37))\n",
+        Expect::Error("bad argument #2 to 'tonumber' (base out of range)"),
+    );
+    check_extern_case(
+        "tonumber_bad_base_str",
+        "print(tonumber(\"ff\", \"x\"))\n",
+        Expect::Error("bad argument #2 to 'tonumber' (base out of range)"),
+    );
+    check_extern_case(
+        "int_spaces",
+        "print(int(\" 42 \"))\n",
+        Expect::Error("invalid integer string"),
+    );
+    check_extern_case(
+        "int_leading_underscore",
+        "print(int(\"_1\"))\n",
+        Expect::Error("invalid integer string"),
+    );
+    check_extern_case(
+        "int_hex",
+        "print(int(\"0x10\"))\n",
+        Expect::Error("invalid integer string"),
+    );
+    check_extern_case(
+        "int_table",
+        "print(int({}))\n",
+        Expect::Error("int expects number or string"),
+    );
+    check_extern_case(
+        "float_spaces",
+        "print(float(\" 3.5 \"))\n",
+        Expect::Error("invalid float string"),
+    );
+    check_extern_case(
+        "float_table",
+        "print(float({}))\n",
+        Expect::Error("float expects number or string"),
+    );
+}
+
+#[test]
+fn assert_error_and_warn_match_the_vm() {
+    check_extern_case(
+        "assert_ok",
+        "\
+print(assert(1, 2, 3))
+print(assert(\"yes\"), assert(true), assert(0))
+",
+        Expect::SameAsVm,
+    );
+    check_extern_case(
+        "assert_no_args",
+        "assert()\n",
+        Expect::Error("assertion failed"),
+    );
+    check_extern_case(
+        "assert_false_default",
+        "print(\"before\")\nassert(false)\n",
+        Expect::Error("assertion failed"),
+    );
+    check_extern_case(
+        "assert_false_msg",
+        "assert(false, \"boom\")\n",
+        Expect::Error("boom"),
+    );
+    check_extern_case(
+        "assert_false_nil",
+        "assert(false, nil)\n",
+        Expect::Error("nil"),
+    );
+    check_extern_case(
+        "assert_false_num",
+        "assert(false, 42)\n",
+        Expect::Error("42"),
+    );
+    check_extern_case("error_default", "error()\n", Expect::Error("error"));
+    check_extern_case(
+        "error_msg",
+        "print(\"before\")\nerror(\"bad input\")\n",
+        Expect::Error("bad input"),
+    );
+    check_extern_case("error_nil", "error(nil)\n", Expect::Error("nil"));
+
+    // Also verify `warn(...)` writes identical stderr to the VM.
+    let Some(opt) = llvm_tool("opt") else {
+        return;
+    };
+    let dir = scratch_dir("warn_stderr");
+    let script = dir.join("warn.nyk");
+    std::fs::write(
+        &script,
+        "print(\"out\")\nwarn(\"hello \", 42, \" \", true)\nwarn()\n",
+    )
+    .expect("write script");
+    let vm: Run = neyuki().arg(&script).output().expect("run vm").into();
+    let Some(native) = run_llvm(&dir, &script, &opt, Mode::Extern) else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    assert!(vm.success && native.success);
+    assert_eq!(vm.stdout, native.stdout);
+    assert_eq!(vm.stderr, native.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn raw_access_and_rawequal_match_the_vm() {
+    check_extern_case(
+        "raw_builtins",
+        "\
+local t = { 10, 20, a = \"x\" }
+local u = {}
+local function f() end
+local function g() end
+print(rawget(t, 1), rawget(t, 1.0), rawget(t, \"a\"), rawget(t, \"missing\"), rawget(t, nil), rawget(t, 0 / 0))
+local ret = rawset(t, \"b\", 99)
+print(ret == t, rawget(t, \"b\"), rawlen(t), rawlen(\"hello\"), rawlen(\"\"))
+rawset(t, 3, 30)
+print(rawlen(t), t[3])
+rawset(t, 3, nil)
+rawset(t, \"b\", nil)
+print(rawlen(t), rawget(t, \"b\"))
+local nan = 0 / 0
+print(rawequal(), rawequal(nil, nil), rawequal(true, true), rawequal(true, false))
+print(rawequal(1, 1), rawequal(1, 1.0), rawequal(1.5, 1.5), rawequal(0.0, -0.0), rawequal(nan, nan))
+print(rawequal(\"ab\", \"a\" .. \"b\"), rawequal(t, t), rawequal(t, u))
+print(rawequal(f, f), rawequal(f, g), rawequal(print, print), rawequal(next, next), rawequal(next, pairs))
+",
+        Expect::SameAsVm,
+    );
+    check_extern_case(
+        "rawget_non_table",
+        "print(rawget(1, \"a\"))\n",
+        Expect::Error("rawget expects a table"),
+    );
+    check_extern_case(
+        "rawset_non_table",
+        "rawset(1, \"a\", 2)\n",
+        Expect::Error("rawset expects a table"),
+    );
+    check_extern_case(
+        "rawset_nil_key",
+        "rawset({}, nil, 1)\n",
+        Expect::Error("table index is nil"),
+    );
+    check_extern_case(
+        "rawlen_no_args",
+        "print(rawlen())\n",
+        Expect::Error("rawlen expects 1 argument"),
+    );
+    check_extern_case(
+        "rawlen_number",
+        "print(rawlen(1))\n",
+        Expect::Error("rawlen expects table, string, or buffer"),
+    );
+}
+
+#[test]
+fn next_pairs_ipairs_and_direct_table_for_match_the_vm() {
+    check_extern_case(
+        "table_iteration",
+        "\
+local function show_for(t)
+  local out = \"\"
+  for k, v in t do
+    if out ~= \"\" then out = out .. \" \" end
+    out = out .. tostring(k) .. \"=\" .. tostring(v)
+  end
+  return out
+end
+
+local function show_pairs(t)
+  local out = \"\"
+  for k, v in pairs(t) do
+    if out ~= \"\" then out = out .. \" \" end
+    out = out .. tostring(k) .. \"=\" .. tostring(v)
+  end
+  return out
+end
+
+local function drain(t)
+  local out = \"\"
+  local k, v = next(t)
+  while k ~= nil do
+    if out ~= \"\" then out = out .. \" \" end
+    out = out .. tostring(k) .. \"=\" .. tostring(v)
+    t[k] = nil
+    k, v = next(t, k)
+  end
+  return out
+end
+
+local mixed = { 10, 20, y = 4, x = 3 }
+mixed[true] = \"t\"
+mixed[1.5] = \"f\"
+mixed[100] = \"far\"
+mixed[-2] = \"neg\"
+print(show_for(mixed))
+print(show_pairs(mixed))
+
+-- Single-variable loops see values (both direct and via pairs).
+local sum1 = 0
+for v in { 1, 2, 3, extra = 4 } do
+  sum1 = sum1 + v
+end
+local sum2 = 0
+for v in pairs({ 1, 2, 3, extra = 4 }) do
+  sum2 = sum2 + v
+end
+print(sum1, sum2)
+
+-- Empty table and table with holes.
+print(next({}), show_for({}), show_pairs({}))
+local holed = { 10, nil, 30, a = 1 }
+print(show_for(holed))
+
+-- Table keys preserve identity during iteration.
+local key = {}
+local by_table = {}
+by_table[key] = \"found\"
+local seen = nil
+for k, v in by_table do
+  seen = k
+  print(v)
+end
+print(seen == key)
+
+-- ipairs stops at the first nil, and 1-var ipairs receives indices.
+for i, v in ipairs({ \"a\", \"b\", nil, \"d\" }) do
+  print(i, v)
+end
+for i in ipairs({ 10, 20 }) do
+  print(\"idx\", i)
+end
+local sc = 0
+for i, v in ipairs(\"hi\") do
+  sc = sc + 1
+end
+print(\"ipairs_str\", sc)
+
+-- Removing the current key while walking with next.
+local everything = { 10, 20, 30, y = 4, x = 3 }
+everything[true] = \"t\"
+everything[0.5] = \"h\"
+everything[-1] = \"n\"
+everything[100] = \"far\"
+print(drain(everything), next(everything))
+
+-- Trimmed array tail next to a hash key below it in order.
+local tail = { 1, 2, 3 }
+tail[0.5] = \"h\"
+print(drain(tail))
+
+-- Removed far integer key next to a float before it in order.
+local far = { 1, 2 }
+far[0.5] = \"h\"
+far[10] = \"far\"
+far[20] = \"farther\"
+print(drain(far))
+
+-- Removing a key while iterating with `for k, v in pairs(t)`.
+local del = { a = 1, b = 2, c = 3, d = 4 }
+for k, v in pairs(del) do
+  if k == \"b\" then
+    del.c = nil
+  end
+  print(\"kept\", k, v)
+end
+",
+        Expect::SameAsVm,
+    );
+    check_extern_case(
+        "next_non_table",
+        "print(next(1))\n",
+        Expect::Error("next expects a table"),
+    );
+    check_extern_case(
+        "next_nan_key",
+        "print(next({}, 0 / 0))\n",
+        Expect::Error("invalid key to 'next'"),
+    );
+    check_extern_case(
+        "pairs_non_table",
+        "print(pairs(1))\n",
+        Expect::Error("pairs expects a table"),
+    );
+    check_extern_case(
+        "ipairs_non_table",
+        "print(ipairs(1))\n",
+        Expect::Error("ipairs expects a table, got number"),
+    );
+    check_extern_case(
+        "tfor_non_callable",
+        "for x in 123 do print(x) end\n",
+        Expect::Error("attempt to call a non-function value"),
+    );
+}

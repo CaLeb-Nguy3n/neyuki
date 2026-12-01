@@ -109,6 +109,7 @@ declare void @__nyk_len(ptr, i8 zeroext, i64)
 declare void @__nyk_closure(ptr, ptr, i32, ptr)
 declare ptr @__nyk_ret_buf(i32)
 declare i32 @__nyk_call_dyn(i8 zeroext, i64, i32, ptr)
+declare i32 @__nyk_tfor_step(ptr, ptr, ptr, i32)
 declare void @__nyk_module(ptr, ptr)
 
 "#;
@@ -237,7 +238,6 @@ s_fn:
   ret ptr @.str_function
 }
 
-@.str_table = private unnamed_addr constant [6 x i8] c"table\00"
 @.str_function = private unnamed_addr constant [9 x i8] c"function\00"
 
 define internal void @__nyk_concat(ptr %out, i8 zeroext %a_tag, i64 %a_raw, i8 zeroext %b_tag, i64 %b_raw) {
@@ -299,6 +299,12 @@ define internal void @__nyk_closure(ptr %out, ptr %fn_ptr, i32 %ncaps, ptr %caps
 ; Calling something that is not a generated function: no builtins here, so
 ; it does nothing and returns no results.
 define internal i32 @__nyk_call_dyn(i8 zeroext %tag, i64 %raw, i32 %argc, ptr %argv) {
+  ret i32 0
+}
+
+; One step of a generic `for` whose iterator is not a generated function:
+; no tables or builtins here, so the loop ends at once.
+define internal i32 @__nyk_tfor_step(ptr %base, ptr %state, ptr %ctrl, i32 %retc) {
   ret i32 0
 }
 
@@ -382,6 +388,7 @@ declare i64 @llvm.fptosi.sat.i64.f64(double)
 @.fmt_true = private unnamed_addr constant [5 x i8] c"true\00"
 @.fmt_false = private unnamed_addr constant [6 x i8] c"false\00"
 @.fmt_nil = private unnamed_addr constant [4 x i8] c"nil\00"
+@.str_table = private unnamed_addr constant [6 x i8] c"table\00"
 @.fmt_nl = private unnamed_addr constant [2 x i8] c"\0A\00"
 @.fmt_sp = private unnamed_addr constant [2 x i8] c"\09\00"
 
@@ -993,6 +1000,7 @@ define internal void @__nyk_print_one(%NykVal %v) {
     i8 2, label %p_int
     i8 3, label %p_float
     i8 4, label %p_str
+    i8 5, label %p_table
   ]
 p_nil:
   call i32 (ptr, ...) @printf(ptr @.fmt_nil)
@@ -1012,6 +1020,9 @@ p_float:
 p_str:
   %p = inttoptr i64 %raw to ptr
   call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr %p)
+  ret void
+p_table:
+  call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr @.str_table)
   ret void
 }
 
