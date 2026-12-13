@@ -10,7 +10,7 @@ If you are planning a larger change, please bring it up there or in an issue fir
 
 ## Building
 
-Besides a recent stable Rust toolchain you need:
+Besides a stable Rust toolchain (1.98 or newer, the `rust-version` in `Cargo.toml`) you need:
 
 - **Linux:** a C compiler (`gcc` or `clang`), `pkg-config` and the OpenSSL development headers (`build-essential pkg-config libssl-dev` on Debian/Ubuntu, `gcc pkgconf-pkg-config openssl-devel` on Fedora).
 - **macOS:** the Xcode Command Line Tools (`xcode-select --install`).

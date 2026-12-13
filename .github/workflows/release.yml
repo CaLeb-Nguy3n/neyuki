@@ -42,6 +42,8 @@ jobs:
       - name: Build
         # build.rs enables the threaded interpreter on the Linux and macOS
         # targets; the Windows ones keep the loop interpreter.
+        # `threaded` is a default feature now; naming it keeps the release
+        # build threaded even if the default changes again.
         run: cargo build --release --features threaded --target ${{ matrix.target }}
       - name: Package
         shell: bash

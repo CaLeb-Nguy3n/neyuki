@@ -2,6 +2,10 @@
 name = "neyuki"
 version = "0.14.0"
 edition = "2024"
+# The oldest toolchain CI checks (the `release-threaded` job runs the threaded
+# interpreter's tail-call checks on it). Set by `tiny_http_dh`, which needs
+# 1.98; our own code needs 1.88.
+rust-version = "1.98"
 description = "A small Lua-like scripting language implemented in Rust"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
@@ -27,11 +31,13 @@ name = "neyuki"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["threaded"]
 mimalloc = ["dep:mimalloc"]
-# Threaded tail-call interpreter. Only takes effect in optimized builds
-# without debug assertions on x86_64/aarch64 Linux and macOS (see build.rs);
-# elsewhere the loop interpreter runs.
+# Threaded tail-call interpreter, on by default so `cargo install` gets the
+# same interpreter as the release binaries. Only takes effect in optimized
+# builds without debug assertions on x86_64/aarch64 Linux and macOS (see
+# build.rs); elsewhere the loop interpreter runs. `--no-default-features`
+# turns it off.
 threaded = []
 
 [dependencies]

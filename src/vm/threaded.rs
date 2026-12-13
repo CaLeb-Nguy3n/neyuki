@@ -5739,6 +5739,28 @@ fn cold_call_slow(
     dtbl: DispatchTbl,
     raw: AlignedExec,
 ) -> u8 {
+    // `call_closure_inner` returns its `Result` through a stack slot. Doing
+    // that here would leave an escaped local behind, and older rustc (1.98)
+    // then compiles the dispatch below as a real call. The step returns two
+    // pointers, which come back in registers.
+    let (new_regs, new_pc) = cold_call_slow_step(vm, regs, pc, consts, raw);
+    // A closure call starts the callee at its first instruction and has set
+    // `vm.cur_consts` to its constants; any other call continues after this
+    // instruction with the same constants.
+    let new_consts = if new_pc == pc { consts } else { vm.cur_consts };
+    dispatch_step!(vm, new_regs, new_pc, new_consts, dtbl)
+}
+
+/// The work of `cold_call_slow`: returns the register window and pc to
+/// continue with, or `STEP_ERR`/`STEP_TRAP` as the window.
+#[inline(never)]
+fn cold_call_slow_step(
+    vm: &mut VM,
+    regs: *mut Value,
+    pc: *const Cell<AlignedExec>,
+    consts: *const Value,
+    raw: AlignedExec,
+) -> (*mut Value, *const Cell<AlignedExec>) {
     let inst = raw.0;
     let ExecInst::Call { callee, argc, retc } = inst else {
         unsafe { std::hint::unreachable_unchecked() }
@@ -5756,18 +5778,31 @@ fn cold_call_slow(
     }
     sync_frame_pc(vm, pc);
 
-    unsafe {
-        if (&*vm.stack.as_ptr().add(base + callee as usize)).is_closure() {
-            match call_closure_inner(vm, pc, consts, base, callee, actual_argc, retc) {
-                Ok((new_regs, new_pc, new_consts)) => {
-                    dispatch!(vm, new_regs, new_pc, new_consts, dtbl);
-                }
-                Err(e) => return fail_with(vm, pc, e),
+    if unsafe { &*vm.stack.as_ptr().add(base + callee as usize) }.is_closure() {
+        return match call_closure_inner(vm, pc, consts, base, callee, actual_argc, retc) {
+            Ok((new_regs, new_pc, new_consts)) => {
+                debug_assert_eq!(new_consts, vm.cur_consts);
+                (new_regs, new_pc)
             }
-        }
+            Err(e) => {
+                fail_with(vm, pc, e);
+                (STEP_ERR, pc)
+            }
+        };
     }
-    let ok = call_non_closure_ok(vm, base, callee, args_start, args_end, actual_argc, retc);
-    finish_non_closure_dispatch(vm, pc, consts, dtbl, base, ok)
+    if call_non_closure_ok(vm, base, callee, args_start, args_end, actual_argc, retc) {
+        if vm.trap {
+            sync_frame_pc(vm, pc);
+            vm.run_result = None;
+            return (STEP_TRAP, pc);
+        }
+        (unsafe { vm.stack.as_mut_ptr().add(base) }, pc)
+    } else {
+        if !vm.is_yielding {
+            sync_frame_pc(vm, pc);
+        }
+        (STEP_ERR, pc)
+    }
 }
 
 fn op_call(
@@ -5960,32 +5995,6 @@ fn call_non_closure_inner(
             "attempted to call non-function ({:?})",
             vm.stack[base + callee as usize]
         ))
-    }
-}
-
-fn finish_non_closure_dispatch(
-    vm: &mut VM,
-    pc: *const Cell<AlignedExec>,
-    consts: *const Value,
-    dtbl: DispatchTbl,
-    base: usize,
-    ok: bool,
-) -> u8 {
-    if ok {
-        if vm.trap {
-            sync_frame_pc(vm, pc);
-            vm.run_result = None;
-            return STATUS_OK;
-        }
-        unsafe {
-            let new_regs = vm.stack.as_mut_ptr().add(base);
-            dispatch!(vm, new_regs, pc, consts, dtbl);
-        }
-    } else {
-        if !vm.is_yielding {
-            sync_frame_pc(vm, pc);
-        }
-        STATUS_ERR
     }
 }
 

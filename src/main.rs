@@ -86,7 +86,8 @@ Commands:
   fuzz [target] [--seconds N]
                           Run the fuzzers' regression cases, or fuzz a
                           target (file, tree, vm, libs, memory, all)
-  help, version";
+  help, version [--verbose]
+                          --verbose also prints which interpreter runs";
 
 fn run_cli() {
     // An executable written by `neyuki build` runs its app, never the CLI.
@@ -128,6 +129,9 @@ fn run_cli() {
         println!("{}", USAGE);
     } else if matches!(action.as_str(), "version" | "--version" | "-V") {
         println!("neyuki {}", env!("CARGO_PKG_VERSION"));
+        if args[2..].iter().any(|a| a == "--verbose" || a == "-v") {
+            println!("interpreter: {}", vm::INTERPRETER);
+        }
     } else if action == "fmt" {
         if let Err(err) = fmt::run_cli(&args[2..]) {
             eprintln!("{}", err);

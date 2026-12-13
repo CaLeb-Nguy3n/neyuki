@@ -78,8 +78,12 @@ jobs:
   # stack grows per instruction. The disassembly check finds such a path
   # directly; the long loops catch it on macOS. build.rs leaves the threaded
   # interpreter off on Windows, so that leg runs the release loop interpreter.
+  # The feature is on by default, so these steps build without `--features`
+  # to check that a plain release build (what `cargo install` makes) gets it.
+  # `cargo install` uses whatever toolchain the user has, so an extra Linux
+  # leg runs the same checks on the oldest supported one (`rust-version`).
   release-threaded:
-    name: Release threaded interpreter
+    name: Release threaded interpreter (${{ matrix.os }}, ${{ matrix.toolchain }})
     runs-on: ${{ matrix.os }}
     env:
       # Keep symbols so the tail-call check can find each handler.
@@ -88,23 +92,47 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        toolchain: [stable]
+        include:
+          # Keep in step with `rust-version` in Cargo.toml.
+          - os: ubuntu-latest
+            toolchain: "1.98"
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
-          components: clippy
+          toolchain: ${{ matrix.toolchain }}
+          # rustfmt: the tests run `cargo fmt --check`. Runner images only ship it for stable.
+          components: clippy, rustfmt
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
       - name: Clippy (threaded)
-        run: cargo clippy --release --features threaded -- -D warnings
+        run: cargo clippy --release -- -D warnings
+      # With the feature off, build.rs never enables the threaded
+      # interpreter, so this lints the release loop interpreter on Linux and
+      # macOS the way an opt-out build compiles it.
+      - name: Clippy (no default features)
+        if: runner.os == 'Linux' && matrix.toolchain == 'stable'
+        run: cargo clippy --release --no-default-features -- -D warnings
       - name: Build
-        run: cargo build --release --features threaded
+        run: cargo build --release
+      # Fails if build.rs stopped enabling the threaded interpreter where it
+      # should (or started enabling it on Windows). On macOS, where the
+      # disassembly check does not run, this plus the long loops is what
+      # shows the tail calls work.
+      - name: Check interpreter
+        shell: bash
+        run: |
+          expected=threaded
+          if [ "$RUNNER_OS" = Windows ]; then expected=loop; fi
+          ./target/release/neyuki version --verbose
+          ./target/release/neyuki version --verbose | tr -d '\r' | grep -qx "interpreter: $expected"
       - name: Check handler tail calls
         if: runner.os == 'Linux'
         run: python3 .github/scripts/check_tail_calls.py target/release/neyuki src/vm/threaded.rs
       - name: Run tests
-        run: cargo test --release --features threaded
+        run: cargo test --release
       - name: Long loops
         shell: bash
         run: |
@@ -131,7 +159,10 @@ jobs:
           for i = 1, 2000000 do s = s + #m + -m end
           local k = 0
           for i = 1, 3000000 do k = (i // 4) + (i % 8) end
-          print(n, c, u, x, s, k)
+          local function id(...) return ... end
+          local a = 0
+          for i = 1, 3000000 do a = id(math.abs(-i)) end
+          print(n, c, u, x, s, k, a)
           NYK
           ./target/release/neyuki long_loops.nyk
 

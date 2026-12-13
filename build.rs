@@ -69,8 +69,9 @@ fn main() {
 
 /// Enables the threaded interpreter (`src/vm/threaded.rs`) only where its
 /// handler-to-handler tail calls are known to become jumps. Rust does not
-/// guarantee tail calls, so it stays behind the opt-in `threaded` feature and
-/// is further limited to optimized builds without debug assertions on 64-bit
+/// guarantee tail calls, so it stays behind the `threaded` feature (on by
+/// default, so `--no-default-features` turns it off) and is further limited
+/// to optimized builds without debug assertions on 64-bit
 /// x86 and ARM, where LLVM performs sibling-call optimisation. Windows is
 /// left out: the Win64 convention passes only four arguments in registers,
 /// and a handler hands the next one a new sixth argument on the stack, so

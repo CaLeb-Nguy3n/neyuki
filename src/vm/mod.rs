@@ -18,6 +18,16 @@ pub mod traceback;
 pub mod upvalue;
 pub mod value;
 
+/// Which bytecode interpreter this build runs when no hook, debugger or
+/// execution limit is active: `"threaded"` when build.rs enabled the
+/// tail-call interpreter, `"loop"` otherwise. `neyuki version --verbose`
+/// prints it, and CI checks it.
+pub const INTERPRETER: &str = if cfg!(neyuki_threaded) {
+    "threaded"
+} else {
+    "loop"
+};
+
 pub use limits::{ExecutionLimits, LimitViolation};
 pub use machine::VM;
 pub use permissions::{PermissionScope, Permissions};
