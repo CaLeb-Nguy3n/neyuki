@@ -5,7 +5,7 @@ use crate::bytecode::format::{
 };
 use crate::bytecode::instruction::Instruction;
 use crate::bytecode::proto::{Constant, Proto, UpvalueDesc};
-use crate::bytecode::verify::verify_proto;
+use crate::bytecode::verify::verify_root_proto;
 use num_bigint::{BigInt, Sign};
 
 /// The format version of bytecode written for an incompatible Neyuki, or
@@ -43,10 +43,29 @@ pub fn deserialize(bytes: &[u8]) -> Result<Proto, String> {
             header.checksum, actual_checksum
         ));
     }
-    let proto = read_proto(bytes, &mut cursor, 0, None, header.version)?;
+    let mut total_protos = 0usize;
+    let proto = read_proto(
+        bytes,
+        &mut cursor,
+        0,
+        None,
+        header.version,
+        &mut total_protos,
+    )?;
+    if cursor != bytes.len() {
+        return Err(format!(
+            "trailing bytes after bytecode payload ({} bytes)",
+            bytes.len() - cursor
+        ));
+    }
     // Verify bytecode integrity before allowing execution
-    verify_proto(&proto).map_err(|e| e.to_string())?;
+    verify_root_proto(&proto).map_err(|e| e.to_string())?;
     Ok(proto)
+}
+
+fn bounded_cap(bytes: &[u8], cursor: usize, declared: usize, min_entry_bytes: usize) -> usize {
+    let remaining = bytes.len().saturating_sub(cursor);
+    declared.min(remaining / min_entry_bytes.max(1))
 }
 
 fn read_u8(bytes: &[u8], cursor: &mut usize) -> Result<u8, String> {
@@ -59,7 +78,7 @@ fn read_u8(bytes: &[u8], cursor: &mut usize) -> Result<u8, String> {
 }
 
 fn read_u16(bytes: &[u8], cursor: &mut usize) -> Result<u16, String> {
-    if *cursor + 2 > bytes.len() {
+    if bytes.len().saturating_sub(*cursor) < 2 {
         return Err("unexpected end of bytecode".to_string());
     }
     let val = u16::from_le_bytes([bytes[*cursor], bytes[*cursor + 1]]);
@@ -68,7 +87,7 @@ fn read_u16(bytes: &[u8], cursor: &mut usize) -> Result<u16, String> {
 }
 
 fn read_i16(bytes: &[u8], cursor: &mut usize) -> Result<i16, String> {
-    if *cursor + 2 > bytes.len() {
+    if bytes.len().saturating_sub(*cursor) < 2 {
         return Err("unexpected end of bytecode".to_string());
     }
     let val = i16::from_le_bytes([bytes[*cursor], bytes[*cursor + 1]]);
@@ -77,7 +96,7 @@ fn read_i16(bytes: &[u8], cursor: &mut usize) -> Result<i16, String> {
 }
 
 fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, String> {
-    if *cursor + 4 > bytes.len() {
+    if bytes.len().saturating_sub(*cursor) < 4 {
         return Err("unexpected end of bytecode".to_string());
     }
     let val = u32::from_le_bytes([
@@ -91,7 +110,7 @@ fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, String> {
 }
 
 fn read_i32(bytes: &[u8], cursor: &mut usize) -> Result<i32, String> {
-    if *cursor + 4 > bytes.len() {
+    if bytes.len().saturating_sub(*cursor) < 4 {
         return Err("unexpected end of bytecode".to_string());
     }
     let val = i32::from_le_bytes([
@@ -105,7 +124,7 @@ fn read_i32(bytes: &[u8], cursor: &mut usize) -> Result<i32, String> {
 }
 
 fn read_f64(bytes: &[u8], cursor: &mut usize) -> Result<f64, String> {
-    if *cursor + 8 > bytes.len() {
+    if bytes.len().saturating_sub(*cursor) < 8 {
         return Err("unexpected end of bytecode".to_string());
     }
     let mut b = [0u8; 8];
@@ -116,7 +135,7 @@ fn read_f64(bytes: &[u8], cursor: &mut usize) -> Result<f64, String> {
 
 fn read_string(bytes: &[u8], cursor: &mut usize) -> Result<String, String> {
     let len = read_u32(bytes, cursor)? as usize;
-    if *cursor + len > bytes.len() {
+    if bytes.len().saturating_sub(*cursor) < len {
         return Err("unexpected end of bytecode in string".to_string());
     }
     let s = std::str::from_utf8(&bytes[*cursor..*cursor + len])
@@ -135,10 +154,18 @@ fn read_bigint(bytes: &[u8], cursor: &mut usize) -> Result<BigInt, String> {
         _ => return Err("invalid bigint sign".to_string()),
     };
     let len = read_u32(bytes, cursor)? as usize;
-    if *cursor + len > bytes.len() {
+    let max_bigint_bytes = (crate::vm::ops::MAX_INT_BITS as usize / 8) + 1;
+    if len > max_bigint_bytes {
+        return Err(format!(
+            "bigint constant too large: {} bytes (max {})",
+            len, max_bigint_bytes
+        ));
+    }
+    if bytes.len().saturating_sub(*cursor) < len {
         return Err("unexpected end of bytecode in bigint".to_string());
     }
     let b = BigInt::from_bytes_le(sign, &bytes[*cursor..*cursor + len]);
+    crate::vm::ops::check_int_bits(b.bits())?;
     *cursor += len;
     Ok(b)
 }
@@ -552,12 +579,21 @@ fn read_proto(
     depth: usize,
     parent_source: Option<std::rc::Rc<str>>,
     version: u8,
+    total_protos: &mut usize,
 ) -> Result<Proto, String> {
     const MAX_PROTO_DEPTH: usize = 64;
+    const MAX_TOTAL_PROTOS: usize = 16_384;
     if depth > MAX_PROTO_DEPTH {
         return Err(format!(
             "bytecode nested prototype depth limit ({}) exceeded",
             MAX_PROTO_DEPTH
+        ));
+    }
+    *total_protos += 1;
+    if *total_protos > MAX_TOTAL_PROTOS {
+        return Err(format!(
+            "bytecode total prototype limit ({}) exceeded",
+            MAX_TOTAL_PROTOS
         ));
     }
 
@@ -584,7 +620,7 @@ fn read_proto(
             num_constants
         ));
     }
-    let mut constants = Vec::with_capacity(num_constants);
+    let mut constants = Vec::with_capacity(bounded_cap(bytes, *cursor, num_constants, 1));
     for _ in 0..num_constants {
         constants.push(read_constant(bytes, cursor)?);
     }
@@ -596,7 +632,7 @@ fn read_proto(
             num_instructions
         ));
     }
-    let mut instructions = Vec::with_capacity(num_instructions);
+    let mut instructions = Vec::with_capacity(bounded_cap(bytes, *cursor, num_instructions, 2));
     for _ in 0..num_instructions {
         instructions.push(read_instruction(bytes, cursor, version)?);
     }
@@ -608,7 +644,7 @@ fn read_proto(
             num_protos
         ));
     }
-    let mut protos = Vec::with_capacity(num_protos);
+    let mut protos = Vec::with_capacity(bounded_cap(bytes, *cursor, num_protos, 16));
     for _ in 0..num_protos {
         protos.push(std::rc::Rc::new(read_proto(
             bytes,
@@ -616,6 +652,7 @@ fn read_proto(
             depth + 1,
             source.clone(),
             version,
+            total_protos,
         )?));
     }
 
@@ -626,8 +663,9 @@ fn read_proto(
             num_upvalues
         ));
     }
-    let mut upvalues = Vec::with_capacity(num_upvalues);
-    let mut upvalue_names = Vec::with_capacity(num_upvalues);
+    let upval_cap = bounded_cap(bytes, *cursor, num_upvalues, 6);
+    let mut upvalues = Vec::with_capacity(upval_cap);
+    let mut upvalue_names = Vec::with_capacity(upval_cap);
     for _ in 0..num_upvalues {
         let in_stack = read_u8(bytes, cursor)? != 0;
         let index = read_u8(bytes, cursor)?;
@@ -642,7 +680,7 @@ fn read_proto(
             num_lines
         ));
     }
-    let mut lines = Vec::with_capacity(num_lines);
+    let mut lines = Vec::with_capacity(bounded_cap(bytes, *cursor, num_lines, 4));
     for _ in 0..num_lines {
         lines.push(read_u32(bytes, cursor)?);
     }
@@ -654,7 +692,7 @@ fn read_proto(
             num_locals
         ));
     }
-    let mut local_names = Vec::with_capacity(num_locals);
+    let mut local_names = Vec::with_capacity(bounded_cap(bytes, *cursor, num_locals, 13));
     for _ in 0..num_locals {
         let name = read_string(bytes, cursor)?;
         let reg = read_u8(bytes, cursor)?;
@@ -787,5 +825,97 @@ mod tests {
         proto.num_params = 200;
         let err = deserialize(&serialize(&proto)).unwrap_err();
         assert!(err.contains("parameter count 200 exceeds"), "{}", err);
+    }
+
+    #[test]
+    fn test_root_upvalues_are_rejected() {
+        let mut proto = Proto::new(Some("root_upval".to_string()), 0, false);
+        proto.max_registers = 1;
+        proto.upvalues.push(UpvalueDesc {
+            in_stack: true,
+            index: 0,
+        });
+        proto.upvalue_names.push("x".to_string());
+        proto.emit(
+            Instruction::GetUpval {
+                dst: 0,
+                upval_idx: 0,
+            },
+            1,
+        );
+        proto.emit(Instruction::Return { base: 0, count: 1 }, 1);
+        let err = deserialize(&serialize(&proto)).unwrap_err();
+        assert!(
+            err.contains("root prototype cannot declare upvalues"),
+            "{}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_multret_oob_base_and_oob_import_site_are_rejected() {
+        let mut ret_proto = Proto::new(Some("bad_ret".to_string()), 0, false);
+        ret_proto.max_registers = 1;
+        ret_proto.emit(
+            Instruction::Return {
+                base: 255,
+                count: crate::bytecode::instruction::MULTRET,
+            },
+            1,
+        );
+        let err = deserialize(&serialize(&ret_proto)).unwrap_err();
+        assert!(err.contains("exceeds prototype max_registers"), "{}", err);
+
+        let mut list_proto = Proto::new(Some("bad_list".to_string()), 0, false);
+        list_proto.max_registers = 1;
+        list_proto.emit(
+            Instruction::SetList {
+                table: 0,
+                base: 255,
+                count: crate::bytecode::instruction::MULTRET,
+            },
+            1,
+        );
+        let err = deserialize(&serialize(&list_proto)).unwrap_err();
+        assert!(err.contains("exceeds prototype max_registers"), "{}", err);
+
+        let mut import_proto = Proto::new(Some("bad_import".to_string()), 0, false);
+        import_proto.max_registers = 1;
+        let k = import_proto.add_constant(Constant::String("math".to_string()));
+        import_proto.emit(
+            Instruction::GetImport {
+                dst: 0,
+                mod_k: k,
+                field_k: k,
+                site: 65535,
+            },
+            1,
+        );
+        import_proto.emit(Instruction::Return { base: 0, count: 1 }, 1);
+        let err = deserialize(&serialize(&import_proto)).unwrap_err();
+        assert!(err.contains("import cache site"), "{}", err);
+    }
+
+    #[test]
+    fn test_trailing_bytes_and_oversized_bigint_are_rejected() {
+        let mut proto = Proto::new(Some("ok".to_string()), 0, false);
+        proto.max_registers = 1;
+        proto.emit(Instruction::Return { base: 0, count: 0 }, 1);
+        let mut bytes = serialize(&proto);
+        bytes.push(0x42);
+        let crc = crate::bytecode::format::compute_crc32(&bytes[BytecodeHeader::HEADER_SIZE..]);
+        bytes[BytecodeHeader::HEADER_SIZE - 4..BytecodeHeader::HEADER_SIZE]
+            .copy_from_slice(&crc.to_le_bytes());
+        let err = deserialize(&bytes).unwrap_err();
+        assert!(err.contains("trailing bytes"), "{}", err);
+
+        let mut big_proto = Proto::new(Some("big".to_string()), 0, false);
+        big_proto.max_registers = 1;
+        big_proto.add_constant(Constant::Int(
+            BigInt::from(1u8) << (crate::vm::ops::MAX_INT_BITS as usize),
+        ));
+        big_proto.emit(Instruction::Return { base: 0, count: 0 }, 1);
+        let err = deserialize(&serialize(&big_proto)).unwrap_err();
+        assert!(err.contains("too large"), "{}", err);
     }
 }

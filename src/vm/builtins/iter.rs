@@ -42,15 +42,18 @@ pub fn builtin_pairs(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> 
 
 fn ipairs_step(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let table = args.first().cloned().unwrap_or(Value::NIL);
-    let index = match args.get(1).and_then(|v| v.as_int()) {
-        Some(i) => i + 1,
-        None => 1,
+    let next_idx = match args.get(1).and_then(|v| v.as_int()) {
+        Some(i) => match i.checked_add(1) {
+            Some(next) => Value::int(next),
+            None => Value::from_i128(i as i128 + 1),
+        },
+        None => Value::int(1),
     };
-    let value = vm.table_get(&table, &Value::int(index))?;
+    let value = vm.table_get(&table, &next_idx)?;
     if value.is_nil() {
         Ok(vec![Value::NIL])
     } else {
-        Ok(vec![Value::int(index), value])
+        Ok(vec![next_idx, value])
     }
 }
 
