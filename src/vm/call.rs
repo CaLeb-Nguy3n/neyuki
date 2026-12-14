@@ -21,6 +21,12 @@ impl VM {
 
     /// Like `execute_module`, sharing an already-compiled `Rc<Proto>`.
     pub fn execute_module_rc(&mut self, proto: Rc<Proto>) -> Result<Value, String> {
+        if !proto.upvalues.is_empty() {
+            return Err(format!(
+                "root prototype cannot declare upvalues ({})",
+                proto.upvalues.len()
+            ));
+        }
         let closure = Rc::new(VmClosure {
             proto,
             upvalues: Vec::new(),

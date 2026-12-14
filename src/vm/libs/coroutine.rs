@@ -248,6 +248,7 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
             }
             ValueView::Native(def) => {
                 let res = (def.func)(vm, resume_args);
+                vm.is_yielding = false;
                 co_rc.borrow_mut().status = "dead".to_string();
                 vm.co_states.remove(&co_id);
                 vm.close_upvalues(0);
@@ -263,7 +264,13 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
                         out.extend(vals);
                         Ok(out)
                     }
-                    Err(e) => Ok(vec![Value::FALSE, Value::string(e)]),
+                    Err(e) => {
+                        if vm.limits.is_tripped() {
+                            Err(vm.limits.tripped_error().unwrap_or(e))
+                        } else {
+                            Ok(vec![Value::FALSE, Value::string(e)])
+                        }
+                    }
                 };
             }
             _ => {

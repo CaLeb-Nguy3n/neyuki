@@ -216,7 +216,7 @@ impl ModuleLoader {
         {
             let p = crate::bytecode::deserialize(bytes)
                 .map_err(|e| format!("cannot load module '{}': {}", requested_name, e))?;
-            crate::bytecode::verify_proto(&p)
+            crate::bytecode::verify_root_proto(&p)
                 .map_err(|e| format!("bytecode verification failed: {}", e))?;
             p
         } else {

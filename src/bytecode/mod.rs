@@ -20,4 +20,4 @@ pub use instruction::Instruction;
 pub use parser::parse_assembly;
 pub use proto::{Constant, Proto, UpvalueDesc};
 pub use serialize::serialize;
-pub use verify::{BytecodeVerifyError, verify_proto};
+pub use verify::{BytecodeVerifyError, verify_proto, verify_root_proto};

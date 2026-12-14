@@ -193,13 +193,15 @@ fn active_locals(frame: &CallFrame) -> Vec<&LocalVarInfo> {
 fn debug_getlocal(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let n = count_arg(args, 1, "n", 1)?;
     if let Some(c) = args.first().and_then(Value::as_closure) {
+        if n < 1 {
+            return Ok(vec![Value::NIL]);
+        }
         let name = c
             .proto
             .local_names
             .iter()
             .filter(|info| info.from_pc == 0 && (info.reg as i64) < c.proto.num_params as i64)
-            .nth((n - 1).max(0) as usize)
-            .filter(|_| n >= 1)
+            .nth(n as usize - 1)
             .map(|info| Value::str(&info.name));
         return Ok(vec![name.unwrap_or(Value::NIL)]);
     }
@@ -208,7 +210,13 @@ fn debug_getlocal(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
         return Err("level out of range".to_string());
     };
     if n < 0 {
-        let index = (-n - 1) as usize;
+        let Some(index) = n
+            .checked_neg()
+            .and_then(|v| v.checked_sub(1))
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            return Ok(vec![Value::NIL]);
+        };
         return Ok(match frame.varargs().get(index) {
             Some(v) => vec![Value::str("(vararg)"), v.clone()],
             None => vec![Value::NIL],
@@ -236,7 +244,13 @@ fn debug_setlocal(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
         return Err("level out of range".to_string());
     };
     if n < 0 {
-        let index = (-n - 1) as usize;
+        let Some(index) = n
+            .checked_neg()
+            .and_then(|v| v.checked_sub(1))
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            return Ok(vec![Value::NIL]);
+        };
         let at = vm.frames.len() - level as usize;
         return Ok(match vm.frames[at].varargs_mut().get_mut(index) {
             Some(slot) => {
@@ -246,9 +260,9 @@ fn debug_setlocal(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
             None => vec![Value::NIL],
         });
     }
-    let target = active_locals(frame)
-        .get((n - 1).max(0) as usize)
-        .filter(|_| n >= 1)
+    let target = (n >= 1)
+        .then(|| active_locals(frame).get(n as usize - 1).copied())
+        .flatten()
         .map(|info| (info.name.clone(), frame.base + info.reg as usize));
     let Some((name, slot)) = target else {
         return Ok(vec![Value::NIL]);
@@ -327,6 +341,9 @@ fn debug_setmetatable(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String>
     let Some(t) = args.first().and_then(Value::as_table) else {
         return Err("setmetatable expects a table".to_string());
     };
+    if crate::vm::libs::json::is_null(&args[0]) {
+        return Err("cannot change metatable of json.null".to_string());
+    }
     let mt = match args.get(1) {
         None => None,
         Some(v) if v.is_nil() => None,
@@ -348,7 +365,7 @@ fn debug_setmetatable(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String>
     } else {
         vm.gc.unpin_table(&t_rc);
     }
-    if crate::vm::gc::table_weak_values(&t_rc) {
+    if crate::vm::gc::table_is_weak(&t_rc) {
         vm.gc.has_weak_tables = true;
     }
     Ok(vec![args[0].clone()])

@@ -545,7 +545,7 @@ fn check_entry(project: &Project) -> Result<(), String> {
         fs::read(&path).map_err(|err| format!("cannot read {}: {}", path.display(), err))?;
     if bytes.starts_with(crate::bytecode::MAGIC) {
         let proto = crate::bytecode::deserialize(&bytes)?;
-        return crate::bytecode::verify_proto(&proto)
+        return crate::bytecode::verify_root_proto(&proto)
             .map_err(|err| format!("{}: bytecode verification failed: {}", path.display(), err));
     }
     let source =

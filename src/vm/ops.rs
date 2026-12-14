@@ -679,8 +679,20 @@ pub fn eval_mod(a: &Value, b: &Value) -> Result<Value, String> {
 pub fn eval_pow(a: &Value, b: &Value) -> Result<Value, String> {
     if let (ValueView::Int(ia), ValueView::Int(ib)) = (a.view(), b.view())
         && ib >= 0
-        && let Ok(exp) = u32::try_from(ib)
     {
+        if ia == 0 || ia == 1 || ia == -1 {
+            return Ok(Value::small_int(if ia == 0 {
+                if ib == 0 { 1 } else { 0 }
+            } else if ia == -1 && (ib & 1 != 0) {
+                -1
+            } else {
+                1
+            }));
+        }
+        let Ok(exp) = u32::try_from(ib) else {
+            check_int_bits(u64::MAX)?;
+            unreachable!();
+        };
         return Ok(match ia.checked_pow(exp) {
             Some(r) => Value::int(r),
             None => {
@@ -1058,31 +1070,100 @@ pub fn eval_unm(a: &Value) -> Result<Value, String> {
     }
 }
 
+/// Exact comparison between an `i64` and an `f64`, obeying strict trichotomy
+/// with `Value::eq` even above 2^53 and at +/-inf.
+#[inline]
+fn int_cmp_float(i: i64, f: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if f.is_nan() {
+        return None;
+    }
+    if f.is_infinite() {
+        return Some(if f.is_sign_positive() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    if f < -9_223_372_036_854_775_808.0 {
+        return Some(Ordering::Greater);
+    }
+    if f >= 9_223_372_036_854_775_808.0 {
+        return Some(Ordering::Less);
+    }
+    let fi = f.trunc() as i64;
+    match i.cmp(&fi) {
+        Ordering::Equal => {
+            let frac = f.fract();
+            if frac > 0.0 {
+                Some(Ordering::Less)
+            } else if frac < 0.0 {
+                Some(Ordering::Greater)
+            } else {
+                Some(Ordering::Equal)
+            }
+        }
+        other => Some(other),
+    }
+}
+
+/// Exact comparison between a `BigInt` and an `f64`, avoiding f64 overflow to inf.
+#[inline]
+fn bigint_cmp_float(b: &BigInt, f: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if f.is_nan() {
+        return None;
+    }
+    if f.is_infinite() {
+        return Some(if f.is_sign_positive() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    let fb = BigInt::from_f64(f.trunc())?;
+    match b.cmp(&fb) {
+        Ordering::Equal => {
+            let frac = f.fract();
+            if frac > 0.0 {
+                Some(Ordering::Less)
+            } else if frac < 0.0 {
+                Some(Ordering::Greater)
+            } else {
+                Some(Ordering::Equal)
+            }
+        }
+        other => Some(other),
+    }
+}
+
 /// Orders two numbers, or `None` when a NaN makes them unordered. An
 /// out-of-range `BigInt` compares against an `Int` by its sign alone, so no
 /// digits are touched on that path either.
 #[inline]
 fn num_cmp(a: &Value, b: &Value) -> Result<Option<std::cmp::Ordering>, String> {
     use std::cmp::Ordering;
-    Ok(Some(match (a.view(), b.view()) {
-        (ValueView::Int(x), ValueView::Int(y)) => x.cmp(&y),
-        (ValueView::Int(_), ValueView::BigInt(y)) => {
-            if y.is_negative() {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            }
+    Ok(match (a.view(), b.view()) {
+        (ValueView::Int(x), ValueView::Int(y)) => Some(x.cmp(&y)),
+        (ValueView::Int(_), ValueView::BigInt(y)) => Some(if y.is_negative() {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        }),
+        (ValueView::BigInt(x), ValueView::Int(_)) => Some(if x.is_negative() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }),
+        (ValueView::BigInt(x), ValueView::BigInt(y)) => Some(x.cmp(y)),
+        (ValueView::Int(x), ValueView::Float(y)) => int_cmp_float(x, y),
+        (ValueView::Float(x), ValueView::Int(y)) => int_cmp_float(y, x).map(Ordering::reverse),
+        (ValueView::BigInt(x), ValueView::Float(y)) => bigint_cmp_float(x, y),
+        (ValueView::Float(x), ValueView::BigInt(y)) => {
+            bigint_cmp_float(y, x).map(Ordering::reverse)
         }
-        (ValueView::BigInt(x), ValueView::Int(_)) => {
-            if x.is_negative() {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            }
-        }
-        (ValueView::BigInt(x), ValueView::BigInt(y)) => x.cmp(y),
-        _ => return Ok(to_f64(a)?.partial_cmp(&to_f64(b)?)),
-    }))
+        _ => to_f64(a)?.partial_cmp(&to_f64(b)?),
+    })
 }
 
 macro_rules! compare_op {

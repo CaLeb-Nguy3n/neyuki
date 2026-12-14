@@ -2,7 +2,7 @@
 //! pcall, require and friends.
 
 use num_bigint::BigInt;
-use num_traits::{FromPrimitive, ToPrimitive};
+use num_traits::{FromPrimitive, Signed, ToPrimitive};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -259,6 +259,14 @@ pub fn builtin_float(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String>
     match val.view() {
         ValueView::Float(f) => Ok(vec![Value::float(f)]),
         ValueView::Int(i) => Ok(vec![Value::float(i.to_f64().unwrap_or(0.0))]),
+        ValueView::BigInt(b) => {
+            let f = b.to_f64().unwrap_or(if b.is_negative() {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            });
+            Ok(vec![Value::float(f)])
+        }
         ValueView::String(s) => {
             let f = s
                 .parse::<f64>()
@@ -389,7 +397,7 @@ fn load_bundled_module(vm: &mut VM, name: &str) -> Result<Option<Value>, String>
             crate::compiler::Options::UNCHECKED,
         )
         .map_err(|err| format!("error in module '{}': {}", name, err))?;
-        crate::bytecode::verify_proto(&compiled).map_err(|e| e.to_string())?;
+        crate::bytecode::verify_root_proto(&compiled).map_err(|e| e.to_string())?;
         compiled.mark_verified();
         compiled.warm_values();
         let isolated = compiled.clone_isolated();

@@ -401,6 +401,13 @@ pub(crate) fn run_fast_threaded(vm: &mut VM, target_depth: usize) -> Result<Opti
         crate::bytecode::verify_proto(&closure.proto).map_err(|e| e.to_string())?;
         closure.proto.mark_verified();
     }
+    if closure.upvalues.len() < closure.proto.upvalues.len() {
+        return Err(format!(
+            "closure has {} upvalues, prototype expects {}",
+            closure.upvalues.len(),
+            closure.proto.upvalues.len()
+        ));
+    }
     let window_end = base + closure.proto.max_registers as usize;
     if vm.stack.len() < window_end {
         vm.stack.resize(window_end, Value::NIL);
@@ -1033,18 +1040,16 @@ fn cold_get_table(
         }
     };
     match res {
-        Ok(val) => {
+        Ok(val) => unsafe {
+            let new_regs = vm.stack.as_mut_ptr().add(base);
+            set_slot_val(new_regs.add(dst as usize), val);
             if vm.trap {
                 sync_frame_pc(vm, pc);
                 vm.run_result = None;
                 return STATUS_OK;
             }
-            unsafe {
-                let new_regs = vm.stack.as_mut_ptr().add(base);
-                set_slot_val(new_regs.add(dst as usize), val);
-                dispatch!(vm, new_regs, pc, consts, dtbl);
-            }
-        }
+            dispatch!(vm, new_regs, pc, consts, dtbl);
+        },
         Err(e) => fail_with(vm, pc, e),
     }
 }
@@ -1180,18 +1185,16 @@ fn cold_get_table_k(
         }
     };
     match res {
-        Ok(val) => {
+        Ok(val) => unsafe {
+            let new_regs = vm.stack.as_mut_ptr().add(base);
+            set_slot_val(new_regs.add(dst as usize), val);
             if vm.trap {
                 sync_frame_pc(vm, pc);
                 vm.run_result = None;
                 return STATUS_OK;
             }
-            unsafe {
-                let new_regs = vm.stack.as_mut_ptr().add(base);
-                set_slot_val(new_regs.add(dst as usize), val);
-                dispatch!(vm, new_regs, pc, consts, dtbl);
-            }
-        }
+            dispatch!(vm, new_regs, pc, consts, dtbl);
+        },
         Err(e) => fail_with(vm, pc, e),
     }
 }
@@ -1209,7 +1212,7 @@ unsafe fn try_set_table_fast(regs: *mut Value, table: u8, key: u8, val: u8) -> b
             let mut tbl = t.borrow_mut();
             if !tbl.frozen {
                 let idx = i as usize - 1;
-                if idx < tbl.array.len() {
+                if idx < tbl.array.len() && (!tbl.array[idx].is_nil() || tbl.metatable.is_none()) {
                     tbl.array[idx].assign_ref(v);
                     return true;
                 } else if idx == tbl.array.len() && tbl.metatable.is_none() && tbl.general.is_none()
@@ -1224,7 +1227,7 @@ unsafe fn try_set_table_fast(regs: *mut Value, table: u8, key: u8, val: u8) -> b
             let mut tbl = t.borrow_mut();
             if !tbl.frozen {
                 if tbl.metatable.is_none() {
-                    tbl.fields.set_by_vmstr(s.as_ptr(), s.vm_str(), v);
+                    tbl.fields.set_by_vmstr(s, v);
                     return true;
                 } else if let Some(slot) = tbl.fields.get_mut_by_vmstr(s.as_ptr(), s.vm_str()) {
                     slot.assign_ref(v);
@@ -1260,7 +1263,10 @@ fn op_set_table(
             && !tbl.frozen
         {
             let idx = i as usize - 1;
-            if idx < tbl.array.len() && tbl.array[idx].is_trivial() {
+            if idx < tbl.array.len()
+                && tbl.array[idx].is_trivial()
+                && (!tbl.array[idx].is_nil() || tbl.metatable.is_none())
+            {
                 std::ptr::write(&mut tbl.array[idx], Value::from_trivial_bits(v.bits()));
                 drop(tbl);
                 dispatch!(vm, regs, pc, consts, dtbl);
@@ -1503,14 +1509,18 @@ fn cold_set_table_k(
 }
 
 #[inline(always)]
-unsafe fn append_array_inner(regs: *mut Value, table: u8, src: u8) -> bool {
+unsafe fn append_array_inner(regs: *mut Value, table: u8, src: u8) -> Result<(), &'static str> {
     unsafe {
         let val = (&*regs.add(src as usize)).clone();
         if let Some(t) = (&*regs.add(table as usize)).as_table() {
-            t.borrow_mut().array.push(val);
-            true
+            let mut tbl = t.borrow_mut();
+            if tbl.frozen {
+                return Err("attempted to mutate a frozen table");
+            }
+            tbl.array.push(val);
+            Ok(())
         } else {
-            false
+            Err("cannot append to non-table")
         }
     }
 }
@@ -1529,8 +1539,8 @@ fn cold_append_array(
         unsafe { std::hint::unreachable_unchecked() }
     };
     unsafe {
-        if !append_array_inner(regs, table, src) {
-            return fail_msg(vm, pc, "cannot append to non-table");
+        if let Err(msg) = append_array_inner(regs, table, src) {
+            return fail_msg(vm, pc, msg);
         }
         dispatch!(vm, regs, pc, consts, dtbl);
     }
@@ -1551,6 +1561,7 @@ fn op_append_array(
     unsafe {
         if let Some(t) = (&*regs.add(table as usize)).as_table()
             && let Ok(mut tbl) = t.try_borrow_mut()
+            && !tbl.frozen
             && tbl.array.len() < tbl.array.capacity()
         {
             let v_bits = (&*regs.add(src as usize)).bits();
@@ -1653,18 +1664,16 @@ fn cold_get_import(
         Ok(value)
     };
     match res {
-        Ok(value) => {
+        Ok(value) => unsafe {
+            let new_regs = vm.stack.as_mut_ptr().add(base);
+            set_slot_val(new_regs.add(dst as usize), value);
             if vm.trap {
                 sync_frame_pc(vm, pc);
                 vm.run_result = None;
                 return STATUS_OK;
             }
-            unsafe {
-                let new_regs = vm.stack.as_mut_ptr().add(base);
-                set_slot_val(new_regs.add(dst as usize), value);
-                dispatch!(vm, new_regs, pc, consts, dtbl);
-            }
-        }
+            dispatch!(vm, new_regs, pc, consts, dtbl);
+        },
         Err(e) => fail_with(vm, pc, e),
     }
 }
@@ -3585,16 +3594,16 @@ fn cold_unm_slow(
                 let called = vm.call_function(mm, &[v]);
                 match called {
                     Ok(res) => {
-                        if vm.trap {
-                            sync_frame_pc(vm, pc);
-                            vm.run_result = None;
-                            return STEP_TRAP;
-                        }
                         let new_regs = vm.stack.as_mut_ptr().add(base);
                         set_slot_val(
                             new_regs.add(dst as usize),
                             res.into_iter().next().unwrap_or(Value::NIL),
                         );
+                        if vm.trap {
+                            sync_frame_pc(vm, pc);
+                            vm.run_result = None;
+                            return STEP_TRAP;
+                        }
                         return new_regs;
                     }
                     Err(e) => {
@@ -3715,16 +3724,16 @@ fn cold_len_slow(
                     let called = vm.call_function(mm, &[v]);
                     match called {
                         Ok(res) => {
-                            if vm.trap {
-                                sync_frame_pc(vm, pc);
-                                vm.run_result = None;
-                                return STEP_TRAP;
-                            }
                             let new_regs = vm.stack.as_mut_ptr().add(base);
                             set_slot_val(
                                 new_regs.add(dst as usize),
                                 res.into_iter().next().unwrap_or(Value::NIL),
                             );
+                            if vm.trap {
+                                sync_frame_pc(vm, pc);
+                                vm.run_result = None;
+                                return STEP_TRAP;
+                            }
                             return new_regs;
                         }
                         Err(e) => {
@@ -3838,22 +3847,20 @@ fn op_eq(
     };
     let base = unsafe { base_of(vm, regs) };
     match vm.values_equal(base, a, b, unsafe { ip_of(vm, pc) }) {
-        Ok(is_eq) => {
+        Ok(is_eq) => unsafe {
+            let next_pc = if !is_eq {
+                pc.offset(jump_if_false as isize)
+            } else {
+                pc
+            };
             if vm.trap {
-                sync_frame_pc(vm, pc);
+                sync_frame_pc(vm, next_pc);
                 vm.run_result = None;
                 return STATUS_OK;
             }
-            unsafe {
-                let next_pc = if !is_eq {
-                    pc.offset(jump_if_false as isize)
-                } else {
-                    pc
-                };
-                let new_regs = vm.stack.as_mut_ptr().add(base);
-                dispatch!(vm, new_regs, next_pc, consts, dtbl);
-            }
-        }
+            let new_regs = vm.stack.as_mut_ptr().add(base);
+            dispatch!(vm, new_regs, next_pc, consts, dtbl);
+        },
         Err(e) => fail_with(vm, pc, e),
     }
 }
@@ -3877,22 +3884,20 @@ fn op_ne(
     };
     let base = unsafe { base_of(vm, regs) };
     match vm.values_equal(base, a, b, unsafe { ip_of(vm, pc) }) {
-        Ok(is_eq) => {
+        Ok(is_eq) => unsafe {
+            let next_pc = if is_eq {
+                pc.offset(jump_if_false as isize)
+            } else {
+                pc
+            };
             if vm.trap {
-                sync_frame_pc(vm, pc);
+                sync_frame_pc(vm, next_pc);
                 vm.run_result = None;
                 return STATUS_OK;
             }
-            unsafe {
-                let next_pc = if is_eq {
-                    pc.offset(jump_if_false as isize)
-                } else {
-                    pc
-                };
-                let new_regs = vm.stack.as_mut_ptr().add(base);
-                dispatch!(vm, new_regs, next_pc, consts, dtbl);
-            }
-        }
+            let new_regs = vm.stack.as_mut_ptr().add(base);
+            dispatch!(vm, new_regs, next_pc, consts, dtbl);
+        },
         Err(e) => fail_with(vm, pc, e),
     }
 }
@@ -4001,17 +4006,17 @@ fn cold_cmp_slow(
     if res < 0 {
         return STATUS_ERR;
     }
-    if vm.trap {
-        sync_frame_pc(vm, pc);
-        vm.run_result = None;
-        return STATUS_OK;
-    }
     unsafe {
         let next_pc = if res == 0 {
             pc.offset(jump_if_false as isize)
         } else {
             pc
         };
+        if vm.trap {
+            sync_frame_pc(vm, next_pc);
+            vm.run_result = None;
+            return STATUS_OK;
+        }
         let new_regs = vm.stack.as_mut_ptr().add(base);
         dispatch!(vm, new_regs, next_pc, consts, dtbl);
     }
@@ -4121,17 +4126,17 @@ fn cold_cmp_k_slow(
     if res < 0 {
         return STATUS_ERR;
     }
-    if vm.trap {
-        sync_frame_pc(vm, pc);
-        vm.run_result = None;
-        return STATUS_OK;
-    }
     unsafe {
         let next_pc = if res == 0 {
             pc.offset(jump_if_false as isize)
         } else {
             pc
         };
+        if vm.trap {
+            sync_frame_pc(vm, next_pc);
+            vm.run_result = None;
+            return STATUS_OK;
+        }
         let new_regs = vm.stack.as_mut_ptr().add(base);
         dispatch!(vm, new_regs, next_pc, consts, dtbl);
     }
@@ -4240,17 +4245,17 @@ fn cold_cmp_imm_slow(
     if res < 0 {
         return STATUS_ERR;
     }
-    if vm.trap {
-        sync_frame_pc(vm, pc);
-        vm.run_result = None;
-        return STATUS_OK;
-    }
     unsafe {
         let next_pc = if res == 0 {
             pc.offset(jump_if_false as isize)
         } else {
             pc
         };
+        if vm.trap {
+            sync_frame_pc(vm, next_pc);
+            vm.run_result = None;
+            return STATUS_OK;
+        }
         let new_regs = vm.stack.as_mut_ptr().add(base);
         dispatch!(vm, new_regs, next_pc, consts, dtbl);
     }
@@ -4510,23 +4515,21 @@ fn cold_eq_k(
         vm.values_equal_val(&va, &vb, ip_of(vm, pc))
     };
     match is_eq {
-        Ok(eq) => {
+        Ok(eq) => unsafe {
+            let take = if invert { eq } else { !eq };
+            let next_pc = if take {
+                pc.offset(jump_if_false as isize)
+            } else {
+                pc
+            };
             if vm.trap {
-                sync_frame_pc(vm, pc);
+                sync_frame_pc(vm, next_pc);
                 vm.run_result = None;
                 return STATUS_OK;
             }
-            unsafe {
-                let take = if invert { eq } else { !eq };
-                let next_pc = if take {
-                    pc.offset(jump_if_false as isize)
-                } else {
-                    pc
-                };
-                let new_regs = vm.stack.as_mut_ptr().add(base);
-                dispatch!(vm, new_regs, next_pc, consts, dtbl);
-            }
-        }
+            let new_regs = vm.stack.as_mut_ptr().add(base);
+            dispatch!(vm, new_regs, next_pc, consts, dtbl);
+        },
         Err(e) => fail_with(vm, pc, e),
     }
 }
@@ -5216,45 +5219,14 @@ fn op_for_prep(
     };
     unsafe {
         let init = &*regs.add(b as usize);
-        let limit = &*regs.add(b as usize + 1);
         let step = &*regs.add(b as usize + 2);
-        if init.is_inline_int() && limit.is_inline_int() && step.is_inline_int() {
+        if init.is_inline_int() && step.is_inline_int() {
             let i = init.as_inline_int_unchecked();
-            let lim = limit.as_inline_int_unchecked();
             let s = step.as_inline_int_unchecked();
             if s != 0
                 && let Some(diff) = i.checked_sub(s)
             {
-                let iters: i128 = if (s > 0 && i <= lim) || (s < 0 && i >= lim) {
-                    ((lim as i128 - i as i128) / (s as i128)) + 1
-                } else {
-                    0
-                };
                 let target_pc = pc.offset(jump as isize);
-                if fits_inline_int(diff)
-                    && (0..=INLINE_INT_MAX as i128).contains(&iters)
-                    && let ExecInst::ForLoop { base: fb, jump: fj }
-                    | ExecInst::ForLoopInt { base: fb, jump: fj }
-                    | ExecInst::ForLoopCount { base: fb, jump: fj }
-                    | ExecInst::ForLoopCount1 { base: fb, jump: fj }
-                    | ExecInst::ForLoopGeneric { base: fb, jump: fj } = (&*target_pc).get().0
-                    && fb == b
-                {
-                    let specialized = if s == 1 {
-                        ExecInst::ForLoopCount1 { base: fb, jump: fj }
-                    } else {
-                        ExecInst::ForLoopCount { base: fb, jump: fj }
-                    };
-                    (&*target_pc).set(AlignedExec(specialized));
-                    write_int(regs.add(b as usize), diff);
-                    write_int(regs.add(b as usize + 1), iters as i64);
-                    dispatch!(vm, regs, target_pc, consts, dtbl);
-                }
-                if let ExecInst::ForLoopCount { base: fb, jump: fj }
-                | ExecInst::ForLoopCount1 { base: fb, jump: fj } = (&*target_pc).get().0
-                {
-                    (&*target_pc).set(AlignedExec(ExecInst::ForLoop { base: fb, jump: fj }));
-                }
                 write_int(regs.add(b as usize), diff);
                 dispatch!(vm, regs, target_pc, consts, dtbl);
             }
@@ -5414,6 +5386,9 @@ fn op_for_loop_int(
         unsafe { std::hint::unreachable_unchecked() }
     };
     unsafe {
+        if jump < 0 && vm.limits.is_tripped() {
+            return cold_for_loop(vm, regs, pc, consts, dtbl, raw);
+        }
         let idx = &*regs.add(b as usize);
         let limit = &*regs.add(b as usize + 1);
         let step = &*regs.add(b as usize + 2);
@@ -5450,6 +5425,9 @@ fn op_for_loop(
         unsafe { std::hint::unreachable_unchecked() }
     };
     unsafe {
+        if jump < 0 && vm.limits.is_tripped() {
+            return cold_for_loop(vm, regs, pc, consts, dtbl, raw);
+        }
         let idx = &*regs.add(b as usize);
         let limit = &*regs.add(b as usize + 1);
         let step = &*regs.add(b as usize + 2);
@@ -5517,6 +5495,12 @@ fn for_loop_slow(
     b: u8,
     jump: i16,
 ) -> *const Cell<AlignedExec> {
+    if jump < 0
+        && let Err(e) = vm.limits.check_interrupt()
+    {
+        fail_with(vm, pc, e);
+        return std::ptr::null();
+    }
     unsafe {
         let idx = &*regs.add(b as usize);
         let limit = &*regs.add(b as usize + 1);
@@ -5660,6 +5644,13 @@ fn call_closure_inner(
             crate::bytecode::verify_proto(&c.proto).map_err(|e| e.to_string())?;
             c.proto.mark_verified();
         }
+        if c.upvalues.len() < c.proto.upvalues.len() {
+            return Err(format!(
+                "closure has {} upvalues, prototype expects {}",
+                c.upvalues.len(),
+                c.proto.upvalues.len()
+            ));
+        }
         is_same
     };
     let Ok(callee_closure) =
@@ -5782,6 +5773,11 @@ fn cold_call_slow_step(
         return match call_closure_inner(vm, pc, consts, base, callee, actual_argc, retc) {
             Ok((new_regs, new_pc, new_consts)) => {
                 debug_assert_eq!(new_consts, vm.cur_consts);
+                if vm.trap {
+                    sync_frame_pc(vm, new_pc);
+                    vm.run_result = None;
+                    return (STEP_TRAP, new_pc);
+                }
                 (new_regs, new_pc)
             }
             Err(e) => {
@@ -5843,25 +5839,27 @@ fn op_call(
                         || (proto.exec_ready().is_some() && proto.values_ready().is_some()))
                 {
                     let ip = ip_of(vm, pc);
-                    let frames_ptr = vm.frames.as_mut_ptr();
-                    (*frames_ptr.add(len - 1)).ip = ip;
-                    let callee_closure = match std::ptr::read(callee_ptr).into_closure() {
-                        Ok(cl) => cl,
-                        Err(other) => {
-                            std::mem::forget(other);
-                            std::hint::unreachable_unchecked()
-                        }
-                    };
-                    std::ptr::write(callee_ptr, Value::NIL);
-                    std::ptr::write(
-                        frames_ptr.add(len),
-                        CallFrame::new(callee_closure, args_start).wanting(retc),
-                    );
+                    {
+                        let frames_ptr = vm.frames.as_mut_ptr();
+                        (*frames_ptr.add(len - 1)).ip = ip;
+                        let callee_closure = match std::ptr::read(callee_ptr).into_closure() {
+                            Ok(cl) => cl,
+                            Err(other) => {
+                                std::mem::forget(other);
+                                std::hint::unreachable_unchecked()
+                            }
+                        };
+                        std::ptr::write(callee_ptr, Value::NIL);
+                        std::ptr::write(
+                            frames_ptr.add(len),
+                            CallFrame::new(callee_closure, args_start).wanting(retc),
+                        );
+                    }
                     vm.frames.set_len(len + 1);
                     let (new_pc, new_consts) = if same_closure {
                         ((*vm.cur_exec).ops.as_ptr(), consts)
                     } else {
-                        let cf = &*frames_ptr.add(len);
+                        let cf = vm.frames.get_unchecked(len);
                         let exec = cf.closure.proto.exec_ready().unwrap_unchecked();
                         let nc = cf.closure.proto.values_ready().unwrap_unchecked().as_ptr();
                         vm.cur_exec = exec as *const ExecProgram;
@@ -6097,13 +6095,25 @@ fn cold_tail_call_step(
             return None;
         }
         let callee_closure = vm.stack[base + callee as usize].to_closure().unwrap();
-        if !callee_closure.proto.is_verified()
-            && let Err(e) = crate::bytecode::verify_proto(&callee_closure.proto)
-        {
-            let _ = fail_with(vm, pc, e.to_string());
+        if !callee_closure.proto.is_verified() {
+            if let Err(e) = crate::bytecode::verify_proto(&callee_closure.proto) {
+                let _ = fail_with(vm, pc, e.to_string());
+                return None;
+            }
+            callee_closure.proto.mark_verified();
+        }
+        if callee_closure.upvalues.len() < callee_closure.proto.upvalues.len() {
+            let _ = fail_with(
+                vm,
+                pc,
+                format!(
+                    "closure has {} upvalues, prototype expects {}",
+                    callee_closure.upvalues.len(),
+                    callee_closure.proto.upvalues.len()
+                ),
+            );
             return None;
         }
-        callee_closure.proto.mark_verified();
         let max_registers = callee_closure.proto.max_registers as usize;
         let num_params = callee_closure.proto.num_params as usize;
         let is_vararg = callee_closure.proto.is_vararg;
@@ -6137,11 +6147,21 @@ fn cold_tail_call_step(
             frame.ip = 0;
             frame.clear_varargs();
         }
+        let (new_code, new_consts) = {
+            let cf = vm.frames.last().expect(RUNNING_FRAME);
+            let exec = cf.closure.proto.exec();
+            let nc = cf.closure.proto.values().as_ptr();
+            vm.cur_exec = exec as *const ExecProgram;
+            vm.cur_consts = nc;
+            vm.cur_closure = Rc::as_ptr(&cf.closure);
+            vm.cur_upvals = cf.closure.upvalues.as_ptr();
+            (exec.ops.as_ptr(), nc)
+        };
         if vm.debug_active {
             if vm.hook.is_some()
                 && let Err(e) = vm.fire_hook(HookEvent::TailCall)
             {
-                let _ = fail_with(vm, pc, e);
+                let _ = fail_with(vm, new_code, e);
                 return None;
             }
             if vm.dap.is_some() {
@@ -6156,28 +6176,18 @@ fn cold_tail_call_step(
                     .unwrap_or("<anonymous>")
                     .to_string();
                 if let Err(e) = crate::dap::check_break(vm, &func_name) {
-                    let _ = fail_with(vm, pc, e);
+                    let _ = fail_with(vm, new_code, e);
                     return None;
                 }
             }
         }
-        let (new_code, new_consts) = {
-            let cf = vm.frames.last().expect(RUNNING_FRAME);
-            let exec = cf.closure.proto.exec();
-            let nc = cf.closure.proto.values().as_ptr();
-            vm.cur_exec = exec as *const ExecProgram;
-            vm.cur_consts = nc;
-            vm.cur_closure = Rc::as_ptr(&cf.closure);
-            vm.cur_upvals = cf.closure.upvalues.as_ptr();
-            (exec.ops.as_ptr(), nc)
-        };
         let new_regs = unsafe { vm.stack.as_mut_ptr().add(base) };
-        return Some((new_regs, new_code, new_consts, false));
+        return Some((new_regs, new_code, new_consts, true));
     }
 
     if vm.stack[base + callee as usize].is_closure() {
         return match call_closure_inner(vm, pc, consts, base, callee, actual_argc, MULTRET) {
-            Ok((new_regs, new_pc, new_consts)) => Some((new_regs, new_pc, new_consts, false)),
+            Ok((new_regs, new_pc, new_consts)) => Some((new_regs, new_pc, new_consts, true)),
             Err(e) => {
                 let _ = fail_with(vm, pc, e);
                 None
@@ -6212,7 +6222,7 @@ fn cold_tail_call_general(
     match cold_tail_call_step(vm, pc, consts, base, callee, argc) {
         Some((new_regs, new_pc, new_consts, check_trap)) => {
             if check_trap && vm.trap {
-                sync_frame_pc(vm, pc);
+                sync_frame_pc(vm, new_pc);
                 vm.run_result = None;
                 return STATUS_OK;
             }
@@ -6271,7 +6281,7 @@ unsafe fn try_fast_return(
         let frame_cl = std::ptr::read(&(*top_ptr).closure);
         vm.frames.set_len(len - 1);
         drop(frame_cl);
-        let caller_frame = &*frames_ptr.add(len - 2);
+        let caller_frame = vm.frames.get_unchecked(len - 2);
         let caller_closure_ptr = Rc::as_ptr(&caller_frame.closure);
         let caller_base = caller_frame.base;
         let caller_ip = caller_frame.ip;
@@ -6338,7 +6348,7 @@ fn cold_return_general(
     drop(frame);
     vm.close_upvalues_if_needed(frame_base);
 
-    let ret_start = frame_base + ret as usize;
+    let ret_start = (frame_base + ret as usize).min(vm.stack.len());
     let ret_end = if count == MULTRET {
         vm.top.max(ret_start)
     } else {
@@ -6459,7 +6469,7 @@ fn op_vararg(
 
 #[inline(always)]
 fn set_list_inner(vm: &mut VM, base: usize, table: u8, list: u8, count: u8) -> Result<(), String> {
-    let start = base + list as usize;
+    let start = (base + list as usize).min(vm.stack.len());
     let end = if count == MULTRET {
         vm.top.max(start)
     } else {
@@ -6468,6 +6478,9 @@ fn set_list_inner(vm: &mut VM, base: usize, table: u8, list: u8, count: u8) -> R
     let end = end.min(vm.stack.len());
     if let Some(t) = vm.stack[base + table as usize].as_table() {
         let mut tbl = t.borrow_mut();
+        if tbl.frozen {
+            return Err("attempted to mutate a frozen table".to_string());
+        }
         tbl.array.reserve(end.saturating_sub(start));
         tbl.array.extend(vm.stack[start..end].iter().cloned());
         Ok(())

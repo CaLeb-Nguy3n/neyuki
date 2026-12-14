@@ -88,8 +88,16 @@ fn float_arg(args: &[Value], index: usize, name: &str) -> Result<f64, String> {
 }
 
 pub(crate) fn new_buffer(vm: &mut VM, data: Vec<u8>) -> Result<Vec<Value>, String> {
+    let needed = 32usize.saturating_add(data.len());
     if vm.gc.should_collect() || vm.gc.sweeping {
         vm.gc_auto_step()?;
+    }
+    if let Some(limit) = vm.limits.heap_limit_bytes
+        && vm.gc.bytes_allocated.saturating_add(needed) > limit
+    {
+        vm.gc_collect()?;
+        vm.limits
+            .check_heap(vm.gc.bytes_allocated.saturating_add(needed))?;
     }
     let rc = Rc::new(RefCell::new(VmBuffer::from_bytes(data)));
     vm.gc.register_buffer(&rc);
@@ -107,6 +115,14 @@ fn check_size(size: usize) -> Result<(), String> {
 fn buf_create(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let size = size_arg(args, 0, "size")?;
     check_size(size)?;
+    let needed = 32usize.saturating_add(size);
+    if let Some(limit) = vm.limits.heap_limit_bytes
+        && vm.gc.bytes_allocated.saturating_add(needed) > limit
+    {
+        vm.gc_collect()?;
+        vm.limits
+            .check_heap(vm.gc.bytes_allocated.saturating_add(needed))?;
+    }
     new_buffer(vm, vec![0; size])
 }
 
@@ -374,11 +390,31 @@ fn buf_slice(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
 }
 
 /// `buffer.resize(b, size)`: grows (with zero bytes) or shrinks `b`.
-fn buf_resize(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+fn buf_resize(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let b = buffer_arg(args, 0, "b")?;
     let size = size_arg(args, 1, "size")?;
     check_size(size)?;
+    let old_len = b.borrow().data.len();
+    if size > old_len {
+        let delta = size - old_len;
+        if let Some(limit) = vm.limits.heap_limit_bytes
+            && vm.gc.bytes_allocated.saturating_add(delta) > limit
+        {
+            vm.gc_collect()?;
+            vm.limits
+                .check_heap(vm.gc.bytes_allocated.saturating_add(delta))?;
+        }
+    }
     b.borrow_mut().data.resize(size, 0);
+    let ptr = b.as_ptr();
+    if size > old_len {
+        vm.gc.bytes_allocated = vm.gc.bytes_allocated.saturating_add(size - old_len);
+    } else {
+        vm.gc.bytes_allocated = vm.gc.bytes_allocated.saturating_sub(old_len - size);
+    }
+    if let Some((_, header)) = vm.gc.buffers.get_mut(&ptr) {
+        header.size = 32 + size;
+    }
     Ok(vec![Value::buffer(b.to_rc())])
 }
 
