@@ -172,7 +172,9 @@ pub fn next_entry(table: &VmTable, key: &Value) -> Result<Option<(Value, Value)>
             Some(table.array.len())
         }
         ValueView::Float(f) if f.is_nan() => return Err("invalid key to 'next'".to_string()),
-        ValueView::Float(f) if f.fract() == 0.0 && f >= 1.0 && f < 9_223_372_036_854_775_808.0 => {
+        ValueView::Float(f)
+            if f.fract() == 0.0 && (1.0..9_223_372_036_854_775_808.0).contains(&f) =>
+        {
             let i = f as i64;
             if (i as u64) <= table.array.len() as u64 {
                 Some(i as usize)

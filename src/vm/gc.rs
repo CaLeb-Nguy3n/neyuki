@@ -1027,9 +1027,7 @@ impl GcTracker {
                 .filter_map(|(_, (weak_rc, header))| {
                     if header.color == GcColor::Black {
                         let rc = weak_rc.upgrade()?;
-                        if rc.borrow().metatable.is_none() {
-                            return None;
-                        }
+                        rc.borrow().metatable.as_ref()?;
                         let wk = table_weak_keys(&rc);
                         let wv = table_weak_values(&rc);
                         (wk || wv).then_some((rc, wk, wv))
@@ -1057,14 +1055,10 @@ impl GcTracker {
             }
             if let Some(general) = &tbl.general {
                 for (k, v) in general.values() {
-                    if *wk
-                        && let ValueView::Buffer(b) = k.view()
-                    {
+                    if *wk && let ValueView::Buffer(b) = k.view() {
                         *weak_buf_refs.entry(b.as_ptr()).or_insert(0) += 1;
                     }
-                    if *wv
-                        && let ValueView::Buffer(b) = v.view()
-                    {
+                    if *wv && let ValueView::Buffer(b) = v.view() {
                         *weak_buf_refs.entry(b.as_ptr()).or_insert(0) += 1;
                     }
                 }
@@ -1187,8 +1181,8 @@ impl GcTracker {
         self.sweep_freed = 0;
         self.current_white = self.current_white.other_white();
         self.state = GCState::Pause;
-        self.threshold = (self.bytes_allocated.saturating_mul(self.pause_multiplier) / 100)
-            .max(1024 * 1024);
+        self.threshold =
+            (self.bytes_allocated.saturating_mul(self.pause_multiplier) / 100).max(1024 * 1024);
         self.sweeping = false;
         true
     }
