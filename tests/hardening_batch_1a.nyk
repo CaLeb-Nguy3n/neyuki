@@ -34,13 +34,14 @@ local function rec_for(depth)
 end
 assert(rec_for(2) == 5, "recursive numeric for")
 
--- 2. `for k in pairs(t)` binds keys (not values), and `pairs` works on tables
--- with `__call` without leaking internal iteration state.
-local pkeys = {}
-for k in pairs({ a = 10, b = 20 }) do
-    pkeys[#pkeys + 1] = k
+-- 2. 1-variable `for v in pairs(t)` yields values (matching direct table
+-- iteration and `tests/llvm_parity.rs`), and `pairs` works on tables with
+-- `__call` without leaking internal iteration state or invoking `__call`.
+local pvals = {}
+for v in pairs({ a = 10, b = 20 }) do
+    pvals[#pvals + 1] = v
 end
-assert(#pkeys == 2 and pkeys[1] == "a" and pkeys[2] == "b", "1-var pairs yields keys")
+assert(#pvals == 2 and pvals[1] == 10 and pvals[2] == 20, "1-var pairs yields values")
 
 local call_hits = 0
 local callable_tbl = setmetatable({ x = 1, y = 2 }, {

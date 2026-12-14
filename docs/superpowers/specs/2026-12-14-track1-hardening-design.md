@@ -92,9 +92,8 @@ Fixing these defects first establishes a sound, verifiable baseline before Track
 - **Fix `ForPrep` self-modifying quickening (`interp.rs:2080-2175`, `threaded.rs:5228-5335`)**:
   - *Design call*: Stop mutating `reg[b+1]`'s ABI between `limit` and `remaining_iters` in-place on a shared `Proto`. Instead, either (a) keep `reg[b+1]` as `limit` and `reg[b+2]` as `step` across `ForLoopInt`/`ForLoopGeneric` (preserving `ForLoopInt` single-branch fast path without ABI mismatch; `ForLoopCount`/`ForLoopCount1` only emit statically or check an unmistakable sentinel/per-frame flag — **our call**: unify `ForPrep` to always store `(idx, limit, step, loop_var)` with `ForLoopInt` specializing on `(idx, limit, step)` all inline `Int` without rewriting `reg[b+1]` to remaining-count; verify `ForLoopInt` keeps hot-loop speed while being 100% reentrant across recursion and coroutines!).
   - Check `vm.limits.check_interrupt()` on `ForLoop*` and backward conditional jumps (or check every N iterations / when `interrupt_flag` is checked via a single relaxed atomic load on back-edges — our call: ensure `interrupt_flag` is checked on all backward jumps including `ForLoop*` and conditional back-branches without breaking tail calls).
-- **Fix `tfor_call` 1-var `pairs` & `__call` tables (`interp.rs:2969-3022`)**:
-  - For `retc == 1`, write `key` (not `value`) in `write_entry`.
-  - Do not overwrite `stack[iter_idx]` with `t` when `t` has a `__call` metamethod (or tag direct-iteration state with an internal marker/dedicated check so step 2 never invokes `t.__call`).
+- **Fix `tfor_call` on `__call` tables (`interp.rs:2969-3022`)**:
+  - Do not overwrite `stack[iter_idx]` with `t` when `t` has a `__call` metamethod so step 2 never invokes `t.__call` with the internal snapshot table. *(Keep 1-variable `for v in pairs(t)` yielding values unchanged, as explicitly specified and parity-tested in `tests/llvm_parity.rs:1938`.)*
 - **Fix `__newindex` array-hole bypass & `frozen` checks**:
   - In `metamethod.rs:95-101`, `interp.rs:716-719`, `threaded.rs:1211-1214, 1262-1267`: only take the fast array overwrite when `!tbl.array[idx].is_nil() || tbl.metatable.is_none()`.
   - Add `tbl.frozen` checks to `AppendArray`, `SetList`, `debug.setmetatable`, `json.array`, and `table.sort` (re-check after sorting before writing back to `t.array`).

@@ -2945,8 +2945,7 @@ impl VM {
         let direct_table = match self.stack[iter_idx].view() {
             ValueView::Table(t) => t.borrow().metamethod("__call").is_none(),
             ValueView::Native(def)
-                if retc_usize >= 2
-                    && std::ptr::eq(def, crate::vm::builtins::NEXT)
+                if std::ptr::eq(def, crate::vm::builtins::NEXT)
                     && self.stack[iter_idx + 2].is_nil()
                     && self.stack[iter_idx + 1]
                         .as_table()
