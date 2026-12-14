@@ -48,15 +48,33 @@ fn push_tables(
     }
 }
 
-/// True when the table's metatable declares weak values (`__mode`
-/// containing 'v'). Neyuki keys are strings/integers and can never be GC
-/// objects, so only value weakness is meaningful; "k" alone is a no-op.
+/// True when the table's metatable declares weak values (`__mode` containing 'v').
 pub fn table_weak_values(t: &Rc<RefCell<VmTable>>) -> bool {
     t.borrow()
         .metatable
         .as_ref()
         .and_then(|mt| mt.borrow().fields.get("__mode").cloned())
         .and_then(|v| v.as_str().map(|s| s.contains('v')))
+        .unwrap_or(false)
+}
+
+/// True when the table's metatable declares weak keys (`__mode` containing 'k').
+pub fn table_weak_keys(t: &Rc<RefCell<VmTable>>) -> bool {
+    t.borrow()
+        .metatable
+        .as_ref()
+        .and_then(|mt| mt.borrow().fields.get("__mode").cloned())
+        .and_then(|v| v.as_str().map(|s| s.contains('k')))
+        .unwrap_or(false)
+}
+
+/// True when the table has weak keys, weak values, or both.
+pub fn table_is_weak(t: &Rc<RefCell<VmTable>>) -> bool {
+    t.borrow()
+        .metatable
+        .as_ref()
+        .and_then(|mt| mt.borrow().fields.get("__mode").cloned())
+        .and_then(|v| v.as_str().map(|s| s.contains('v') || s.contains('k')))
         .unwrap_or(false)
 }
 
@@ -131,15 +149,18 @@ pub struct GcTracker {
     /// finalizer. Entries leave here exactly once: at settle time, or
     /// when the metatable stops providing `__gc`. Never scanned as roots.
     pub pinned: FxHashMap<*const RefCell<VmTable>, Rc<RefCell<VmTable>>>,
+    /// True while a GC collection or finalizer pass is active on this VM,
+    /// preventing reentrant `collectgarbage` calls from corrupting cycle state.
+    pub in_gc: bool,
+    /// Unreachable non-finalizable closures participating in table/closure
+    /// cycles whose unshared closed upvalues will be cleared at `sweep_begin`.
+    pub pending_doomed_closures: Vec<Rc<VmClosure>>,
     /// Incremental sweep cursor: remaining work when `sweeping` is true.
-    /// Plain tables still to clear, buffers
-    /// still to remove, weak survivors still to prune, and the doomed
-    /// sets plus freed accumulator shared across slices.
+    /// Plain tables still to clear, buffers still to remove, and the freed
+    /// accumulator shared across slices. Weak tables are pruned eagerly in
+    /// `sweep_begin` while doomed objects are still alive, avoiding ABA reuse.
     pub sweep_plain: Vec<Rc<RefCell<VmTable>>>,
     pub sweep_buf_remove: Vec<*const RefCell<VmBuffer>>,
-    pub sweep_weak: Vec<Rc<RefCell<VmTable>>>,
-    pub sweep_doomed_tables: FxHashSet<*const RefCell<VmTable>>,
-    pub sweep_doomed_buffers: FxHashSet<*const RefCell<VmBuffer>>,
     pub sweep_freed: usize,
     pub sweeping: bool,
     /// Consecutive nursery-only reaps since the last full cycle collection,
@@ -185,11 +206,10 @@ impl GcTracker {
             last_freed: 0,
             next_alloc_id: 0,
             pinned: FxHashMap::default(),
+            in_gc: false,
+            pending_doomed_closures: Vec::new(),
             sweep_plain: Vec::new(),
             sweep_buf_remove: Vec::new(),
-            sweep_weak: Vec::new(),
-            sweep_doomed_tables: FxHashSet::default(),
-            sweep_doomed_buffers: FxHashSet::default(),
             sweep_freed: 0,
             sweeping: false,
             nursery_reaps_since_cycle: 0,
@@ -282,16 +302,14 @@ impl GcTracker {
 
     #[inline]
     pub fn write_barrier(&mut self, table: &Value, val: &Value) {
-        // Only a table can be white, so storing anything else needs no
-        // bookkeeping; this keeps the common case free of map lookups.
-        if !val.is_table() {
+        if !(val.is_table() || val.is_buffer() || val.is_closure()) {
             return;
         }
-        let is_white = self.is_value_white(val);
-        if let Some(t_ptr) = table.table_ptr()
+        let needs_gray = val.is_closure() || self.is_value_white(val);
+        if needs_gray
+            && let Some(t_ptr) = table.table_ptr()
             && let Some((_, header)) = self.tables.get_mut(&t_ptr)
             && header.color == GcColor::Black
-            && is_white
         {
             header.color = GcColor::Gray;
             self.gray_stack.push(t_ptr);
@@ -299,8 +317,17 @@ impl GcTracker {
     }
 
     fn is_value_white(&self, val: &Value) -> bool {
-        if let Some(t_ptr) = val.table_ptr()
-            && let Some((_, header)) = self.tables.get(&t_ptr)
+        if let Some(t_ptr) = val.table_ptr() {
+            return match self.tables.get(&t_ptr) {
+                Some((_, header)) => {
+                    header.color == GcColor::White0 || header.color == GcColor::White1
+                }
+                // Newly allocated tables still in `young` become white on flush.
+                None => !self.young.is_empty(),
+            };
+        }
+        if let ValueView::Buffer(b) = val.view()
+            && let Some((_, header)) = self.buffers.get(&b.as_ptr())
         {
             return header.color == GcColor::White0 || header.color == GcColor::White1;
         }
@@ -332,6 +359,11 @@ impl GcTracker {
             }
             _ => {}
         }
+    }
+
+    /// Marks a closure's closed upvalues directly from a root `Rc<VmClosure>`.
+    pub fn mark_closure_rc(&mut self, root: &Rc<VmClosure>) {
+        self.mark_closure(root);
     }
 
     /// Marks what a closure's closed upvalues hold. An open upvalue's value
@@ -390,26 +422,46 @@ impl GcTracker {
                 header.color = GcColor::Black;
                 if let Some(rc) = weak_rc.upgrade() {
                     let tbl = rc.borrow();
-                    // Weak tables do not mark their values: entries whose
-                    // value is only reachable from here die at sweep.
-                    let weak = tbl.metatable.is_some() && table_weak_values(&rc);
-                    if weak {
+                    // Weak tables do not mark their weak keys/values: entries
+                    // only reachable through weak links die at sweep.
+                    let weak_v = tbl.metatable.is_some() && table_weak_values(&rc);
+                    let weak_k = tbl.metatable.is_some() && table_weak_keys(&rc);
+                    if weak_v || weak_k {
                         self.has_weak_tables = true;
                     }
                     for val in &tbl.array {
-                        if !(weak && is_collectible(val)) {
+                        if !(weak_v && is_collectible(val)) {
                             self.mark_value(val);
                         }
                     }
                     for val in tbl.fields.values() {
-                        if !(weak && is_collectible(val)) {
+                        if !(weak_v && is_collectible(val)) {
                             self.mark_value(val);
                         }
                     }
                     if let Some(general) = &tbl.general {
                         for (key, val) in general.values() {
-                            self.mark_value(key);
-                            if !(weak && is_collectible(val)) {
+                            if !(weak_k && is_collectible(key)) {
+                                self.mark_value(key);
+                            }
+                            if !(weak_v && is_collectible(val)) {
+                                self.mark_value(val);
+                            }
+                        }
+                    }
+                    if let Some(co) = &tbl.co_state
+                        && let Ok(state) = co.try_borrow()
+                    {
+                        self.mark_value(&state.func);
+                        for val in &state.stack {
+                            self.mark_value(val);
+                        }
+                        for val in &state.yield_values {
+                            self.mark_value(val);
+                        }
+                        for frame in &state.frames {
+                            self.mark_closure(&frame.closure);
+                            for val in frame.varargs() {
                                 self.mark_value(val);
                             }
                         }
@@ -443,9 +495,22 @@ impl GcTracker {
     /// untouched (except marking); clearing, pruning and flips happen in
     /// `sweep_finish` after the driver settles finalizers.
     pub fn collect_plan(&mut self, stack: &[Value], globals: &Globals) -> SweepPlan {
+        self.collect_plan_with_roots(stack, globals, |_| {})
+    }
+
+    /// Like [`Self::collect_plan`], letting the VM mark additional roots
+    /// (frames, modules, hooks, tasks) after young promotion and before propagation.
+    pub fn collect_plan_with_roots(
+        &mut self,
+        stack: &[Value],
+        globals: &Globals,
+        mark_extra: impl FnOnce(&mut Self),
+    ) -> SweepPlan {
+        self.pending_doomed_closures.clear();
         let mut dropped = self.flush_young();
         if self.state == GCState::Pause {
             self.mark_roots(stack, globals);
+            mark_extra(self);
         }
         while self.state == GCState::Propagate {
             self.propagate_all();
@@ -482,38 +547,79 @@ impl GcTracker {
             };
         }
 
-        // Count internal references between candidate white tables, plus
-        // references held by live weak tables: a value kept only through
-        // weak links is garbage, so those links count as internal.
+        // Count internal references between candidate white tables, references
+        // through purely white-internal closures (breaking Table <-> Closure
+        // cycles), and references held by live weak tables.
         let mut internal_ref_counts: FxHashMap<*const RefCell<VmTable>, usize> =
             FxHashMap::default();
+        let mut white_closures: FxHashMap<*const VmClosure, (Rc<VmClosure>, usize)> =
+            FxHashMap::default();
+        let mut spared_closures: FxHashSet<*const VmClosure> = FxHashSet::default();
         {
-            let count_ref = |val: &Value,
-                             white_tables: &FxHashMap<
-                *const RefCell<VmTable>,
-                Rc<RefCell<VmTable>>,
-            >,
-                             internal_ref_counts: &mut FxHashMap<
-                *const RefCell<VmTable>,
-                usize,
-            >| {
-                if let Some(target_ptr) = val.table_ptr()
-                    && white_tables.contains_key(&target_ptr)
-                {
-                    *internal_ref_counts.entry(target_ptr).or_insert(0) += 1;
+            let mut closure_queue: Vec<Rc<VmClosure>> = Vec::new();
+            fn note_white_val(
+                val: &Value,
+                white_tables: &FxHashMap<*const RefCell<VmTable>, Rc<RefCell<VmTable>>>,
+                internal_ref_counts: &mut FxHashMap<*const RefCell<VmTable>, usize>,
+                white_closures: &mut FxHashMap<*const VmClosure, (Rc<VmClosure>, usize)>,
+                closure_queue: &mut Vec<Rc<VmClosure>>,
+            ) {
+                match val.view() {
+                    ValueView::Table(t) => {
+                        let target_ptr = t.as_ptr();
+                        if white_tables.contains_key(&target_ptr) {
+                            *internal_ref_counts.entry(target_ptr).or_insert(0) += 1;
+                        }
+                    }
+                    ValueView::Closure(c) => {
+                        let ptr = c.as_ptr();
+                        match white_closures.get_mut(&ptr) {
+                            Some((_, count)) => *count += 1,
+                            None => {
+                                let rc = c.to_rc();
+                                closure_queue.push(rc.clone());
+                                white_closures.insert(ptr, (rc, 1));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-            };
+            }
             for rc in white_tables.values() {
                 let tbl = rc.borrow();
                 for val in &tbl.array {
-                    count_ref(val, &white_tables, &mut internal_ref_counts);
+                    note_white_val(
+                        val,
+                        &white_tables,
+                        &mut internal_ref_counts,
+                        &mut white_closures,
+                        &mut closure_queue,
+                    );
                 }
                 for val in tbl.fields.values() {
-                    count_ref(val, &white_tables, &mut internal_ref_counts);
+                    note_white_val(
+                        val,
+                        &white_tables,
+                        &mut internal_ref_counts,
+                        &mut white_closures,
+                        &mut closure_queue,
+                    );
                 }
                 for (key, val) in tbl.general.iter().flat_map(|g| g.values()) {
-                    count_ref(key, &white_tables, &mut internal_ref_counts);
-                    count_ref(val, &white_tables, &mut internal_ref_counts);
+                    note_white_val(
+                        key,
+                        &white_tables,
+                        &mut internal_ref_counts,
+                        &mut white_closures,
+                        &mut closure_queue,
+                    );
+                    note_white_val(
+                        val,
+                        &white_tables,
+                        &mut internal_ref_counts,
+                        &mut white_closures,
+                        &mut closure_queue,
+                    );
                 }
                 if let Some(mt) = &tbl.metatable {
                     let target_ptr = Rc::as_ptr(mt);
@@ -522,24 +628,139 @@ impl GcTracker {
                     }
                 }
             }
-            // Live-but-weak holders: their values are unmarked by design,
+            // Transitively discover closures reached only via closed upvalues
+            // of closures held by white tables, counting intra-white closure edges.
+            let mut visited_upvals: FxHashSet<*const crate::vm::value::Upvalue> =
+                FxHashSet::default();
+            while let Some(closure) = closure_queue.pop() {
+                for upval in &closure.upvalues {
+                    if upval.is_open() {
+                        continue;
+                    }
+                    if !visited_upvals.insert(Rc::as_ptr(upval)) {
+                        continue;
+                    }
+                    upval.with_closed(|val| {
+                        if let ValueView::Closure(inner) = val.view() {
+                            let ptr = inner.as_ptr();
+                            match white_closures.get_mut(&ptr) {
+                                Some((_, count)) => *count += 1,
+                                None => {
+                                    let rc = inner.to_rc();
+                                    closure_queue.push(rc.clone());
+                                    white_closures.insert(ptr, (rc, 1));
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            // Any closure whose strong_count exceeds its white-internal refs
+            // has an external holder: spare it and everything it reaches.
+            let mut spared_c_frontier: Vec<Rc<VmClosure>> = Vec::new();
+            for (&ptr, (rc, internal)) in &white_closures {
+                let strong = Rc::strong_count(rc) - 1;
+                if strong > *internal && spared_closures.insert(ptr) {
+                    spared_c_frontier.push(rc.clone());
+                }
+            }
+            while let Some(closure) = spared_c_frontier.pop() {
+                for upval in &closure.upvalues {
+                    if upval.is_open() {
+                        continue;
+                    }
+                    upval.with_closed(|val| {
+                        if let ValueView::Closure(inner) = val.view() {
+                            let ptr = inner.as_ptr();
+                            if white_closures.contains_key(&ptr) && spared_closures.insert(ptr) {
+                                spared_c_frontier.push(inner.to_rc());
+                            }
+                        }
+                    });
+                }
+            }
+            // Purely white-internal closures contribute internal table refs
+            // only through closed upvalues not shared with any spared/live
+            // closure (counted once per distinct upvalue).
+            let mut non_spared_upvals: FxHashMap<*const crate::vm::value::Upvalue, usize> =
+                FxHashMap::default();
+            for (&ptr, (closure, _)) in &white_closures {
+                if spared_closures.contains(&ptr) {
+                    continue;
+                }
+                for upval in &closure.upvalues {
+                    if !upval.is_open() {
+                        *non_spared_upvals.entry(Rc::as_ptr(upval)).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut counted_upvals: FxHashSet<*const crate::vm::value::Upvalue> =
+                FxHashSet::default();
+            for (&ptr, (closure, _)) in &white_closures {
+                if spared_closures.contains(&ptr) {
+                    continue;
+                }
+                for upval in &closure.upvalues {
+                    let uv_ptr = Rc::as_ptr(upval);
+                    if upval.is_open()
+                        || non_spared_upvals.get(&uv_ptr).copied() != Some(Rc::strong_count(upval))
+                        || !counted_upvals.insert(uv_ptr)
+                    {
+                        continue;
+                    }
+                    upval.with_closed(|val| {
+                        if let Some(target_ptr) = val.table_ptr()
+                            && white_tables.contains_key(&target_ptr)
+                        {
+                            *internal_ref_counts.entry(target_ptr).or_insert(0) += 1;
+                        }
+                    });
+                }
+            }
+
+            // Live-but-weak holders: their weak entries are unmarked by design,
             // so without this their targets would look externally held.
             if self.has_weak_tables {
-                for (ptr, (weak_rc, header)) in &self.tables {
+                for (weak_rc, header) in self.tables.values() {
                     if header.color != GcColor::Black {
                         continue;
                     }
                     let Some(rc) = weak_rc.upgrade() else {
                         continue;
                     };
-                    if !rc.borrow().metatable.is_some() || !table_weak_values(&rc) {
+                    if rc.borrow().metatable.is_none() {
                         continue;
                     }
-                    let _ = ptr;
+                    let weak_v = table_weak_values(&rc);
+                    let weak_k = table_weak_keys(&rc);
+                    if !weak_v && !weak_k {
+                        continue;
+                    }
                     let tbl = rc.borrow();
-                    let general = tbl.general.iter().flat_map(|g| g.values().map(|(_, v)| v));
-                    for val in tbl.array.iter().chain(tbl.fields.values()).chain(general) {
-                        count_ref(val, &white_tables, &mut internal_ref_counts);
+                    if weak_v {
+                        for val in tbl.array.iter().chain(tbl.fields.values()) {
+                            if let Some(target_ptr) = val.table_ptr()
+                                && white_tables.contains_key(&target_ptr)
+                            {
+                                *internal_ref_counts.entry(target_ptr).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    if let Some(general) = &tbl.general {
+                        for (key, val) in general.values() {
+                            if weak_k
+                                && let Some(target_ptr) = key.table_ptr()
+                                && white_tables.contains_key(&target_ptr)
+                            {
+                                *internal_ref_counts.entry(target_ptr).or_insert(0) += 1;
+                            }
+                            if weak_v
+                                && let Some(target_ptr) = val.table_ptr()
+                                && white_tables.contains_key(&target_ptr)
+                            {
+                                *internal_ref_counts.entry(target_ptr).or_insert(0) += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -630,6 +851,62 @@ impl GcTracker {
             }
         }
 
+        // Collect purely white-internal closures that are not reachable from
+        // spared or finalizer-queued tables so `sweep_begin` can break any
+        // self-referential closure cycles safely.
+        if !white_closures.is_empty() {
+            let mut keep_closures = spared_closures;
+            let mut keep_frontier: Vec<Rc<VmClosure>> = Vec::new();
+            let mut mark_keep_table = |rc: &Rc<RefCell<VmTable>>| {
+                let tbl = rc.borrow();
+                let general_vals = tbl
+                    .general
+                    .iter()
+                    .flat_map(|g| g.values().flat_map(|(k, v)| [k, v]));
+                for val in tbl
+                    .array
+                    .iter()
+                    .chain(tbl.fields.values())
+                    .chain(general_vals)
+                {
+                    if let ValueView::Closure(c) = val.view() {
+                        let ptr = c.as_ptr();
+                        if white_closures.contains_key(&ptr) && keep_closures.insert(ptr) {
+                            keep_frontier.push(c.to_rc());
+                        }
+                    }
+                }
+            };
+            for &ptr in &spared {
+                if let Some(rc) = white_tables.get(&ptr) {
+                    mark_keep_table(rc);
+                }
+            }
+            for (rc, _) in &queue {
+                mark_keep_table(rc);
+            }
+            while let Some(c) = keep_frontier.pop() {
+                for upval in &c.upvalues {
+                    if upval.is_open() {
+                        continue;
+                    }
+                    upval.with_closed(|val| {
+                        if let ValueView::Closure(inner) = val.view() {
+                            let ptr = inner.as_ptr();
+                            if white_closures.contains_key(&ptr) && keep_closures.insert(ptr) {
+                                keep_frontier.push(inner.to_rc());
+                            }
+                        }
+                    });
+                }
+            }
+            for (ptr, (rc, _)) in white_closures {
+                if !keep_closures.contains(&ptr) {
+                    self.pending_doomed_closures.push(rc);
+                }
+            }
+        }
+
         SweepPlan {
             plain,
             dropped,
@@ -689,10 +966,12 @@ impl GcTracker {
         (Some(ptr), freed)
     }
 
-    /// Drops dead values from a surviving weak table. Array slots become nil
+    /// Drops dead entries from a surviving weak table. Array slots become nil
     /// rather than being removed, so later indices keep their positions.
     fn prune_weak_table(
         tbl: &mut VmTable,
+        weak_k: bool,
+        weak_v: bool,
         doomed_tables: &FxHashSet<*const RefCell<VmTable>>,
         doomed_buffers: &FxHashSet<*const RefCell<VmBuffer>>,
     ) {
@@ -701,31 +980,29 @@ impl GcTracker {
             ValueView::Buffer(b) => doomed_buffers.contains(&b.as_ptr()),
             _ => false,
         };
-        for slot in tbl.array.iter_mut() {
-            if dead(slot) {
-                *slot = Value::NIL;
+        if weak_v {
+            for slot in tbl.array.iter_mut() {
+                if dead(slot) {
+                    *slot = Value::NIL;
+                }
             }
+            while tbl.array.last().is_some_and(|v| v.is_nil()) {
+                tbl.array.pop();
+            }
+            tbl.fields.retain(|_, v| !dead(v));
         }
-        while tbl.array.last().is_some_and(|v| v.is_nil()) {
-            tbl.array.pop();
-        }
-        tbl.fields.retain(|_, v| !dead(v));
         if let Some(general) = &mut tbl.general {
-            general.retain(|_, (_, v)| !dead(v));
+            general.retain(|_, (k, v)| !(weak_k && dead(k)) && !(weak_v && dead(v)));
             if general.is_empty() {
                 tbl.general = None;
             }
         }
     }
 
-    /// Finishes a collection started by `collect_plan`: clears plain
-    /// garbage and settled-cleared finalizables, sweeps buffers, prunes
-    /// dead entries from surviving BLACK weak tables (spared and preserved
-    /// tables are never pruned — their values were deliberately unmarked),
-    /// then flips colors and recomputes the threshold.
-    /// Stages a sweep: snapshots buffer decisions and the weak-prune
-    /// list, parks everything in cursor fields. Nothing is freed yet;
-    /// the first `sweep_slice` call starts freeing.
+    /// Stages a sweep: snapshots buffer decisions, prunes surviving BLACK weak
+    /// tables immediately while doomed objects are still allocated (preventing
+    /// ABA address reuse across incremental slices), breaks doomed closure
+    /// cycles, and parks table/buffer cleanup in cursor fields.
     pub fn sweep_begin(
         &mut self,
         plain: Vec<Rc<RefCell<VmTable>>>,
@@ -739,21 +1016,77 @@ impl GcTracker {
         for ptr in settled_cleared {
             doomed_tables.insert(ptr);
         }
+        for rc in &plain {
+            doomed_tables.insert(Rc::as_ptr(rc));
+        }
+
+        // Weak survivors to prune before any doomed object is dropped.
+        let weak_black: Vec<(Rc<RefCell<VmTable>>, bool, bool)> = if self.has_weak_tables {
+            self.tables
+                .iter()
+                .filter_map(|(_, (weak_rc, header))| {
+                    if header.color == GcColor::Black {
+                        let rc = weak_rc.upgrade()?;
+                        if rc.borrow().metatable.is_none() {
+                            return None;
+                        }
+                        let wk = table_weak_keys(&rc);
+                        let wv = table_weak_values(&rc);
+                        (wk || wv).then_some((rc, wk, wv))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.has_weak_tables = !weak_black.is_empty();
+
+        // Count buffer references held solely by live weak tables so buffers
+        // in 0, 1, or N weak tables are decided accurately without `> 2`.
+        let mut weak_buf_refs: FxHashMap<*const RefCell<VmBuffer>, usize> = FxHashMap::default();
+        for (rc, wk, wv) in &weak_black {
+            let tbl = rc.borrow();
+            if *wv {
+                for val in tbl.array.iter().chain(tbl.fields.values()) {
+                    if let ValueView::Buffer(b) = val.view() {
+                        *weak_buf_refs.entry(b.as_ptr()).or_insert(0) += 1;
+                    }
+                }
+            }
+            if let Some(general) = &tbl.general {
+                for (k, v) in general.values() {
+                    if *wk
+                        && let ValueView::Buffer(b) = k.view()
+                    {
+                        *weak_buf_refs.entry(b.as_ptr()).or_insert(0) += 1;
+                    }
+                    if *wv
+                        && let ValueView::Buffer(b) = v.view()
+                    {
+                        *weak_buf_refs.entry(b.as_ptr()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
 
         let mut doomed_buffers: FxHashSet<*const RefCell<VmBuffer>> = FxHashSet::default();
         let mut to_remove_buffers = Vec::new();
         for (&ptr, (weak_buf, header)) in self.buffers.iter_mut() {
             if header.color == GcColor::White0 || header.color == GcColor::White1 {
                 match weak_buf.upgrade() {
-                    Some(rc) if Rc::strong_count(&rc) > 2 => {
-                        header.color = self.current_white.other_white();
-                    }
-                    Some(_) => {
-                        doomed_buffers.insert(ptr);
-                        to_remove_buffers.push(ptr);
+                    Some(rc) => {
+                        let strong = Rc::strong_count(&rc) - 1;
+                        let weak_refs = weak_buf_refs.get(&ptr).copied().unwrap_or(0);
+                        if strong > weak_refs {
+                            header.color = self.current_white.other_white();
+                        } else {
+                            doomed_buffers.insert(ptr);
+                            to_remove_buffers.push(ptr);
+                        }
                     }
                     None => {
-                        doomed_buffers.insert(ptr);
                         to_remove_buffers.push(ptr);
                     }
                 }
@@ -762,39 +1095,51 @@ impl GcTracker {
             }
         }
 
-        // Weak survivors to prune once all clearing is done. Upgraded now
-        // so they cannot vanish mid-sweep.
-        let weak_black: Vec<Rc<RefCell<VmTable>>> = if self.has_weak_tables {
-            self.tables
-                .iter()
-                .filter_map(|(_, (weak_rc, header))| {
-                    if header.color == GcColor::Black {
-                        weak_rc.upgrade()
-                    } else {
-                        None
+        // Prune weak tables now while all doomed tables and buffers are still
+        // pinned in `plain` / `self.buffers`, preventing ABA pointer reuse.
+        for (rc, wk, wv) in weak_black {
+            Self::prune_weak_table(
+                &mut rc.borrow_mut(),
+                wk,
+                wv,
+                &doomed_tables,
+                &doomed_buffers,
+            );
+        }
+
+        // Break closed-upvalue cycles in doomed closures only for upvalues not
+        // shared with any live closure.
+        let doomed_closures = std::mem::take(&mut self.pending_doomed_closures);
+        if !doomed_closures.is_empty() {
+            let mut upval_counts: FxHashMap<*const crate::vm::value::Upvalue, usize> =
+                FxHashMap::default();
+            for c in &doomed_closures {
+                for uv in &c.upvalues {
+                    if !uv.is_open() {
+                        *upval_counts.entry(Rc::as_ptr(uv)).or_insert(0) += 1;
                     }
-                })
-                .filter(|rc| rc.borrow().metatable.is_some() && table_weak_values(rc))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        self.has_weak_tables = !weak_black.is_empty();
+                }
+            }
+            for c in &doomed_closures {
+                for uv in &c.upvalues {
+                    if !uv.is_open()
+                        && upval_counts.get(&Rc::as_ptr(uv)).copied() == Some(Rc::strong_count(uv))
+                    {
+                        uv.set_closed(Value::NIL);
+                    }
+                }
+            }
+        }
 
         self.sweep_plain = plain;
         self.sweep_buf_remove = to_remove_buffers;
-        self.sweep_weak = weak_black;
-        self.sweep_doomed_tables = doomed_tables;
-        self.sweep_doomed_buffers = doomed_buffers;
         self.sweep_freed = settled_freed + dropped;
         self.sweeping = true;
     }
 
     /// Performs up to `budget` units of staged sweep work (one cleared
-    /// table / removed entry / pruned table each) and returns true when
-    /// the sweep is fully done (pruned, colors flipped, threshold
-    /// recomputed). Pruning and flipping run in the final call only, once
-    /// every doomed set is complete.
+    /// table or removed buffer entry each) and returns true when the sweep
+    /// is fully done (colors flipped, threshold recomputed).
     pub fn sweep_slice(&mut self, budget: usize) -> bool {
         if !self.sweeping {
             return true;
@@ -817,9 +1162,6 @@ impl GcTracker {
                 if !self.pinned.is_empty() {
                     self.pinned.remove(&ptr);
                 }
-                if !self.sweep_weak.is_empty() {
-                    self.sweep_doomed_tables.insert(ptr);
-                }
                 remaining -= 1;
                 continue;
             }
@@ -836,13 +1178,6 @@ impl GcTracker {
         if !self.sweep_plain.is_empty() || !self.sweep_buf_remove.is_empty() {
             return false;
         }
-        for rc in std::mem::take(&mut self.sweep_weak) {
-            Self::prune_weak_table(
-                &mut rc.borrow_mut(),
-                &self.sweep_doomed_tables,
-                &self.sweep_doomed_buffers,
-            );
-        }
         for (_, header) in self.tables.values_mut() {
             if header.color == GcColor::Black {
                 header.color = self.current_white.other_white();
@@ -852,7 +1187,8 @@ impl GcTracker {
         self.sweep_freed = 0;
         self.current_white = self.current_white.other_white();
         self.state = GCState::Pause;
-        self.threshold = (self.bytes_allocated * self.pause_multiplier / 100).max(1024 * 1024);
+        self.threshold = (self.bytes_allocated.saturating_mul(self.pause_multiplier) / 100)
+            .max(1024 * 1024);
         self.sweeping = false;
         true
     }

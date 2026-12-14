@@ -96,7 +96,7 @@ impl VM {
             let i = key.as_inline_int_unchecked();
             if i >= 1 {
                 let idx = i as usize - 1;
-                if idx < tbl.array.len() {
+                if idx < tbl.array.len() && (!tbl.array[idx].is_nil() || tbl.metatable.is_none()) {
                     tbl.array[idx].assign_ref(val);
                     return true;
                 } else if idx == tbl.array.len() && tbl.metatable.is_none() && tbl.general.is_none()
@@ -109,7 +109,7 @@ impl VM {
         }
         if let Some(k) = key.as_str_ref() {
             if tbl.metatable.is_none() {
-                tbl.fields.set_by_vmstr(k.as_ptr(), k.vm_str(), val);
+                tbl.fields.set_by_vmstr(k, val);
                 return true;
             } else if let Some(slot) = tbl.fields.get_mut_by_vmstr(k.as_ptr(), k.vm_str()) {
                 slot.assign_ref(val);

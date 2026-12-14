@@ -38,6 +38,22 @@ pub fn verify_proto(proto: &Proto) -> Result<(), BytecodeVerifyError> {
     verify_proto_depth(proto, 0)
 }
 
+/// Verifies a top-level chunk prototype (entry script or module), which
+/// executes with no enclosing frame and therefore cannot declare upvalues.
+pub fn verify_root_proto(proto: &Proto) -> Result<(), BytecodeVerifyError> {
+    if !proto.upvalues.is_empty() {
+        return Err(BytecodeVerifyError {
+            message: format!(
+                "root prototype cannot declare upvalues ({})",
+                proto.upvalues.len()
+            ),
+            proto_name: proto.name.clone(),
+            pc: None,
+        });
+    }
+    verify_proto(proto)
+}
+
 fn verify_proto_depth(proto: &Proto, depth: usize) -> Result<(), BytecodeVerifyError> {
     if depth >= MAX_VERIFY_DEPTH {
         return Err(BytecodeVerifyError {
@@ -55,6 +71,35 @@ fn verify_proto_depth(proto: &Proto, depth: usize) -> Result<(), BytecodeVerifyE
     let num_protos = proto.protos.len();
     let num_upvalues = proto.upvalues.len();
     let num_insts = proto.instructions.len();
+    let num_get_imports = proto
+        .instructions
+        .iter()
+        .filter(|i| matches!(i, Instruction::GetImport { .. }))
+        .count();
+
+    if !proto.lines.is_empty() && proto.lines.len() != num_insts {
+        return Err(BytecodeVerifyError {
+            message: format!(
+                "line table length {} does not match instruction count ({})",
+                proto.lines.len(),
+                num_insts
+            ),
+            proto_name: name,
+            pc: None,
+        });
+    }
+
+    if !proto.upvalue_names.is_empty() && proto.upvalue_names.len() != num_upvalues {
+        return Err(BytecodeVerifyError {
+            message: format!(
+                "upvalue name count {} does not match upvalues count ({})",
+                proto.upvalue_names.len(),
+                num_upvalues
+            ),
+            proto_name: name,
+            pc: None,
+        });
+    }
 
     // A call clears the parameter registers the caller did not pass, which
     // must lie inside the register window the call reserves.
@@ -211,11 +256,21 @@ fn verify_proto_depth(proto: &Proto, depth: usize) -> Result<(), BytecodeVerifyE
                 dst,
                 mod_k,
                 field_k,
-                site: _,
+                site,
             } => {
                 check_reg(*dst, pc)?;
                 check_const(*mod_k, pc)?;
                 check_const(*field_k, pc)?;
+                if *site as usize >= num_get_imports {
+                    return Err(BytecodeVerifyError {
+                        message: format!(
+                            "import cache site {} exceeds GetImport count ({})",
+                            site, num_get_imports
+                        ),
+                        proto_name: name.clone(),
+                        pc: Some(pc),
+                    });
+                }
             }
             Instruction::SetTableK { table, key_k, val } => {
                 check_reg(*table, pc)?;
@@ -229,8 +284,10 @@ fn verify_proto_depth(proto: &Proto, depth: usize) -> Result<(), BytecodeVerifyE
             Instruction::SetList { table, base, count } => {
                 check_reg(*table, pc)?;
                 // base .. base+count must all be valid, unless the count comes
-                // from the runtime stack top
-                if *count != MULTRET {
+                // from the runtime stack top (which still requires a valid base).
+                if *count == MULTRET {
+                    check_reg(*base, pc)?;
+                } else if *count > 0 {
                     check_reg_range(*base, *count as usize, pc)?;
                 }
             }
@@ -333,7 +390,9 @@ fn verify_proto_depth(proto: &Proto, depth: usize) -> Result<(), BytecodeVerifyE
                 }
             }
             Instruction::Return { base, count } => {
-                if *count > 0 && *count != MULTRET {
+                if *count == MULTRET {
+                    check_reg(*base, pc)?;
+                } else if *count > 0 {
                     // Return range: base .. base+count-1
                     check_reg_range(*base, *count as usize, pc)?;
                 }

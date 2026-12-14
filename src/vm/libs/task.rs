@@ -28,7 +28,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -131,6 +131,39 @@ impl Default for Scheduler {
 }
 
 impl Scheduler {
+    /// Visits every GC-reachable value held by queued, sleeping, polling, or
+    /// background-waiting tasks so collection does not miss live roots.
+    pub(crate) fn for_each_root(&self, mut f: impl FnMut(&Value)) {
+        for (thread, args) in &self.deferred {
+            f(thread);
+            for v in args {
+                f(v);
+            }
+        }
+        for (thread, wake) in self.sleeping.values() {
+            f(thread);
+            if let Wake::Args(args) = wake {
+                for v in args {
+                    f(v);
+                }
+            }
+        }
+        for (thread, wake) in &self.ready {
+            f(thread);
+            if let Wake::Args(args) = wake {
+                for v in args {
+                    f(v);
+                }
+            }
+        }
+        for (thread, _) in &self.pollers {
+            f(thread);
+        }
+        for thread in self.waiting.values() {
+            f(thread);
+        }
+    }
+
     fn sleep_until(&mut self, at: Instant, thread: Value, wake: Wake) {
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -289,7 +322,9 @@ fn resume_with(vm: &mut VM, thread: Value, wake: Wake) {
             Err(err) => Some(err),
         };
         if let Some(message) = failure {
-            eprintln!("task error: {}", message);
+            if !vm.limits.is_tripped() {
+                eprintln!("task error: {}", message);
+            }
             vm.tasks.failed += 1;
         }
     }
@@ -344,6 +379,9 @@ fn task_wait(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
         return coroutine::coroutine_yield(vm, &[]);
     }
     run_until(vm, Some(at));
+    if let Some(err) = vm.limits.tripped_error() {
+        return Err(err);
+    }
     Ok(vec![Value::float(start.elapsed().as_secs_f64())])
 }
 
@@ -354,6 +392,7 @@ fn task_cancel(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
         .first()
         .filter(|v| v.type_name() == "thread")
         .and_then(Value::as_table)
+        .filter(|t| t.borrow().co_state.is_some())
     else {
         return Err("bad argument #1 to 'task.cancel' (thread expected)".to_string());
     };
@@ -546,8 +585,21 @@ fn run_pass(vm: &mut VM, budget: Option<Duration>) -> bool {
 /// event loop instead, so input is handled as it arrives and the waker (see
 /// `set_waker`) ends the wait when background work finishes.
 fn run_until(vm: &mut VM, until: Option<Instant>) {
+    const INTERRUPT_POLL: Duration = Duration::from_millis(50);
     loop {
+        if vm.limits.check_interrupt().is_err() {
+            return;
+        }
+        if let Some(dl) = vm.limits.deadline
+            && Instant::now() >= dl
+        {
+            vm.limits.tripped = Some(crate::vm::limits::LimitViolation::DeadlineExceeded);
+            return;
+        }
         let ran = run_pass(vm, None);
+        if vm.limits.is_tripped() {
+            return;
+        }
         if until.is_some_and(|u| u <= Instant::now()) {
             return;
         }
@@ -555,7 +607,7 @@ fn run_until(vm: &mut VM, until: Option<Instant>) {
             continue;
         }
         let next = vm.tasks.earliest_deadline();
-        let wake = match (next, until) {
+        let mut wake = match (next, until) {
             (Some(n), Some(u)) => Some(n.min(u)),
             (Some(n), None) => Some(n),
             (None, Some(u)) => Some(u),
@@ -564,10 +616,16 @@ fn run_until(vm: &mut VM, until: Option<Instant>) {
             (None, None) if vm.tasks.waiting.is_empty() => return,
             (None, None) => None,
         };
+        if let Some(dl) = vm.limits.deadline {
+            wake = Some(wake.map_or(dl, |w| w.min(dl)));
+        }
         if !vm.tasks.pollers.is_empty()
             && let Some(wake) = wake
         {
-            service_pollers(vm, wake.saturating_duration_since(Instant::now()));
+            let slice = wake
+                .saturating_duration_since(Instant::now())
+                .min(INTERRUPT_POLL);
+            service_pollers(vm, slice);
             continue;
         }
         if vm.tasks.waiting.is_empty() {
@@ -575,22 +633,17 @@ fn run_until(vm: &mut VM, until: Option<Instant>) {
             if let Some(wake) = wake
                 && wake > now
             {
-                std::thread::sleep(wake - now);
+                std::thread::sleep((wake - now).min(INTERRUPT_POLL));
             }
             continue;
         }
-        let received = match wake {
-            Some(wake) => vm
-                .tasks
-                .completions
-                .recv_timeout(wake.saturating_duration_since(Instant::now())),
-            // The scheduler holds a sender itself, so this cannot fail.
-            None => vm
-                .tasks
-                .completions
-                .recv()
-                .map_err(|_| RecvTimeoutError::Disconnected),
+        let timeout = match wake {
+            Some(wake) => wake
+                .saturating_duration_since(Instant::now())
+                .min(INTERRUPT_POLL),
+            None => INTERRUPT_POLL,
         };
+        let received = vm.tasks.completions.recv_timeout(timeout);
         if let Ok(completion) = received {
             file_completion(vm, completion);
         }
@@ -602,6 +655,9 @@ fn run_until(vm: &mut VM, until: Option<Instant>) {
 /// any task raised an error, after the others have run.
 pub fn run_until_idle(vm: &mut VM) -> Result<(), String> {
     run_until(vm, None);
+    if let Some(err) = vm.limits.tripped_error() {
+        return Err(err);
+    }
     debug_assert!(vm.tasks.is_idle());
     match std::mem::take(&mut vm.tasks.failed) {
         0 => Ok(()),

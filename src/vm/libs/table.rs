@@ -156,6 +156,14 @@ fn table_create(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let value = args.get(1).cloned().unwrap_or(Value::NIL);
     let mut table = VmTable::new();
     if !value.is_nil() {
+        let est = 64usize.saturating_add((n as usize).saturating_mul(std::mem::size_of::<Value>()));
+        if let Some(limit) = vm.limits.heap_limit_bytes
+            && vm.gc.bytes_allocated.saturating_add(est) > limit
+        {
+            vm.gc_collect()?;
+            vm.limits
+                .check_heap(vm.gc.bytes_allocated.saturating_add(est))?;
+        }
         table.array = vec![value; n as usize];
     }
     Ok(vec![new_table(vm, table)])
@@ -262,11 +270,24 @@ fn table_clone(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
         copy.fields = tbl.fields.clone();
         copy.general = tbl.general.clone();
         copy.metatable = tbl.metatable.clone();
-        // Cloned coroutine handles share the one coroutine state.
-        copy.co_state = tbl.co_state.clone();
         copy
     };
-    Ok(vec![new_table(vm, copy)])
+    let rc = Rc::new(RefCell::new(copy));
+    vm.gc.register_table(&rc);
+    if let Some(mt) = rc.borrow().metatable.clone() {
+        if mt
+            .borrow()
+            .fields
+            .get("__gc")
+            .is_some_and(|h| h.is_callable())
+        {
+            vm.gc.pin_table(&rc);
+        }
+        if crate::vm::gc::table_is_weak(&rc) {
+            vm.gc.has_weak_tables = true;
+        }
+    }
+    Ok(vec![Value::table(rc)])
 }
 
 /// Stable bottom-up merge sort with a fallible "a sorts before b" test, so
@@ -327,6 +348,9 @@ fn table_sort(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
             })
         }
     };
+    if t.borrow().frozen {
+        return Err("attempted to mutate a frozen table".to_string());
+    }
     t.borrow_mut().array = items;
     result.map(|_| Vec::new())
 }
@@ -376,7 +400,13 @@ fn table_move(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
         } else {
             Box::new(0..count)
         };
-        for k in order {
+        for (step_idx, k) in order.enumerate() {
+            if step_idx & 0x3FF == 0 {
+                vm.limits.check_interrupt()?;
+                if vm.limits.is_active() {
+                    vm.limits.step(vm.gc.bytes_allocated)?;
+                }
+            }
             let v = vm.table_get(&source, &Value::int(f + k))?;
             vm.table_set(&target, Value::int(t + k), v)?;
         }

@@ -10,9 +10,7 @@ use crate::bytecode::instruction::MULTRET;
 use crate::vm::frame::CallFrame;
 use crate::vm::machine::{HookEvent, RUNNING_FRAME, VM};
 use crate::vm::ops;
-use crate::vm::value::{
-    INLINE_INT_MAX, INLINE_INT_MIN, TAG_RC_START, Upvalue, Value, ValueView, VmClosure, VmTable,
-};
+use crate::vm::value::{TAG_RC_START, Upvalue, Value, ValueView, VmClosure, VmTable};
 
 /// A register of the running frame. The interpreter loop only calls this
 /// with indices below `base + max_registers` of a verified prototype, and
@@ -131,6 +129,13 @@ impl VM {
         if !closure.proto.is_verified() {
             crate::bytecode::verify_proto(&closure.proto).map_err(|e| e.to_string())?;
             closure.proto.mark_verified();
+        }
+        if closure.upvalues.len() < closure.proto.upvalues.len() {
+            return Err(format!(
+                "closure has {} upvalues, prototype expects {}",
+                closure.upvalues.len(),
+                closure.proto.upvalues.len()
+            ));
         }
         let window_end = base + closure.proto.max_registers as usize;
         if self.stack.len() < window_end {
@@ -714,7 +719,9 @@ impl VM {
                             let mut tbl = t.borrow_mut();
                             if !tbl.frozen {
                                 let idx = i as usize - 1;
-                                if idx < tbl.array.len() {
+                                if idx < tbl.array.len()
+                                    && (!tbl.array[idx].is_nil() || tbl.metatable.is_none())
+                                {
                                     tbl.array[idx].assign_ref(v);
                                     continue;
                                 } else if idx == tbl.array.len()
@@ -729,7 +736,7 @@ impl VM {
                             let mut tbl = t.borrow_mut();
                             if !tbl.frozen {
                                 if tbl.metatable.is_none() {
-                                    tbl.fields.set_by_vmstr(s.as_ptr(), s.vm_str(), v);
+                                    tbl.fields.set_by_vmstr(s, v);
                                     continue;
                                 } else if let Some(slot) =
                                     tbl.fields.get_mut_by_vmstr(s.as_ptr(), s.vm_str())
@@ -823,7 +830,11 @@ impl VM {
                 ExecInst::AppendArray { table, src } => {
                     let val = reg!(src).clone();
                     if let Some(t) = reg!(table).as_table() {
-                        t.borrow_mut().array.push(val);
+                        let mut tbl = t.borrow_mut();
+                        if tbl.frozen {
+                            throw!("attempted to mutate a frozen table");
+                        }
+                        tbl.array.push(val);
                     } else {
                         throw!("cannot append to non-table");
                     }
@@ -833,7 +844,7 @@ impl VM {
                     base: list,
                     count,
                 } => {
-                    let start = base + list as usize;
+                    let start = (base + list as usize).min(self.stack.len());
                     let end = if count == MULTRET {
                         self.top.max(start)
                     } else {
@@ -843,6 +854,9 @@ impl VM {
                     if let Some(t) = reg!(table).as_table() {
                         let t = t.to_rc();
                         let mut tbl = t.borrow_mut();
+                        if tbl.frozen {
+                            throw!("attempted to mutate a frozen table");
+                        }
                         tbl.array.reserve(end.saturating_sub(start));
                         tbl.array.extend(self.stack[start..end].iter().cloned());
                     } else {
@@ -2063,53 +2077,6 @@ impl VM {
                         _ => {}
                     }
                     let init = &reg!(b);
-                    let limit = &reg!(b + 1);
-                    let target_ip = (ip as isize + jump as isize) as usize;
-                    if init.is_inline_int() && limit.is_inline_int() && step.is_inline_int() {
-                        let i = init.as_inline_int_unchecked();
-                        let lim = limit.as_inline_int_unchecked();
-                        let s = step.as_inline_int_unchecked();
-                        if s != 0
-                            && let Some(diff) = i.checked_sub(s)
-                        {
-                            let iters: i128 = if (s > 0 && i <= lim) || (s < 0 && i >= lim) {
-                                ((lim as i128 - i as i128) / (s as i128)) + 1
-                            } else {
-                                0
-                            };
-                            // `ForLoopCount*` only accept inline ints, so
-                            // both the index and the count must fit in one.
-                            if (INLINE_INT_MIN..=INLINE_INT_MAX).contains(&diff)
-                                && (0..=INLINE_INT_MAX as i128).contains(&iters)
-                                && let Some(
-                                    ExecInst::ForLoop { base: fb, jump: fj }
-                                    | ExecInst::ForLoopInt { base: fb, jump: fj }
-                                    | ExecInst::ForLoopCount { base: fb, jump: fj }
-                                    | ExecInst::ForLoopCount1 { base: fb, jump: fj }
-                                    | ExecInst::ForLoopGeneric { base: fb, jump: fj },
-                                ) = code.get(target_ip).map(|c| c.get().0)
-                                && fb == b
-                            {
-                                let specialized = if s == 1 {
-                                    ExecInst::ForLoopCount1 { base: fb, jump: fj }
-                                } else {
-                                    ExecInst::ForLoopCount { base: fb, jump: fj }
-                                };
-                                code[target_ip].set(AlignedExec(specialized));
-                                set!(b, Value::int(diff));
-                                set!(b + 1, Value::int(iters as i64));
-                                jump!(jump);
-                                continue;
-                            }
-                        }
-                    }
-                    if let Some(
-                        ExecInst::ForLoopCount { base: fb, jump: fj }
-                        | ExecInst::ForLoopCount1 { base: fb, jump: fj },
-                    ) = code.get(target_ip).map(|c| c.get().0)
-                    {
-                        code[target_ip].set(AlignedExec(ExecInst::ForLoop { base: fb, jump: fj }));
-                    }
                     if init.is_inline_int()
                         && step.is_inline_int()
                         && let Some(diff) = init
@@ -2174,6 +2141,9 @@ impl VM {
                     continue;
                 }
                 ExecInst::ForLoopInt { base: b, jump } => {
+                    if !TRAP && jump < 0 {
+                        attempt!(self.limits.check_interrupt());
+                    }
                     let idx_v = &reg!(b);
                     let lim_v = &reg!(b + 1);
                     let step_v = &reg!(b + 2);
@@ -2221,6 +2191,9 @@ impl VM {
                     }
                 }
                 ExecInst::ForLoop { base: b, jump } => {
+                    if !TRAP && jump < 0 {
+                        attempt!(self.limits.check_interrupt());
+                    }
                     let idx = &reg!(b);
                     let limit = &reg!(b + 1);
                     let step = &reg!(b + 2);
@@ -2265,6 +2238,9 @@ impl VM {
                     }
                 }
                 ExecInst::ForLoopGeneric { base: b, jump } => {
+                    if !TRAP && jump < 0 {
+                        attempt!(self.limits.check_interrupt());
+                    }
                     let idx = &reg!(b);
                     let limit = &reg!(b + 1);
                     let step = &reg!(b + 2);
@@ -2815,7 +2791,7 @@ impl VM {
                         }
                         continue;
                     }
-                    let ret_start = frame.base + ret as usize;
+                    let ret_start = (frame.base + ret as usize).min(self.stack.len());
                     let ret_end = if count == MULTRET {
                         self.top.max(ret_start)
                     } else {
@@ -2969,9 +2945,12 @@ impl VM {
         let direct_table = match self.stack[iter_idx].view() {
             ValueView::Table(t) => t.borrow().metamethod("__call").is_none(),
             ValueView::Native(def)
-                if std::ptr::eq(def, crate::vm::builtins::NEXT)
+                if retc_usize >= 2
+                    && std::ptr::eq(def, crate::vm::builtins::NEXT)
                     && self.stack[iter_idx + 2].is_nil()
-                    && self.stack[iter_idx + 1].is_table() =>
+                    && self.stack[iter_idx + 1]
+                        .as_table()
+                        .is_some_and(|t| t.borrow().metamethod("__call").is_none()) =>
             {
                 let tbl = std::mem::replace(&mut self.stack[iter_idx + 1], Value::NIL);
                 self.stack[iter_idx] = tbl;

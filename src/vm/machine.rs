@@ -453,6 +453,12 @@ impl VM {
     }
 
     pub fn execute(&mut self, proto: Proto) -> Result<Value, String> {
+        if !proto.upvalues.is_empty() {
+            return Err(format!(
+                "root prototype cannot declare upvalues ({})",
+                proto.upvalues.len()
+            ));
+        }
         let closure = Rc::new(VmClosure {
             proto: Rc::new(proto),
             upvalues: Vec::new(),
@@ -546,20 +552,44 @@ impl VM {
     }
 
     pub(crate) fn gc_collect(&mut self) -> Result<(), String> {
-        while !self.gc.sweep_slice(usize::MAX) {}
+        if self.gc.in_gc {
+            return Ok(());
+        }
+        self.gc.in_gc = true;
         while !self.gc.sweep_slice(usize::MAX) {}
         let crate::vm::gc::SweepPlan {
             queue,
             internal,
             plain,
             dropped,
-        } = self.gc.collect_plan(&self.stack, &self.globals);
+        } = self
+            .gc
+            .collect_plan_with_roots(&self.stack, &self.globals, |gc| {
+                for frame in &self.frames {
+                    gc.mark_closure_rc(&frame.closure);
+                    for v in frame.varargs() {
+                        gc.mark_value(v);
+                    }
+                }
+                for v in self.modules.values() {
+                    gc.mark_value(v);
+                }
+                if let Some(hook) = &self.hook {
+                    gc.mark_value(&hook.func);
+                }
+                for v in &self.returned {
+                    gc.mark_value(v);
+                }
+                gc.mark_value(&self.string_lib);
+                self.tasks.for_each_root(|v| gc.mark_value(v));
+            });
         let (settled_cleared, settled_freed, first_err) = self.settle_queue(&queue, &internal);
         self.gc
             .sweep_finish(plain, dropped, settled_cleared, settled_freed);
         // Dead coroutine weaks need no GC decision (liveness follows the
         // handle's refcount, visible or not); drop them here every cycle.
         self.prune_co_states();
+        self.gc.in_gc = false;
         if let Some(e) = first_err {
             return Err(e);
         }
@@ -580,6 +610,9 @@ impl VM {
         for (rc, handler) in queue {
             let arg = Value::table(rc.clone());
             let res = self.call_function(handler.clone(), std::slice::from_ref(&arg));
+            // Drop `arg` before `settle_table` inspects `Rc::strong_count(rc)`,
+            // otherwise every non-erroring finalizer looks resurrected.
+            drop(arg);
             let (cleared, freed) = self.gc.settle_table(rc, res.is_ok(), internal);
             if let Some(ptr) = cleared {
                 settled_cleared.push(ptr);
@@ -599,6 +632,9 @@ impl VM {
     /// itself comes from the allocation threshold.
     pub(crate) fn gc_auto_step(&mut self) -> Result<(), String> {
         const SLICE_BUDGET: usize = 256;
+        if self.gc.in_gc {
+            return Ok(());
+        }
         if self.gc.sweeping {
             self.gc.sweep_slice(SLICE_BUDGET);
             return Ok(());
@@ -626,16 +662,38 @@ impl VM {
             self.gc.last_freed = dropped;
             return Ok(());
         }
+        self.gc.in_gc = true;
         let crate::vm::gc::SweepPlan {
             queue,
             internal,
             plain,
             dropped,
-        } = self.gc.collect_plan(&self.stack, &self.globals);
+        } = self
+            .gc
+            .collect_plan_with_roots(&self.stack, &self.globals, |gc| {
+                for frame in &self.frames {
+                    gc.mark_closure_rc(&frame.closure);
+                    for v in frame.varargs() {
+                        gc.mark_value(v);
+                    }
+                }
+                for v in self.modules.values() {
+                    gc.mark_value(v);
+                }
+                if let Some(hook) = &self.hook {
+                    gc.mark_value(&hook.func);
+                }
+                for v in &self.returned {
+                    gc.mark_value(v);
+                }
+                gc.mark_value(&self.string_lib);
+                self.tasks.for_each_root(|v| gc.mark_value(v));
+            });
         let (settled_cleared, settled_freed, first_err) = self.settle_queue(&queue, &internal);
         self.gc
             .sweep_begin(plain, dropped, settled_cleared, settled_freed);
         self.gc.sweep_slice(SLICE_BUDGET);
+        self.gc.in_gc = false;
         if let Some(e) = first_err {
             return Err(e);
         }
