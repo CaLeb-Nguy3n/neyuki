@@ -8,9 +8,15 @@
 //! resolution follows the VM's (`builtin_require`): the same order, the same
 //! base directory (the entry script's), the same files.
 //!
+//! The standard library comes from two places: `math`, `string`, `table`
+//! and `buffer` are part of the runtime (`libnyk_rt`), so requiring them
+//! needs nothing here, and the bundled modules written in Neyuki on top of
+//! runtime natives (`@neyuki/io`, `@neyuki/fs`, see [`BUNDLED_IN_NATIVE`])
+//! are compiled in from their bundled source like any other module.
+//!
 //! A module that does not exist is a build error. What a native build cannot
-//! include yet (`@neyuki/...` standard library modules, native packages with
-//! a `[native]` section, `.nykb` bytecode) is a warning, and the `require`
+//! include yet (the other standard library modules, native packages with a
+//! `[native]` section, `.nykb` bytecode) is a warning, and the `require`
 //! fails when the program runs.
 
 use std::collections::{HashMap, HashSet};
@@ -23,9 +29,20 @@ use crate::compiler::mir::{
 use crate::compiler::{self, OptLevel};
 use crate::module_loader::{Located, ModuleLoader, packages};
 
+/// The standard library modules that are part of `libnyk_rt` itself.
+pub const RUNTIME_LIBRARIES: &[&str] = &["math", "string", "table", "buffer"];
+
+/// The bundled `lib/*.nyk` modules a native build compiles in: those whose
+/// natives `libnyk_rt` has.
+pub const BUNDLED_IN_NATIVE: &[&str] = &["io", "fs"];
+
 /// One module of a project, compiled.
 pub struct ProjectModule {
+    /// Its file, or for a bundled standard library module its name
+    /// (`@neyuki/io`).
     pub path: PathBuf,
+    /// Whether it is a bundled standard library module.
+    pub bundled: bool,
     pub program: MirProgram,
     /// The strings `require` names it by, each as a constant argument
     /// somewhere in the project.
@@ -230,6 +247,11 @@ fn stdlib_names() -> HashSet<String> {
 /// What `require(spec)` finds.
 enum Resolved {
     File(PathBuf),
+    /// A bundled standard library module, by its `@neyuki/` name, with its
+    /// source.
+    Bundled(&'static str, &'static str),
+    /// A library of the runtime: nothing to compile.
+    Runtime,
     /// Something that exists, which a native build cannot include (yet),
     /// and why.
     Unsupported(String),
@@ -238,9 +260,20 @@ enum Resolved {
 /// Finds the file `require(spec)` loads, the way the VM does.
 fn resolve(spec: &str, base_dir: &Path, stdlib: &HashSet<String>) -> Result<Resolved, String> {
     let bare = spec.strip_prefix("@neyuki/").unwrap_or(spec);
+    if RUNTIME_LIBRARIES.contains(&bare) {
+        return Ok(Resolved::Runtime);
+    }
+    if BUNDLED_IN_NATIVE.contains(&bare)
+        && let Some((name, source)) = crate::vm::libs::BUNDLED_LIBRARIES
+            .iter()
+            .find(|(name, _)| name.strip_prefix("@neyuki/") == Some(bare))
+    {
+        return Ok(Resolved::Bundled(name, source));
+    }
     if stdlib.contains(bare) {
         return Ok(Resolved::Unsupported(format!(
-            "require(\"{}\"): standard library modules are not available in native builds yet",
+            "require(\"{}\"): this standard library module is not available in native builds yet \
+             (math, string, table, buffer, @neyuki/io and @neyuki/fs are)",
             spec
         )));
     }
@@ -284,9 +317,13 @@ fn resolve(spec: &str, base_dir: &Path, stdlib: &HashSet<String>) -> Result<Reso
 fn compile_file(path: &Path, opt_level: OptLevel) -> Result<MirProgram, String> {
     let source = std::fs::read_to_string(path)
         .map_err(|err| format!("failed to read {}: {}", path.display(), err))?;
+    compile_text(&source, &path.to_string_lossy(), opt_level)
+}
+
+fn compile_text(source: &str, name: &str, opt_level: OptLevel) -> Result<MirProgram, String> {
     compiler::compile_source_to_mir(
-        &source,
-        &path.to_string_lossy(),
+        source,
+        name,
         compiler::Options::RUN.with_opt_level(opt_level),
     )
 }
@@ -304,6 +341,7 @@ pub fn load(entry: &Path, opt_level: OptLevel) -> Result<Project, String> {
     };
     let mut modules = vec![ProjectModule {
         path: entry.to_path_buf(),
+        bundled: false,
         program: compile_file(entry, opt_level)?,
         names: Vec::new(),
     }];
@@ -327,8 +365,10 @@ pub fn load(entry: &Path, opt_level: OptLevel) -> Result<Project, String> {
                     continue;
                 }
             };
-            let file = match resolve(&spec, &base_dir, &stdlib) {
-                Ok(Resolved::File(file)) => file,
+            let (file, bundled_source) = match resolve(&spec, &base_dir, &stdlib) {
+                Ok(Resolved::File(file)) => (file, None),
+                Ok(Resolved::Bundled(name, source)) => (PathBuf::from(name), Some(source)),
+                Ok(Resolved::Runtime) => continue,
                 Ok(Resolved::Unsupported(why)) => {
                     let message = format!("{}: {}; it fails when the program runs", from, why);
                     if !warnings.contains(&message) {
@@ -344,12 +384,20 @@ pub fn load(entry: &Path, opt_level: OptLevel) -> Result<Project, String> {
                     continue;
                 }
             };
-            let key = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+            let key = match bundled_source {
+                Some(_) => file.clone(),
+                None => std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone()),
+            };
+            let compiled = || match bundled_source {
+                Some(source) => compile_text(source, &file.to_string_lossy(), opt_level),
+                None => compile_file(&file, opt_level),
+            };
             let id = match ids.get(&key) {
                 Some(&id) => id,
-                None => match compile_file(&file, opt_level) {
+                None => match compiled() {
                     Ok(program) => {
                         modules.push(ProjectModule {
+                            bundled: bundled_source.is_some(),
                             path: file,
                             program,
                             names: Vec::new(),

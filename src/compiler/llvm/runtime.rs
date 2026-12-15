@@ -111,6 +111,7 @@ declare ptr @__nyk_ret_buf(i32)
 declare i32 @__nyk_call_dyn(i8 zeroext, i64, i32, ptr)
 declare i32 @__nyk_tfor_step(ptr, ptr, ptr, i32)
 declare void @__nyk_module(ptr, ptr)
+declare void @__nyk_print_val(i8 zeroext, i64)
 
 "#;
 
@@ -314,6 +315,15 @@ define internal void @__nyk_module(ptr %name, ptr %closure) {
   ret void
 }
 
+; Prints one value; the inlined `print` does the work here (libnyk_rt
+; formats floats like the VM instead of with `%g`).
+define internal void @__nyk_print_val(i8 zeroext %tag, i64 %raw) {
+  %v0 = insertvalue %NykVal undef, i8 %tag, 0
+  %v = insertvalue %NykVal %v0, i64 %raw, 1
+  call void @__nyk_print_one_inline(%NykVal %v)
+  ret void
+}
+
 ; The return area (see "Calls and multiple values"): room for at least `n`
 ; values, growing and keeping what it holds.
 @__nyk_ret_area = internal global ptr null
@@ -380,6 +390,20 @@ declare i64 @llvm.fptosi.sat.i64.f64(double)
     out.push_str(match mode {
         RuntimeMode::Builtin => BUILTIN_RUNTIME,
         RuntimeMode::Extern => EXTERN_DECLS,
+    });
+    // `print` writes each value with `__nyk_print_one`: inline with printf
+    // for the built-in runtime, through libnyk_rt otherwise, which formats
+    // every value (floats, functions, buffers) as the VM does.
+    out.push_str(match mode {
+        RuntimeMode::Builtin => {
+            "define internal void @__nyk_print_one(%NykVal %v) alwaysinline {\n  \
+             call void @__nyk_print_one_inline(%NykVal %v)\n  ret void\n}\n\n"
+        }
+        RuntimeMode::Extern => {
+            "define internal void @__nyk_print_one(%NykVal %v) alwaysinline {\n  \
+             %tag = extractvalue %NykVal %v, 0\n  %raw = extractvalue %NykVal %v, 1\n  \
+             call void @__nyk_print_val(i8 zeroext %tag, i64 %raw)\n  ret void\n}\n\n"
+        }
     });
     out.push_str(
         r#"@.fmt_int = private unnamed_addr constant [5 x i8] c"%lld\00"
@@ -992,7 +1016,7 @@ define internal %NykVal @__nyk_ge(%NykVal %a, %NykVal %b) alwaysinline {
   ret %NykVal %res
 }
 
-define internal void @__nyk_print_one(%NykVal %v) {
+define internal void @__nyk_print_one_inline(%NykVal %v) {
   %tag = extractvalue %NykVal %v, 0
   %raw = extractvalue %NykVal %v, 1
   switch i8 %tag, label %p_nil [

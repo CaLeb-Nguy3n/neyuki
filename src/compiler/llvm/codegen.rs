@@ -798,6 +798,21 @@ impl<'a> FunctionEmitter<'a> {
                 &[RtArg::Ptr("%env"), RtArg::I32(*idx as usize)],
             ),
             Rvalue::ModuleImport { module, field } => {
+                // A script that assigns the global itself (`math = {...}`)
+                // reads its own table; the runtime only sees its libraries.
+                if self.collector.user_globals.contains(module) {
+                    let gsym = format!("@__nyk_glob_{}", sanitize_ident(module));
+                    let base = self.tmp();
+                    let _ = writeln!(self.out, "  {} = load %NykVal, ptr {}", base, gsym);
+                    let s = self.emit_string_ptr(field);
+                    let key = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = call %NykVal @__nyk_mk_str(ptr {})",
+                        key, s
+                    );
+                    return self.rt_call("__nyk_table_get", &[RtArg::Val(&base), RtArg::Val(&key)]);
+                }
                 let mp = self.emit_string_ptr(module);
                 let fp = self.emit_string_ptr(field);
                 self.rt_call("__nyk_import_get", &[RtArg::Ptr(&mp), RtArg::Ptr(&fp)])

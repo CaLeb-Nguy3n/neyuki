@@ -28,7 +28,9 @@ Usage: neyuki build --native [-O0|-O1] [--target <triple>] [--rt-lib <path>] [<f
 
 Compiles a script, or a project (a directory with a neyuki.toml, by default
 the working directory), to a native executable through LLVM: every module
-the entry script requires with a constant string is compiled in. clang
+the entry script requires with a constant string is compiled in, and so are
+the standard libraries math, string, table, buffer, @neyuki/io and
+@neyuki/fs. clang
 compiles the IR and links it with the runtime library libnyk_rt.a. That library is
 found with --rt-lib, else $NEYUKI_RT_LIB, else next to the neyuki
 executable; build it with

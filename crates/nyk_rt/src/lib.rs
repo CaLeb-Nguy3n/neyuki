@@ -8,8 +8,10 @@
 //! `ipairs` and `for k, v in t`), strings built by `..`, `#`, varargs,
 //! multiple return values, core builtins (`type`, `typeof`, `tostring`,
 //! `tonumber`, `int`, `float`, `assert`, `error`, `warn`, `select`,
-//! `rawequal`, `rawget`, `rawset`, `rawlen`) and `require` of the modules
-//! the program was built with work; `import_get` is a stub for now.
+//! `rawequal`, `rawget`, `rawset`, `rawlen`), the `math`, `string`,
+//! `table` and `buffer` libraries (see `stdlib.rs`), the natives that the
+//! bundled `@neyuki/io` and `@neyuki/fs` modules are written on and
+//! `require` of the modules the program was built with work.
 //!
 //! # ABI
 //!
@@ -57,8 +59,8 @@
 //! iteration order behave the same. Its address is its identity, so `==`
 //! stays pointer equality, and its elements are plain [`NykVal`]s, so it
 //! holds strings, functions and other tables alike. Tables are never freed
-//! yet, like strings and closures. Not supported: metatables, frozen tables,
-//! and indexing a string (reads nil).
+//! yet, like strings and closures. Tables can be frozen (`table.freeze`);
+//! metatables are not supported.
 //!
 //! `src/compiler/llvm/runtime.rs` in the `neyuki` crate declares the same
 //! signatures.
@@ -70,6 +72,15 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
+mod args;
+mod bufferlib;
+mod fslib;
+mod iolib;
+mod mathlib;
+mod stdlib;
+mod strlib;
+mod tablelib;
+
 pub const TAG_NIL: u8 = 0;
 pub const TAG_BOOL: u8 = 1;
 pub const TAG_INT: u8 = 2;
@@ -80,6 +91,8 @@ pub const TAG_FN: u8 = 6;
 pub const TAG_BUILTIN_PRINT: u8 = 7;
 /// A function of this runtime; `raw` is its index in [`NATIVES`].
 pub const TAG_NATIVE: u8 = 8;
+/// A buffer of bytes; `raw` points to a leaked `Vec<u8>`.
+pub const TAG_BUFFER: u8 = 9;
 
 /// A Neyuki value, laid out like `%NykVal = type { i8, i64 }`.
 #[repr(C)]
@@ -153,6 +166,7 @@ impl NykVal {
             TAG_INT | TAG_FLOAT => "number",
             TAG_STRING => "string",
             TAG_TABLE => "table",
+            TAG_BUFFER => "buffer",
             _ => "function",
         }
     }
@@ -164,6 +178,7 @@ impl NykVal {
             TAG_INT | TAG_FLOAT => c"number",
             TAG_STRING => c"string",
             TAG_TABLE => c"table",
+            TAG_BUFFER => c"buffer",
             _ => c"function",
         }
     }
@@ -176,6 +191,7 @@ impl NykVal {
             TAG_FLOAT => c"float",
             TAG_STRING => c"string",
             TAG_TABLE => c"table",
+            TAG_BUFFER => c"buffer",
             _ => c"function",
         }
     }
@@ -253,12 +269,8 @@ pub unsafe extern "C" fn __nyk_global_get(out: *mut NykVal, name: *const c_char)
         .get(name)
         .copied();
     let val = assigned
-        .or_else(|| {
-            NATIVES
-                .iter()
-                .position(|entry| entry.global && entry.name.as_bytes() == name)
-                .map(NykVal::native)
-        })
+        .or_else(|| stdlib::library(name))
+        .or_else(|| global_native(name))
         .unwrap_or(NykVal::NIL);
     // SAFETY: guaranteed by the caller.
     unsafe { put(out, val) }
@@ -321,19 +333,36 @@ pub unsafe extern "C" fn __nyk_upval_set(env: *const *mut NykVal, idx: u32, tag:
     unsafe { *__nyk_upval_cell(env, idx) = NykVal::new(tag, raw) }
 }
 
-// ---- modules (stub) --------------------------------------------------------------
+// ---- library imports -----------------------------------------------------------
 
+/// `module.field` where the compiler knows `module` is a standard library
+/// (`math.floor`, `string.format`): the field of that library, or of the
+/// global `module` when the script replaced it, else nil.
+///
 /// # Safety
 ///
-/// `out` must be valid for writing.
+/// `out` must be valid for writing, and `module` and `field` NUL-terminated
+/// strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __nyk_import_get(
     out: *mut NykVal,
-    _module: *const c_char,
-    _field: *const c_char,
+    module: *const c_char,
+    field: *const c_char,
 ) {
     // SAFETY: guaranteed by the caller.
-    unsafe { put(out, NykVal::NIL) }
+    let (module, field) = unsafe { (CStr::from_ptr(module), CStr::from_ptr(field)) };
+    let mut base = NykVal::NIL;
+    // SAFETY: `base` is valid for writing and `module` NUL-terminated.
+    unsafe { __nyk_global_get(&mut base, module.as_ptr()) };
+    let val = if base.tag == TAG_TABLE {
+        // SAFETY: table values come from this runtime.
+        unsafe { table_mut(base, false) }
+            .map_or(NykVal::NIL, |t| t.get(NykVal::string(field.to_bytes())))
+    } else {
+        NykVal::NIL
+    };
+    // SAFETY: guaranteed by the caller.
+    unsafe { put(out, val) }
 }
 
 // ---- require -----------------------------------------------------------------------
@@ -407,11 +436,18 @@ fn native_require(args: &[NykVal]) -> Cow<'_, [NykVal]> {
         let closure = modules.by_name.get(name_bytes).copied()?;
         Some((closure, modules.state.get(&closure).copied()))
     });
+    if found.is_none()
+        && let Some(lib) =
+            stdlib::library(name_bytes.strip_prefix(b"@neyuki/").unwrap_or(name_bytes))
+    {
+        return Cow::Owned(vec![lib]);
+    }
     let Some((closure, state)) = found else {
         fail(&format!(
             "cannot find module '{}': it is not compiled into this executable (a native build \
-             has the modules that require() names with a constant string, but no \
-             standard library modules or native packages yet)",
+             has the modules that require() names with a constant string, the math, string, \
+             table and buffer libraries, @neyuki/io and @neyuki/fs, but no other standard \
+             library modules or native packages yet)",
             String::from_utf8_lossy(name_bytes)
         ));
     };
@@ -514,6 +550,12 @@ struct Table {
     /// `next` can tell a key removed from the end of the array from a
     /// removed hash key. Zero when nothing was trimmed.
     array_peak: usize,
+    /// Whether writes are an error (`table.freeze`, library tables).
+    frozen: bool,
+    /// The native (an index as in [`native_entry`]) that calling this table
+    /// runs, with the table as its first argument. Scripts cannot set it;
+    /// the runtime uses it for iterators such as `string.gmatch`'s.
+    call: Option<usize>,
 }
 
 impl Table {
@@ -719,7 +761,11 @@ fn array_slot(key: i64, len: usize) -> Option<usize> {
 unsafe fn table_mut<'a>(val: NykVal, write: bool) -> Result<&'a mut Table, String> {
     if val.tag == TAG_TABLE {
         // SAFETY: guaranteed by the caller.
-        Ok(unsafe { &mut *(val.raw as usize as *mut Table) })
+        let table = unsafe { &mut *(val.raw as usize as *mut Table) };
+        if write && table.frozen {
+            return Err("attempted to mutate a frozen table".to_string());
+        }
+        Ok(table)
     } else if write {
         Err(format!(
             "attempted to set a field on a {} value",
@@ -741,7 +787,7 @@ pub unsafe extern "C" fn __nyk_table_new(out: *mut NykVal, array_cap: u32, field
     let table = Box::new(Table {
         array: Vec::with_capacity(array_cap as usize),
         hash: HashMap::with_capacity(fields_cap as usize),
-        array_peak: 0,
+        ..Table::default()
     });
     let ptr = Box::into_raw(table);
     // SAFETY: guaranteed by the caller.
@@ -749,8 +795,9 @@ pub unsafe extern "C" fn __nyk_table_new(out: *mut NykVal, array_cap: u32, field
 }
 
 /// `t[k]`. A missing key, a nil key and a NaN key read as nil; indexing
-/// anything but a table is an error, except a string, which reads nil
-/// (the VM looks it up in the string library, which this runtime lacks).
+/// anything but a table is an error, except a string, which looks the key
+/// up in the string library (so `s:upper()` works), and a buffer, which
+/// reads nil, both as in the VM.
 ///
 /// # Safety
 ///
@@ -766,6 +813,14 @@ pub unsafe extern "C" fn __nyk_table_get(
 ) {
     let base = NykVal::new(t_tag, t_raw);
     let val = if base.tag == TAG_STRING {
+        // `s:upper()` and friends: strings index the string library.
+        stdlib::library(b"string").map_or(NykVal::NIL, |lib| {
+            // SAFETY: library tables are tables of this runtime.
+            unsafe { table_mut(lib, false) }
+                .map_or(NykVal::NIL, |t| t.get(NykVal::new(k_tag, k_raw)))
+        })
+    } else if base.tag == TAG_BUFFER {
+        // Buffers have no fields; the VM reads nil too.
         NykVal::NIL
     } else {
         // SAFETY: guaranteed by the caller.
@@ -823,8 +878,8 @@ pub unsafe extern "C" fn __nyk_table_append(t_tag: u8, t_raw: i64, v_tag: u8, v_
 
 // ---- strings -----------------------------------------------------------------
 
-/// A value as text for `..` and `tostring`, numbers formatted like the
-/// generated `print` does (`%lld` and `%g`).
+/// A value as text for `..`, `tostring` and `print`, formatted like the VM
+/// does (floats in Rust's shortest round-trip form, `100.0` as `100`).
 fn to_text(val: NykVal) -> Vec<u8> {
     match val.tag {
         TAG_NIL => b"nil".to_vec(),
@@ -836,72 +891,22 @@ fn to_text(val: NykVal) -> Vec<u8> {
             }
         }
         TAG_INT => val.raw.to_string().into_bytes(),
-        TAG_FLOAT => format_g(f64::from_bits(val.raw as u64)),
+        TAG_FLOAT => format!("{}", f64::from_bits(val.raw as u64)).into_bytes(),
         // SAFETY: the generated code only makes string values from string
         // constants and from strings this runtime allocated.
         TAG_STRING => unsafe { val.str_bytes() }.to_vec(),
         TAG_TABLE => b"table".to_vec(),
+        // SAFETY: buffer values come from this runtime.
+        TAG_BUFFER => format!("buffer({})", unsafe { bufferlib::bytes(val) }.len()).into_bytes(),
         TAG_BUILTIN_PRINT => b"native function(print)".to_vec(),
         TAG_NATIVE => {
             let name = usize::try_from(val.raw)
                 .ok()
-                .and_then(|idx| NATIVES.get(idx))
+                .and_then(native_entry)
                 .map_or("unknown", |entry| entry.name);
             format!("native function({})", name).into_bytes()
         }
         _ => b"function".to_vec(),
-    }
-}
-
-/// `f` as C's `printf("%g")` writes it: 6 significant digits, trailing
-/// zeros dropped, and exponent notation (`1e+06`) when the exponent is
-/// below -4 or at least 6. Written out here rather than calling the C
-/// library's `snprintf`, which the Windows UCRT only has as an inline
-/// function, so there is no symbol to link.
-fn format_g(f: f64) -> Vec<u8> {
-    const PRECISION: i32 = 6;
-    if f.is_nan() {
-        let sign = if f.is_sign_negative() { "-" } else { "" };
-        return format!("{}nan", sign).into_bytes();
-    }
-    if f.is_infinite() {
-        return if f < 0.0 {
-            b"-inf".to_vec()
-        } else {
-            b"inf".to_vec()
-        };
-    }
-    if f == 0.0 {
-        return if f.is_sign_negative() {
-            b"-0".to_vec()
-        } else {
-            b"0".to_vec()
-        };
-    }
-    // The exponent of the value rounded to PRECISION digits decides the form.
-    let sci = format!("{:.*e}", (PRECISION - 1) as usize, f);
-    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
-    let exp: i32 = exp.parse().unwrap_or(0);
-    let text = if !(-4..PRECISION).contains(&exp) {
-        format!(
-            "{}e{}{:02}",
-            trim_fraction(mantissa),
-            if exp < 0 { '-' } else { '+' },
-            exp.unsigned_abs()
-        )
-    } else {
-        let decimals = (PRECISION - 1 - exp).max(0) as usize;
-        trim_fraction(&format!("{:.*}", decimals, f)).to_string()
-    };
-    text.into_bytes()
-}
-
-/// `digits` without trailing zeros after the decimal point (nor the point).
-fn trim_fraction(digits: &str) -> &str {
-    if digits.contains('.') {
-        digits.trim_end_matches('0').trim_end_matches('.')
-    } else {
-        digits
     }
 }
 
@@ -940,6 +945,8 @@ pub unsafe extern "C" fn __nyk_len(out: *mut NykVal, tag: u8, raw: i64) {
         TAG_STRING => unsafe { val.str_bytes() }.len() as i64,
         // SAFETY: guaranteed by the caller.
         TAG_TABLE => unsafe { table_mut(val, false) }.map_or(0, |t| t.array.len() as i64),
+        // SAFETY: buffer values come from this runtime.
+        TAG_BUFFER => unsafe { bufferlib::bytes(val) }.len() as i64,
         _ => fail("len expects string, table or buffer"),
     };
     // SAFETY: guaranteed by the caller.
@@ -975,11 +982,46 @@ pub unsafe extern "C" fn __nyk_closure(
 /// A builtin of this runtime: its arguments in, all its results out.
 type Native = for<'a> fn(&'a [NykVal]) -> Cow<'a, [NykVal]>;
 
+/// A library function (see `stdlib.rs`), whose error is raised as a
+/// runtime error by the caller.
+type LibNative = fn(&[NykVal]) -> Result<Vec<NykVal>, String>;
+
+#[derive(Clone, Copy)]
+enum Func {
+    Core(Native),
+    Lib(LibNative),
+}
+
 struct NativeEntry {
     name: &'static str,
     /// Whether `__nyk_global_get` exposes this function as a global.
     global: bool,
-    func: Native,
+    func: Func,
+}
+
+/// The native with index `idx`: the core builtins in [`NATIVES`] come
+/// first, then the library functions of [`stdlib::LIB_NATIVES`].
+fn native_entry(idx: usize) -> Option<&'static NativeEntry> {
+    NATIVES
+        .get(idx)
+        .or_else(|| stdlib::LIB_NATIVES.get(idx.checked_sub(NATIVES.len())?))
+}
+
+/// The global native called `name`, as a value.
+fn global_native(name: &[u8]) -> Option<NykVal> {
+    NATIVES
+        .iter()
+        .chain(stdlib::LIB_NATIVES)
+        .position(|entry| entry.global && entry.name.as_bytes() == name)
+        .map(NykVal::native)
+}
+
+/// Runs native `entry` with `args` and returns its results.
+fn call_native(entry: &NativeEntry, args: &[NykVal]) -> Vec<NykVal> {
+    match entry.func {
+        Func::Core(func) => func(args).into_owned(),
+        Func::Lib(func) => func(args).unwrap_or_else(|msg| fail(&msg)),
+    }
 }
 
 const NATIVE_NEXT: usize = 0;
@@ -992,97 +1034,97 @@ static NATIVES: &[NativeEntry] = &[
     NativeEntry {
         name: "next",
         global: true,
-        func: native_next,
+        func: Func::Core(native_next),
     },
     NativeEntry {
         name: "ipairs iterator",
         global: false,
-        func: native_ipairs_step,
+        func: Func::Core(native_ipairs_step),
     },
     NativeEntry {
         name: "select",
         global: true,
-        func: native_select,
+        func: Func::Core(native_select),
     },
     NativeEntry {
         name: "require",
         global: true,
-        func: native_require,
+        func: Func::Core(native_require),
     },
     NativeEntry {
         name: "type",
         global: true,
-        func: native_type,
+        func: Func::Core(native_type),
     },
     NativeEntry {
         name: "typeof",
         global: true,
-        func: native_typeof,
+        func: Func::Core(native_typeof),
     },
     NativeEntry {
         name: "tostring",
         global: true,
-        func: native_tostring,
+        func: Func::Core(native_tostring),
     },
     NativeEntry {
         name: "tonumber",
         global: true,
-        func: native_tonumber,
+        func: Func::Core(native_tonumber),
     },
     NativeEntry {
         name: "int",
         global: true,
-        func: native_int,
+        func: Func::Core(native_int),
     },
     NativeEntry {
         name: "float",
         global: true,
-        func: native_float,
+        func: Func::Core(native_float),
     },
     NativeEntry {
         name: "assert",
         global: true,
-        func: native_assert,
+        func: Func::Core(native_assert),
     },
     NativeEntry {
         name: "error",
         global: true,
-        func: native_error,
+        func: Func::Core(native_error),
     },
     NativeEntry {
         name: "warn",
         global: true,
-        func: native_warn,
+        func: Func::Core(native_warn),
     },
     NativeEntry {
         name: "rawequal",
         global: true,
-        func: native_rawequal,
+        func: Func::Core(native_rawequal),
     },
     NativeEntry {
         name: "rawget",
         global: true,
-        func: native_rawget,
+        func: Func::Core(native_rawget),
     },
     NativeEntry {
         name: "rawset",
         global: true,
-        func: native_rawset,
+        func: Func::Core(native_rawset),
     },
     NativeEntry {
         name: "rawlen",
         global: true,
-        func: native_rawlen,
+        func: Func::Core(native_rawlen),
     },
     NativeEntry {
         name: "pairs",
         global: true,
-        func: native_pairs,
+        func: Func::Core(native_pairs),
     },
     NativeEntry {
         name: "ipairs",
         global: true,
-        func: native_ipairs,
+        func: Func::Core(native_ipairs),
     },
 ];
 
@@ -1368,7 +1410,8 @@ fn native_rawset(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     let key = args.get(1).copied().unwrap_or(NykVal::NIL);
     let val = args.get(2).copied().unwrap_or(NykVal::NIL);
     // SAFETY: `tbl` is a table of this runtime and no other borrow exists.
-    if let Err(msg) = unsafe { &mut *(tbl.raw as usize as *mut Table) }.set(key, val) {
+    let table = unsafe { table_mut(tbl, true) }.unwrap_or_else(|msg| fail(&msg));
+    if let Err(msg) = table.set(key, val) {
         fail(msg);
     }
     Cow::Owned(vec![tbl])
@@ -1515,9 +1558,11 @@ fn set_results(vals: &[NykVal]) -> u32 {
     vals.len() as u32
 }
 
-/// Calls a value that is not a function of the generated code: a builtin
-/// of this runtime. Anything else is an error. Returns the number of
-/// results, which are in the return area.
+/// Calls a value that the generated code does not call directly: a builtin
+/// of this runtime, a callable table of it (such as a `string.gmatch`
+/// iterator), and, for natives that call back into the program, a
+/// generated function or `print`. Anything else is an error. Returns the
+/// number of results, which are in the return area.
 ///
 /// # Safety
 ///
@@ -1525,8 +1570,39 @@ fn set_results(vals: &[NykVal]) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __nyk_call_dyn(tag: u8, raw: i64, argc: u32, argv: *const NykVal) -> u32 {
     let callee = NykVal::new(tag, raw);
+    // SAFETY: guaranteed by the caller.
+    let call_args = unsafe { args(argc, argv) };
+    match tag {
+        TAG_FN => {
+            let env = raw as usize as *const c_void;
+            // SAFETY: word 0 of a closure object is its code, a generated
+            // function with the signature of `ModuleChunk`.
+            let code: ModuleChunk = unsafe { std::mem::transmute(*(env as *const *const c_void)) };
+            // SAFETY: the closure object is the function's `env`, and the
+            // arguments are valid for the call.
+            return unsafe { code(env, argv, argc) };
+        }
+        TAG_BUILTIN_PRINT => {
+            print_values(call_args);
+            return 0;
+        }
+        _ => {}
+    }
     let entry = match tag {
-        TAG_NATIVE => usize::try_from(raw).ok().and_then(|idx| NATIVES.get(idx)),
+        TAG_NATIVE => usize::try_from(raw).ok().and_then(native_entry),
+        TAG_TABLE => {
+            // SAFETY: table values come from this runtime.
+            let call = unsafe { table_mut(callee, false) }
+                .ok()
+                .and_then(|t| t.call);
+            if let Some(entry) = call.and_then(native_entry) {
+                let mut with_self = Vec::with_capacity(call_args.len() + 1);
+                with_self.push(callee);
+                with_self.extend_from_slice(call_args);
+                return set_results(&call_native(entry, &with_self));
+            }
+            None
+        }
         _ => None,
     };
     let Some(entry) = entry else {
@@ -1535,9 +1611,84 @@ pub unsafe extern "C" fn __nyk_call_dyn(tag: u8, raw: i64, argc: u32, argv: *con
             callee.type_name()
         ));
     };
-    // SAFETY: guaranteed by the caller.
-    let results = (entry.func)(unsafe { args(argc, argv) });
-    set_results(&results)
+    set_results(&call_native(entry, call_args))
+}
+
+/// Calls any callable value with `args` and returns its results: how the
+/// library functions call back into the program (`table.sort`'s
+/// comparator, `string.gsub`'s replacement function).
+fn call_value(f: NykVal, call_args: &[NykVal]) -> Vec<NykVal> {
+    // SAFETY: `call_args` holds `call_args.len()` values.
+    let n = unsafe { __nyk_call_dyn(f.tag, f.raw, call_args.len() as u32, call_args.as_ptr()) };
+    if n == 0 {
+        return Vec::new();
+    }
+    // SAFETY: the callee left its `n` results in the return area.
+    unsafe { std::slice::from_raw_parts(__nyk_ret_buf(0), n as usize) }.to_vec()
+}
+
+unsafe extern "C" {
+    fn fwrite(ptr: *const c_void, size: usize, count: usize, stream: *mut c_void) -> usize;
+}
+
+// C's `stdout` stream. It is a global on glibc, musl and bionic, has another
+// name on Apple's libc, and on the Windows UCRT comes from a function (where
+// `printf` is only an inline header function, so it can't be called either).
+#[cfg(windows)]
+fn c_stdout() -> *mut c_void {
+    unsafe extern "C" {
+        fn __acrt_iob_func(index: u32) -> *mut c_void;
+    }
+    // SAFETY: index 1 is stdout.
+    unsafe { __acrt_iob_func(1) }
+}
+
+#[cfg(target_vendor = "apple")]
+fn c_stdout() -> *mut c_void {
+    unsafe extern "C" {
+        static __stdoutp: *mut c_void;
+    }
+    // SAFETY: libc sets the stream up before `main`.
+    unsafe { __stdoutp }
+}
+
+#[cfg(not(any(windows, target_vendor = "apple")))]
+fn c_stdout() -> *mut c_void {
+    unsafe extern "C" {
+        static stdout: *mut c_void;
+    }
+    // SAFETY: libc sets the stream up before `main`.
+    unsafe { stdout }
+}
+
+/// Writes `bytes` to stdout through C stdio, where the generated `print`
+/// writes, so the two stay in order.
+fn write_stdout(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    // SAFETY: `fwrite` reads exactly `bytes.len()` bytes of `bytes`.
+    unsafe { fwrite(bytes.as_ptr().cast(), 1, bytes.len(), c_stdout()) };
+}
+
+/// `print(...)`: the values as text, separated by tabs, and a newline.
+fn print_values(vals: &[NykVal]) {
+    let mut line = Vec::new();
+    for (i, &v) in vals.iter().enumerate() {
+        if i > 0 {
+            line.push(b'\t');
+        }
+        line.extend_from_slice(&to_text(v));
+    }
+    line.push(b'\n');
+    write_stdout(&line);
+}
+
+/// Prints one value without a separator or newline, as the VM formats it;
+/// the generated `print` calls it for each argument.
+#[unsafe(no_mangle)]
+pub extern "C" fn __nyk_print_val(tag: u8, raw: i64) {
+    write_stdout(&to_text(NykVal::new(tag, raw)));
 }
 
 /// One step of direct table iteration (`for k, v in t` or `for k, v in pairs(t)`),
@@ -1588,8 +1739,7 @@ unsafe fn table_for_step(table_val: NykVal, state: *mut NykVal, retc: u32) -> u3
         keys.reverse();
         let snapshot = Box::into_raw(Box::new(Table {
             array: keys,
-            hash: HashMap::new(),
-            array_peak: 0,
+            ..Table::default()
         }));
         // SAFETY: guaranteed by the caller.
         unsafe { *state = NykVal::new(TAG_TABLE, snapshot as usize as i64) };
@@ -1641,7 +1791,10 @@ pub unsafe extern "C" fn __nyk_tfor_step(
     // SAFETY: guaranteed by the caller.
     let ctrl_val = unsafe { *ctrl };
 
-    if base_val.tag == TAG_TABLE {
+    // SAFETY: table values come from this runtime.
+    let callable = base_val.tag == TAG_TABLE
+        && unsafe { table_mut(base_val, false) }.is_ok_and(|t| t.call.is_some());
+    if base_val.tag == TAG_TABLE && !callable {
         // SAFETY: `base_val` is a table of this runtime and `state` is valid.
         return unsafe { table_for_step(base_val, state, retc) };
     }
@@ -1658,7 +1811,7 @@ pub unsafe extern "C" fn __nyk_tfor_step(
         // SAFETY: `state_val` is a table of this runtime and `state` is valid.
         return unsafe { table_for_step(state_val, state, retc) };
     }
-    if base_val.tag != TAG_NATIVE {
+    if base_val.tag != TAG_NATIVE && !callable {
         fail("attempt to call a non-function value");
     }
     let call_args = [state_val, ctrl_val];
@@ -1690,27 +1843,27 @@ mod tests {
     }
 
     #[test]
-    fn format_g_matches_printf() {
+    fn floats_print_like_the_vm() {
         let cases: &[(f64, &str)] = &[
             (1.5, "1.5"),
             (2.0, "2"),
             (-0.5, "-0.5"),
-            (1.0 / 3.0, "0.333333"),
-            (100000.0, "100000"),
-            (123456.7, "123457"),
-            (999999.5, "1e+06"),
-            (1e6, "1e+06"),
-            (1234567.0, "1.23457e+06"),
-            (0.0001, "0.0001"),
-            (0.00001, "1e-05"),
-            (1.5e-10, "1.5e-10"),
-            (1e300, "1e+300"),
+            (1.0 / 3.0, "0.3333333333333333"),
+            (std::f64::consts::PI, "3.141592653589793"),
+            (0.1 + 0.2, "0.30000000000000004"),
+            (1e16, "10000000000000000"),
             (-0.0, "-0"),
             (f64::INFINITY, "inf"),
             (f64::NEG_INFINITY, "-inf"),
+            (f64::NAN, "NaN"),
         ];
         for &(f, want) in cases {
-            assert_eq!(String::from_utf8(format_g(f)).unwrap(), want, "{}", f);
+            assert_eq!(
+                String::from_utf8(to_text(NykVal::float(f))).unwrap(),
+                want,
+                "{}",
+                f
+            );
         }
     }
 

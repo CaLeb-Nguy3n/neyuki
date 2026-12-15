@@ -2032,3 +2032,187 @@ end
         Expect::Error("attempt to call a non-function value"),
     );
 }
+
+#[test]
+fn floats_print_like_the_vm() {
+    // The external runtime formats every printed value, floats included, the
+    // way the VM does (shortest round-trip), not with C's `%g`.
+    check_extern_case(
+        "float_printing",
+        "\
+local function id(x) return x end
+print(id(3.141592653589793), id(0.1) + id(0.2), id(1) / 3, id(100.0), id(1e16), -id(0.0))
+print(\"x\" .. id(2.5), tostring(id(1e300) * 10), id(10) / 2)
+",
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
+fn the_math_library_matches_the_vm() {
+    check_extern_case(
+        "math_library",
+        "\
+local function id(x) return x end
+print(math.floor(id(3.7)), math.ceil(id(-3.2)), math.round(id(2.5)), math.trunc(id(-2.7)))
+print(math.abs(id(-3)), math.abs(id(-2.5)), math.sqrt(id(16)), math.max(1, id(5), 3), math.min(id(2), 0.5))
+print(math.max({ 4, 9, 2 }), math.clamp(id(15), 0, 10), math.sign(id(-4)), math.fmod(id(7), 3))
+print(math.pi, math.huge, -math.huge, math.tau, math.isnan(math.nan), math.isfinite(id(1)))
+print(math.log(id(8), 2), math.log10(id(1000)), math.exp(id(0)), math.pow(id(2), 10), math.lerp(0, 10, id(0.25)))
+print(math.modf(id(3.75)))
+print(math.frexp(id(8)))
+print(math.noise(id(1.5), 2.25, 0.5), math.map(id(5), 0, 10, 0, 100), math.deg(math.pi))
+math.randomseed(42)
+local r = math.random(1, 6)
+print(r >= 1 and r <= 6, math.random() < 1)
+print(math.floor, math.sqrt == math.sqrt)
+",
+        Expect::SameAsVm,
+    );
+    check_extern_case(
+        "math_sqrt_negative",
+        "local function id(x) return x end\nprint(\"before\")\nprint(math.sqrt(id(-1)))\n",
+        Expect::Error("n must be non-negative"),
+    );
+}
+
+#[test]
+fn the_string_library_and_string_methods_match_the_vm() {
+    check_extern_case(
+        "string_library",
+        "\
+local s = \"Hello, World\"
+print(s:upper(), s:lower(), s:len(), #s, s:sub(1, 5), s:sub(-5), s:rep(2, \"|\"))
+print(s:find(\"World\"), s:find(\"o\", 6), s:find(\"%a+\"), s:match(\"(%a+), (%a+)\"))
+print(string.gsub(\"hello world\", \"o\", \"0\"), (\"abc\"):reverse(), string.byte(\"A\"), string.char(72, 105))
+print(string.gsub(\"one two\", \"(%w+)\", \"<%1>\"), string.gsub(\"x=1, y=2\", \"(%w+)=(%w+)\", \"%2=%1\"))
+print(string.gsub(\"$name is $age\", \"%$(%w+)\", { name = \"Ada\", age = 36 }))
+print(string.gsub(\"1 2 3\", \"%d\", function(d) return d * 10 end))
+for word in string.gmatch(\"the quick  brown fox\", \"%a+\") do print(word) end
+for k, v in string.gmatch(\"a=1, b=2\", \"(%w+)=(%w+)\") do print(k, v) end
+print(string.format(\"%5.2f|%d|%s|%x|%X|%q|%-5s|%05d|%g|%e\", 3.14159, 42, \"hi\", 255, 255, \"a\\\"b\", \"ab\", 7, 0.1, 12345.678))
+print(string.format(\"%s %s %s %s\", nil, true, 1.5, {} ~= nil))
+print((\"  trim me  \"):trim() .. \"|\", (\"xxhixx\"):trim(\"x\"), (\"abc\"):startswith(\"ab\"), (\"abc\"):endswith(\"bc\"))
+print(#(\"a,b,,c\"):split(\",\"), (\"a,b,,c\"):split(\",\")[4], (\"héllo\"):count(), string.len(\"héllo\"))
+",
+        Expect::SameAsVm,
+    );
+    check_extern_case(
+        "gmatch_called_directly",
+        "\
+local next_word = string.gmatch(\"a bb ccc\", \"%a+\")
+print(next_word(), next_word(), next_word(), next_word())
+",
+        Expect::SameAsVm,
+    );
+    check_extern_case(
+        "library_global_replaced",
+        "\
+math = { floor = function(x) return \"mine\" end }
+print(math.floor(1.5), math.sqrt)
+",
+        Expect::SameAsVm,
+    );
+    check_extern_case(
+        "string_bad_pattern",
+        "print(string.find(\"abc\", \"[a\"))\n",
+        Expect::Error("malformed pattern (missing ']')"),
+    );
+}
+
+#[test]
+fn the_table_library_matches_the_vm() {
+    check_extern_case(
+        "table_library",
+        "\
+local t = { 5, 3, 8, 1 }
+table.insert(t, 9)
+table.insert(t, 1, 0)
+print(table.concat(t, \",\"), #t, table.remove(t), table.remove(t, 1), table.concat(t, \",\"))
+table.sort(t)
+print(table.concat(t, \" \"))
+table.sort(t, function(a, b) return a > b end)
+print(table.concat(t, \" \"))
+local words = { \"pear\", \"apple\", \"fig\" }
+table.sort(words)
+print(table.concat(words, \",\"), table.find(words, \"fig\"), table.find(words, \"kiwi\"))
+local people = { { n = \"b\", a = 2 }, { n = \"a\", a = 2 }, { n = \"c\", a = 1 } }
+table.sort(people, function(x, y) return x.a < y.a end)
+for _, p in people do print(p.n, p.a) end
+print(table.unpack({ 1, 2, 3 }))
+local packed = table.pack(1, nil, 3)
+print(packed.n, packed[3], table.length({ 1, 2, x = 3 }))
+local keys = table.keys({ b = 1, a = 2, 10 })
+print(table.concat(keys, \",\"), table.concat(table.values({ 7, 8 }), \",\"))
+local frozen = table.freeze({ 1, 2 })
+print(table.isfrozen(frozen), table.isfrozen({}), table.concat(table.clone(frozen), \"+\"))
+print(table.concat(table.move({ 1, 2, 3 }, 1, 3, 2), \",\"), #table.create(4, 0))
+",
+        Expect::SameAsVm,
+    );
+    check_extern_case(
+        "table_frozen_write",
+        "local t = table.freeze({ 1 })\nprint(\"before\")\nt[2] = 1\n",
+        Expect::Error("attempted to mutate a frozen table"),
+    );
+    check_extern_case(
+        "table_sort_mixed",
+        "local t = { 1, \"a\" }\ntable.sort(t)\n",
+        Expect::Error("cannot compare"),
+    );
+}
+
+#[test]
+fn the_buffer_library_matches_the_vm() {
+    check_extern_case(
+        "buffer_library",
+        "\
+local b = buffer.create(16)
+buffer.writeu8(b, 0, 255)
+buffer.writei16(b, 1, -2)
+buffer.writeu32(b, 3, 3000000000)
+buffer.writef32(b, 7, 1.5)
+buffer.writeu16(b, 11, 258, true)
+buffer.writestring(b, 13, \"hey\")
+print(type(b), #b, buffer.len(b), b)
+print(buffer.readu8(b, 0), buffer.readi8(b, 0), buffer.readi16(b, 1), buffer.readu32(b, 3))
+print(buffer.readf32(b, 7), buffer.readu16(b, 11, true), buffer.readu16(b, 11), buffer.readstring(b, 13, 3))
+local s = buffer.slice(b, 13, 3)
+print(buffer.tostring(s), buffer.tohex(s), buffer.equal(s, buffer.fromstring(\"hey\")))
+buffer.fill(s, 0, 65)
+buffer.writebits(s, 0, 3, 7)
+print(buffer.tostring(s), buffer.readbits(s, 0, 8), buffer.tohex(buffer.fromhex(\"cafe\")))
+local big = buffer.resize(buffer.fromstring(\"ab\"), 4)
+buffer.copy(big, 2, buffer.fromstring(\"cd\"))
+print(buffer.tostring(big), b.len)
+",
+        Expect::SameAsVm,
+    );
+    check_extern_case(
+        "buffer_out_of_bounds",
+        "local b = buffer.create(2)\nprint(buffer.readu32(b, 0))\n",
+        Expect::Error("buffer access out of bounds"),
+    );
+}
+
+#[test]
+fn neyuki_io_and_fs_are_compiled_in() {
+    // `@neyuki/io` and `@neyuki/fs` are written in Neyuki on runtime natives;
+    // the build compiles their bundled source in like any other module.
+    check_extern_case(
+        "stdlib_io_fs",
+        "\
+local io = require(\"@neyuki/io\")
+local fs = require(\"fs\")
+local string = require(\"@neyuki/string\")
+local tbl = require(\"table\")
+io.write(\"no newline \", 42, \" \")
+print(\"then print\")
+io.stdout:write(\"chained\"):write(\"!\\n\")
+print(fs.join(\"a\", \"b/\", \"c.wav\"), fs.extension(\"x/boom.wav\"), fs.basename(\"x/y.txt\"), fs.dirname(\"x/y.txt\"))
+print(fs.exists(\"definitely/not/here.txt\"), fs.isDir(\".\"), fs.info(\"definitely/not/here\"))
+print(string.upper(\"via require\"), tbl.concat({ 1, 2 }, \"-\"), io.stdout.name)
+",
+        Expect::SameAsVm,
+    );
+}
