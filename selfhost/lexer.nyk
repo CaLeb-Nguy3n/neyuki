@@ -283,6 +283,7 @@ function lexer.tokenize(src: string)
     local pos = 1
     local len = #src
     local line = 1
+    local canStartComment = true
 
     while pos <= len do
         local b = string.byte(src, pos)
@@ -290,12 +291,15 @@ function lexer.tokenize(src: string)
         -- Whitespace
         if b == 32 or b == 9 or b == 13 then
             pos = pos + 1
+            canStartComment = true
         elseif b == 10 then
             line = line + 1
             pos = pos + 1
+            canStartComment = true
 
-        -- Comments: -- and --[[ ... ]]
-        elseif b == 45 and string.byte(src, pos + 1) == 45 then
+        -- Comments: -- and --[[ ... ]] (only at start of line or after whitespace,
+        -- matching src/parser/tokenizer/mod.rs so `count--` lexes as decrement)
+        elseif canStartComment and b == 45 and string.byte(src, pos + 1) == 45 then
             if string.byte(src, pos + 2) == 91 and string.byte(src, pos + 3) == 91 then
                 local startLine = line
                 pos = pos + 4
@@ -321,6 +325,7 @@ function lexer.tokenize(src: string)
                     pos = pos + 1
                 end
             end
+            canStartComment = true
 
         -- Quoted strings
         elseif b == 34 or b == 39 then
@@ -331,6 +336,7 @@ function lexer.tokenize(src: string)
             tokens[#tokens + 1] = { kind = "string", value = val, line = line }
             pos = nextPos
             line = nextLine
+            canStartComment = false
 
         -- Long bracket strings [[...]]
         elseif b == 91 and string.byte(src, pos + 1) == 91 then
@@ -341,12 +347,14 @@ function lexer.tokenize(src: string)
             tokens[#tokens + 1] = { kind = "string", value = val, line = line }
             pos = nextPos
             line = nextLine
+            canStartComment = false
 
         -- Numbers
         elseif isDigit(b) or (b == 46 and isDigit(string.byte(src, pos + 1))) then
             local nkind, nval, nextPos = scanNumber(src, pos, len)
             tokens[#tokens + 1] = { kind = nkind, value = nval, line = line }
             pos = nextPos
+            canStartComment = false
 
         -- Identifiers & keywords
         elseif isAlpha(b) then
@@ -361,6 +369,7 @@ function lexer.tokenize(src: string)
                 kind = "keyword"
             end
             tokens[#tokens + 1] = { kind = kind, value = word, line = line }
+            canStartComment = false
 
         -- Symbols (longest match: 3, 2, 1)
         else
@@ -390,6 +399,7 @@ function lexer.tokenize(src: string)
                     return false, string.format("[line %d] unexpected character '%s'", line, s1)
                 end
             end
+            canStartComment = false
         end
     end
 

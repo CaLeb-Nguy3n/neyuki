@@ -442,3 +442,136 @@ print(fact(6), total)
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn selfhost_three_stage_bootstrap_reaches_fixed_point() {
+    let (Some(opt), Some(lli), Some(cc)) = (llvm_tool("opt"), llvm_tool("lli"), clang()) else {
+        return;
+    };
+    let dir = scratch_dir("three_stage_bootstrap");
+    let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+
+    // Stage 0 (Rust `neyuki build --native`) -> Stage 1 native compiler.
+    let stage1 = dir.join(format!("neyukic_stage1{}", exe_suffix));
+    let build1 = neyuki()
+        .current_dir(repo_root())
+        .args(["build", "--native"])
+        .arg(repo_root().join("selfhost/main.nyk"))
+        .arg("-o")
+        .arg(&stage1)
+        .env("NEYUKI_CLANG", &cc)
+        .env("NEYUKI_RT_LIB", nyk_rt())
+        .output()
+        .expect("stage0 build of stage1");
+    assert!(
+        build1.status.success(),
+        "stage0 -> stage1 build failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build1.stdout),
+        String::from_utf8_lossy(&build1.stderr)
+    );
+
+    let run_stage_compiler = |compiler: &Path, input: &str, label: &str| -> Vec<u8> {
+        let mut child = Command::new(compiler)
+            .current_dir(repo_root())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {} failed: {}", label, e));
+        child
+            .stdin
+            .take()
+            .expect("stdin pipe")
+            .write_all(input.as_bytes())
+            .expect("write stdin");
+        let out = child.wait_with_output().expect("wait for stage compiler");
+        assert!(
+            out.status.success(),
+            "{} failed:\nstderr: {}",
+            label,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+
+    // Stage 1 (native Neyuki) compiles `selfhost/main.nyk` + all required modules -> stage2.ll.
+    let directive = "--!compile-file extern selfhost/main.nyk\n";
+    let stage2_ll = run_stage_compiler(&stage1, directive, "stage1 -> stage2.ll");
+    let stage2_ll_path = dir.join("stage2.ll");
+    std::fs::write(&stage2_ll_path, &stage2_ll).expect("write stage2.ll");
+
+    let verify2 = Command::new(&opt)
+        .args(["-passes=verify", "-disable-output"])
+        .arg(&stage2_ll_path)
+        .output()
+        .expect("verify stage2.ll");
+    assert!(
+        verify2.status.success(),
+        "stage2.ll failed opt -passes=verify:\n{}",
+        String::from_utf8_lossy(&verify2.stderr)
+    );
+
+    // Link stage2.ll with clang + libnyk_rt -> Stage 2 native self-hosted compiler.
+    let stage2 = dir.join(format!("neyukic_stage2{}", exe_suffix));
+    let link2 = Command::new(&cc)
+        .args(["-Wno-override-module", "-O2"])
+        .arg(&stage2_ll_path)
+        .arg(nyk_rt())
+        .args(host_native_libs())
+        .arg("-o")
+        .arg(&stage2)
+        .output()
+        .expect("link stage2");
+    assert!(
+        link2.status.success(),
+        "linking stage2 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&link2.stdout),
+        String::from_utf8_lossy(&link2.stderr)
+    );
+
+    // Stage 2 (self-compiled!) compiles `selfhost/main.nyk` again -> stage3.ll.
+    let stage3_ll = run_stage_compiler(&stage2, directive, "stage2 -> stage3.ll");
+    let stage3_ll_path = dir.join("stage3.ll");
+    std::fs::write(&stage3_ll_path, &stage3_ll).expect("write stage3.ll");
+
+    let verify3 = Command::new(&opt)
+        .args(["-passes=verify", "-disable-output"])
+        .arg(&stage3_ll_path)
+        .output()
+        .expect("verify stage3.ll");
+    assert!(
+        verify3.status.success(),
+        "stage3.ll failed opt -passes=verify:\n{}",
+        String::from_utf8_lossy(&verify3.stderr)
+    );
+
+    // Fixed-point check: stage1 and stage2 must emit byte-for-byte identical LLVM IR.
+    assert_eq!(
+        stage2_ll,
+        stage3_ll,
+        "bootstrap fixed-point mismatch: stage2.ll ({} bytes) != stage3.ll ({} bytes)",
+        stage2_ll.len(),
+        stage3_ll.len()
+    );
+
+    // Smoke-check stage2 compiling a fresh Neyuki program end-to-end.
+    let sample_ll = run_stage_compiler(
+        &stage2,
+        "local function sq(x) return x * x end\nprint(sq(12))\n",
+        "stage2 sample",
+    );
+    let sample_ll_path = dir.join("sample_from_stage2.ll");
+    std::fs::write(&sample_ll_path, &sample_ll).expect("write sample_from_stage2.ll");
+    let lli_out = Command::new(&lli)
+        .arg(&sample_ll_path)
+        .output()
+        .expect("run lli on stage2 sample");
+    assert!(
+        lli_out.status.success(),
+        "lli failed on stage2 sample:\n{}",
+        String::from_utf8_lossy(&lli_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&lli_out.stdout), "144\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

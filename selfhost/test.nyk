@@ -24,8 +24,15 @@ assert(e2.kind == "binary" and e2.op == "^" and e2.right.kind == "binary" and e2
 local e3 = ast2.body[3].values[1]
 assert(e3.kind == "binary" and e3.op == ".." and e3.right.kind == "binary" and e3.right.op == "..", ".. must be right-associative")
 
--- 3. Self-parsing test: the self-hosted parser parses its own source files
-for _, path in ipairs({ "selfhost/lexer.nyk", "selfhost/parser.nyk", "selfhost/emit_llvm.nyk", "selfhost/main.nyk" }) do
+-- 3. Self-parsing test: the self-hosted parser parses its own source files and bundled libs
+for _, path in ipairs({
+    "selfhost/lexer.nyk",
+    "selfhost/parser.nyk",
+    "selfhost/emit_llvm.nyk",
+    "selfhost/main.nyk",
+    "lib/fs.nyk",
+    "lib/io.nyk",
+}) do
     local src = fs.read(path)
     local okSelf, resSelf = parser.parse(src)
     assert(okSelf, "failed to self-parse " .. path .. ": " .. tostring(resSelf))

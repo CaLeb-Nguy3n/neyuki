@@ -1507,7 +1507,52 @@ local emitMultiExpr
 local emitStmt
 local emitFunctionDef
 
-local function emitCallNode(fn: any, expr: any): string
+local function isSpreadExpr(e: any): boolean
+    return e.kind == "call" or e.kind == "method_call" or e.kind == "vararg"
+end
+
+local function emitCopyValues(fn: any, basePtr: string, atIdx: number, srcPtr: string, countReg: string)
+    local lblCopy = newLabel(fn, "copy_do")
+    local lblDone = newLabel(fn, "copy_done")
+    local nz = newTmp(fn)
+    emitLine(fn, "  " .. nz .. " = icmp ne i32 " .. countReg .. ", 0")
+    emitLine(fn, "  br i1 " .. nz .. ", label %" .. lblCopy .. ", label %" .. lblDone)
+
+    startBlock(fn, lblCopy)
+    local dst = newTmp(fn)
+    local endPtr = newTmp(fn)
+    local valSize = newTmp(fn)
+    local countZ = newTmp(fn)
+    local bytes = newTmp(fn)
+    emitLine(fn, string.format("  %s = getelementptr %%NykVal, ptr %s, i64 %d", dst, basePtr, atIdx))
+    emitLine(fn, "  " .. endPtr .. " = getelementptr %NykVal, ptr null, i64 1")
+    emitLine(fn, "  " .. valSize .. " = ptrtoint ptr " .. endPtr .. " to i64")
+    emitLine(fn, "  " .. countZ .. " = zext i32 " .. countReg .. " to i64")
+    emitLine(fn, "  " .. bytes .. " = mul i64 " .. countZ .. ", " .. valSize)
+    emitLine(fn, string.format("  call void @llvm.memmove.p0.p0.i64(ptr %s, ptr %s, i64 %s, i1 false)", dst, srcPtr, bytes))
+    emitLine(fn, "  br label %" .. lblDone)
+
+    startBlock(fn, lblDone)
+end
+
+local emitCallNode
+
+local function evalSpreadSource(fn: any, e: any)
+    if e.kind == "vararg" then
+        return { in_args = true, count = "%va_n" }
+    end
+    local count = emitCallNode(fn, e)
+    return { in_args = false, count = count }
+end
+
+local function spreadPtr(fn: any, sp: any): string
+    if sp.in_args then
+        return "%va_base"
+    end
+    return rtCallPtr(fn, "__nyk_ret_buf", { { kind = "i32", val = 0 } })
+end
+
+emitCallNode = function(fn: any, expr: any): string
     local calleeReg = nil
     local argRegs = {}
     if expr.kind == "method_call" then
@@ -1523,7 +1568,28 @@ local function emitCallNode(fn: any, expr: any): string
     else
         calleeReg = emitExpr(fn, expr.callee)
     end
-    for i = 1, #expr.args do
+    local nargs = #expr.args
+    if nargs > 0 and isSpreadExpr(expr.args[nargs]) then
+        for i = 1, nargs - 1 do
+            argRegs[#argRegs + 1] = emitExpr(fn, expr.args[i])
+        end
+        local sp = evalSpreadSource(fn, expr.args[nargs])
+        local srcPtr = spreadPtr(fn, sp)
+        local savedSp = newTmp(fn)
+        local total = newTmp(fn)
+        local totalZ = newTmp(fn)
+        local argv = newTmp(fn)
+        emitLine(fn, "  " .. savedSp .. " = call ptr @llvm.stacksave.p0()")
+        emitLine(fn, string.format("  %s = add i32 %d, %s", total, #argRegs, sp.count))
+        emitLine(fn, "  " .. totalZ .. " = zext i32 " .. total .. " to i64")
+        emitLine(fn, "  " .. argv .. " = alloca %NykVal, i64 " .. totalZ)
+        storeValues(fn, argv, argRegs)
+        emitCopyValues(fn, argv, #argRegs, srcPtr, sp.count)
+        local retN = emitCallRaw(fn, calleeReg, argv, total)
+        emitLine(fn, "  call void @llvm.stackrestore.p0(ptr " .. savedSp .. ")")
+        return retN
+    end
+    for i = 1, nargs do
         argRegs[#argRegs + 1] = emitExpr(fn, expr.args[i])
     end
     local argv = emitArgv(fn, argRegs)
@@ -1717,6 +1783,10 @@ emitExpr = function(fn: any, expr: any): string
                     { kind = "val", reg = kReg },
                     { kind = "val", reg = vReg },
                 })
+            elseif i == #expr.entries and isSpreadExpr(e.value) then
+                local sp = evalSpreadSource(fn, e.value)
+                local srcPtr = spreadPtr(fn, sp)
+                emitLine(fn, string.format("  call void @__nyk_append_list(%%NykVal %s, ptr %s, i32 %s)", tbl, srcPtr, sp.count))
             else
                 local vReg = emitExpr(fn, e.value)
                 rtCallVoid(fn, "__nyk_table_append", {
@@ -2176,15 +2246,36 @@ emitStmt = function(fn: any, stmt: any)
 
         startBlock(fn, lblExit)
     elseif k == "return" then
-        if #stmt.values == 0 then
+        local nvals = #stmt.values
+        if nvals == 0 then
             local area = rtCallPtr(fn, "__nyk_ret_buf", { { kind = "i32", val = 1 } })
             storeValues(fn, area, { "zeroinitializer" })
             emitLine(fn, "  ret i32 1")
             fn.terminated = true
             return
         end
+        if isSpreadExpr(stmt.values[nvals]) then
+            local fixed = {}
+            for i = 1, nvals - 1 do
+                fixed[i] = emitExpr(fn, stmt.values[i])
+            end
+            local sp = evalSpreadSource(fn, stmt.values[nvals])
+            local total = newTmp(fn)
+            local area = newTmp(fn)
+            emitLine(fn, string.format("  %s = add i32 %d, %s", total, #fixed, sp.count))
+            emitLine(fn, "  " .. area .. " = call ptr @__nyk_ret_buf(i32 " .. total .. ")")
+            local srcPtr = area
+            if sp.in_args then
+                srcPtr = "%va_base"
+            end
+            emitCopyValues(fn, area, #fixed, srcPtr, sp.count)
+            storeValues(fn, area, fixed)
+            emitLine(fn, "  ret i32 " .. total)
+            fn.terminated = true
+            return
+        end
         local vals = {}
-        for i = 1, #stmt.values do
+        for i = 1, nvals do
             vals[i] = emitExpr(fn, stmt.values[i])
         end
         local area = rtCallPtr(fn, "__nyk_ret_buf", { { kind = "i32", val = #vals } })
@@ -2210,7 +2301,11 @@ emitFunctionDef = function(mod: any, parent: any, fnNode: any, forcedSym: string
         local id = mod.nextFnId
         mod.nextFnId = id + 1
         local base = fnNode.name ?? "anon"
-        sym = "nyk_fn_" .. tostring(id) .. "_" .. sanitizeIdent(base)
+        local prefix = "nyk_fn"
+        if mod.curModuleIdx > 0 then
+            prefix = "nyk_m" .. tostring(mod.curModuleIdx) .. "_fn"
+        end
+        sym = prefix .. "_" .. tostring(id) .. "_" .. sanitizeIdent(base)
     end
 
     local fn = {
@@ -2299,7 +2394,7 @@ emitFunctionDef = function(mod: any, parent: any, fnNode: any, forcedSym: string
     return sym, fn.upvalues
 end
 
-function emit.compile(ast: any, runtimeMode: string?)
+function emit.compileModules(units: any, runtimeMode: string?)
     local rt = runtimeMode ?? "builtin"
     if rt != "builtin" and rt != "extern" then
         return false, "unknown runtime mode: " .. tostring(rt)
@@ -2313,16 +2408,34 @@ function emit.compile(ast: any, runtimeMode: string?)
         userGlobalSet = {},
         fnDefs = {},
         nextFnId = 0,
+        curModuleIdx = 0,
     }
 
-    local rootFn = {
-        kind = "function",
-        name = "main",
-        params = {},
-        is_vararg = false,
-        body = ast.body,
-    }
-    emitFunctionDef(mod, nil, rootFn, "nyk_main")
+    for i = 1, #units do
+        mod.curModuleIdx = i - 1
+        local mainSym = "nyk_main"
+        if i > 1 then
+            mainSym = "nyk_m" .. tostring(i - 1) .. "_main"
+        end
+        local rootFn = {
+            kind = "function",
+            name = "main",
+            params = {},
+            is_vararg = false,
+            body = units[i].ast.body,
+        }
+        emitFunctionDef(mod, nil, rootFn, mainSym)
+    end
+
+    local regLines = {}
+    for i = 2, #units do
+        local mainSym = "nyk_m" .. tostring(i - 1) .. "_main"
+        local names = units[i].names ?? {}
+        for j = 1, #names do
+            local sym = internString(mod, names[j])
+            regLines[#regLines + 1] = string.format("  call void @__nyk_module(ptr %s, ptr @%s.closure)", sym, mainSym)
+        end
+    end
 
     local out = {}
     out[#out + 1] = "; Generated by self-hosted Neyuki LLVM backend (" .. rt .. " runtime)\n"
@@ -2362,9 +2475,22 @@ function emit.compile(ast: any, runtimeMode: string?)
         out[#out + 1] = mod.fnDefs[i]
     end
 
-    out[#out + 1] = "define i32 @main() {\nentry:\n  %res = call i32 @nyk_main(ptr @nyk_main.closure, ptr null, i32 0)\n  ret i32 0\n}\n"
+    local entryBody = {}
+    entryBody[#entryBody + 1] = "define i32 @main() {"
+    entryBody[#entryBody + 1] = "entry:"
+    for i = 1, #regLines do
+        entryBody[#entryBody + 1] = regLines[i]
+    end
+    entryBody[#entryBody + 1] = "  %res = call i32 @nyk_main(ptr @nyk_main.closure, ptr null, i32 0)"
+    entryBody[#entryBody + 1] = "  ret i32 0"
+    entryBody[#entryBody + 1] = "}\n"
+    out[#out + 1] = table.concat(entryBody, "\n")
 
     return true, table.concat(out, "\n")
+end
+
+function emit.compile(ast: any, runtimeMode: string?)
+    return emit.compileModules({ { ast = ast, names = {} } }, runtimeMode)
 end
 
 return emit

@@ -1,12 +1,205 @@
--- CLI driver for the self-hosted Neyuki -> LLVM IR compiler.
+-- CLI & multi-module project driver for the self-hosted Neyuki -> LLVM IR compiler.
 -- Usage:
 --   neyuki selfhost/main.nyk [-- --runtime=builtin|extern [input.nyk [output.ll]]]
--- When no input file is given, reads Neyuki source from stdin and writes LLVM IR to stdout.
+-- When no input file is given, reads from stdin:
+--   - A first line `--!compile-file <builtin|extern> <entry.nyk>` compiles a multi-module project.
+--   - Otherwise compiles the stdin text as a single Neyuki module.
 
 local fs = require("@neyuki/fs")
 local io = require("@neyuki/io")
 local parser = require("parser")
 local emit = require("emit_llvm")
+
+local RUNTIME_STDLIBS = {
+    ["math"] = true,
+    ["string"] = true,
+    ["table"] = true,
+    ["buffer"] = true,
+    ["@neyuki/math"] = true,
+    ["@neyuki/string"] = true,
+    ["@neyuki/table"] = true,
+    ["@neyuki/buffer"] = true,
+}
+
+local BUNDLED_FILES = {
+    ["@neyuki/fs"] = "lib/fs.nyk",
+    ["fs"] = "lib/fs.nyk",
+    ["@neyuki/io"] = "lib/io.nyk",
+    ["io"] = "lib/io.nyk",
+}
+
+local walkExpr
+local walkStmts
+
+walkExpr = function(expr: any, out: any)
+    if expr == nil then return end
+    local k = expr.kind
+    if k == "call" then
+        if expr.callee.kind == "var" and expr.callee.name == "require"
+            and #expr.args >= 1 and expr.args[1].kind == "string"
+        then
+            out[#out + 1] = expr.args[1].value
+        end
+        walkExpr(expr.callee, out)
+        for i = 1, #expr.args do
+            walkExpr(expr.args[i], out)
+        end
+    elseif k == "method_call" then
+        walkExpr(expr.object, out)
+        for i = 1, #expr.args do
+            walkExpr(expr.args[i], out)
+        end
+    elseif k == "unary" or k == "paren" then
+        walkExpr(expr.expr, out)
+    elseif k == "binary" then
+        walkExpr(expr.left, out)
+        walkExpr(expr.right, out)
+    elseif k == "member" then
+        walkExpr(expr.object, out)
+    elseif k == "index" then
+        walkExpr(expr.object, out)
+        walkExpr(expr.index, out)
+    elseif k == "table" then
+        for i = 1, #expr.entries do
+            local e = expr.entries[i]
+            if e.computed != nil then
+                walkExpr(e.computed, out)
+            end
+            walkExpr(e.value, out)
+        end
+    elseif k == "function" then
+        walkStmts(expr.body, out)
+    end
+end
+
+walkStmts = function(stmts: any, out: any)
+    for i = 1, #stmts do
+        local s = stmts[i]
+        local k = s.kind
+        if k == "var_decl" then
+            for j = 1, #s.values do
+                walkExpr(s.values[j], out)
+            end
+        elseif k == "func_decl" then
+            walkExpr(s.func, out)
+        elseif k == "assign" then
+            for j = 1, #s.targets do
+                walkExpr(s.targets[j], out)
+            end
+            for j = 1, #s.values do
+                walkExpr(s.values[j], out)
+            end
+        elseif k == "expr_stmt" then
+            walkExpr(s.expr, out)
+        elseif k == "if" then
+            walkExpr(s.cond, out)
+            walkStmts(s.then_body, out)
+            for j = 1, #s.elseifs do
+                walkExpr(s.elseifs[j].cond, out)
+                walkStmts(s.elseifs[j].body, out)
+            end
+            if s.else_body != nil then
+                walkStmts(s.else_body, out)
+            end
+        elseif k == "while" then
+            walkExpr(s.cond, out)
+            walkStmts(s.body, out)
+        elseif k == "repeat" then
+            walkStmts(s.body, out)
+            walkExpr(s.cond, out)
+        elseif k == "do_block" then
+            walkStmts(s.body, out)
+        elseif k == "num_for" then
+            walkExpr(s.init, out)
+            walkExpr(s.limit, out)
+            if s.step != nil then
+                walkExpr(s.step, out)
+            end
+            walkStmts(s.body, out)
+        elseif k == "gen_for" then
+            walkExpr(s.iter, out)
+            walkStmts(s.body, out)
+        elseif k == "return" then
+            for j = 1, #s.values do
+                walkExpr(s.values[j], out)
+            end
+        end
+    end
+end
+
+local function endsWith(s: string, suffix: string): boolean
+    if #s < #suffix then return false end
+    return string.sub(s, #s - #suffix + 1) == suffix
+end
+
+local function resolveModulePath(baseDir: string, spec: string): any
+    if RUNTIME_STDLIBS[spec] then
+        return nil
+    end
+    local bundled = BUNDLED_FILES[spec]
+    if bundled != nil then
+        return bundled
+    end
+    local rel = spec
+    if not endsWith(rel, ".nyk") then
+        rel = rel .. ".nyk"
+    end
+    if baseDir == "" or baseDir == "." then
+        return rel
+    end
+    return baseDir .. "/" .. rel
+end
+
+local function hasName(names: any, spec: string): boolean
+    for i = 1, #names do
+        if names[i] == spec then
+            return true
+        end
+    end
+    return false
+end
+
+local function loadProject(entryPath: string)
+    local baseDir = fs.dirname(entryPath)
+    local entrySrc = fs.read(entryPath)
+    local okEntry, entryAst = parser.parse(entrySrc)
+    if not okEntry then
+        error("parse error in " .. entryPath .. ": " .. tostring(entryAst))
+    end
+
+    local units = { { path = entryPath, ast = entryAst, names = {} } }
+    local pathToIdx = {}
+    local nextIdx = 1
+
+    while nextIdx <= #units do
+        local reqs = {}
+        walkStmts(units[nextIdx].ast.body, reqs)
+        for i = 1, #reqs do
+            local spec = reqs[i]
+            local modPath = resolveModulePath(baseDir, spec)
+            if modPath != nil then
+                local existing = pathToIdx[modPath]
+                if existing != nil then
+                    if not hasName(units[existing].names, spec) then
+                        units[existing].names[#units[existing].names + 1] = spec
+                    end
+                else
+                    local modSrc = fs.read(modPath)
+                    local okMod, modAst = parser.parse(modSrc)
+                    if not okMod then
+                        error("parse error in " .. modPath .. ": " .. tostring(modAst))
+                    end
+                    local newIdx = #units + 1
+                    units[newIdx] = { path = modPath, ast = modAst, names = { spec } }
+                    pathToIdx[modPath] = newIdx
+                end
+            end
+        end
+        nextIdx = nextIdx + 1
+    end
+
+    return units
+end
 
 local runtimeMode = "builtin"
 local inputPath = nil
@@ -32,25 +225,52 @@ if os != nil and os.args != nil then
     end
 end
 
-local source = nil
+local ir = nil
 if inputPath != nil then
-    source = fs.read(inputPath)
+    local units = loadProject(inputPath)
+    local okEmit, irOrErr = emit.compileModules(units, runtimeMode)
+    if not okEmit then
+        error("emit error: " .. tostring(irOrErr))
+    end
+    ir = irOrErr
 else
-    source = io.read("a") ?? ""
-end
-
-local okParse, astOrErr = parser.parse(source)
-if not okParse then
-    error("parse error: " .. tostring(astOrErr))
-end
-
-local okEmit, irOrErr = emit.compile(astOrErr, runtimeMode)
-if not okEmit then
-    error("emit error: " .. tostring(irOrErr))
+    local source = io.read("a") ?? ""
+    if string.sub(source, 1, 15) == "--!compile-file" then
+        local firstLine = source
+        local nl = string.find(source, "\n", 1, true)
+        if nl != nil then
+            firstLine = string.sub(source, 1, nl - 1)
+        end
+        if #firstLine > 0 and string.sub(firstLine, #firstLine) == "\r" then
+            firstLine = string.sub(firstLine, 1, #firstLine - 1)
+        end
+        local parts = string.split(firstLine, " ")
+        if #parts < 3 then
+            error("expected: --!compile-file <builtin|extern> <entry.nyk>")
+        end
+        local mode = parts[2]
+        local entry = parts[3]
+        local units = loadProject(entry)
+        local okEmit, irOrErr = emit.compileModules(units, mode)
+        if not okEmit then
+            error("emit error: " .. tostring(irOrErr))
+        end
+        ir = irOrErr
+    else
+        local okParse, astOrErr = parser.parse(source)
+        if not okParse then
+            error("parse error: " .. tostring(astOrErr))
+        end
+        local okEmit, irOrErr = emit.compile(astOrErr, runtimeMode)
+        if not okEmit then
+            error("emit error: " .. tostring(irOrErr))
+        end
+        ir = irOrErr
+    end
 end
 
 if outputPath != nil then
-    fs.write(outputPath, irOrErr)
+    fs.write(outputPath, ir)
 else
-    io.write(irOrErr)
+    io.write(ir)
 end
