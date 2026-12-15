@@ -5,11 +5,12 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::compiler::OptLevel;
 use crate::compiler::llvm::{
     LlvmOptions, ModuleUnit, RuntimeMode, TargetSpec, emit_llvm_modules, project,
-    target::clang_path,
+    target::{clang_path, validate_triple},
 };
 
 pub const EMIT_USAGE: &str = "\
@@ -75,6 +76,7 @@ fn parse_args(args: &[String], native: bool) -> Result<Args, String> {
         } else if native && arg == "--native" {
             // The caller dispatched on it already.
         } else if let Some(target) = flag_value(args, &mut idx, "--target")? {
+            validate_triple(&target)?;
             parsed.target = Some(target);
         } else if !native && let Some(runtime) = flag_value(args, &mut idx, "--runtime")? {
             parsed.runtime = match runtime.as_str() {
@@ -198,6 +200,10 @@ fn native_libs(triple: &str) -> Vec<String> {
             "-ldbghelp",
             "-lsynchronization",
         ]
+    } else if triple.contains("android") {
+        &["-ldl", "-llog", "-lm", "-lc"]
+    } else if triple.contains("musl") {
+        &["-lc", "-lm"]
     } else {
         &[
             "-lgcc_s",
@@ -213,8 +219,13 @@ fn native_libs(triple: &str) -> Vec<String> {
 }
 
 /// Finds `libnyk_rt.a` (`nyk_rt.lib` for msvc): `--rt-lib`, else
-/// `$NEYUKI_RT_LIB`, else next to the running `neyuki`.
-fn find_rt_lib(explicit: Option<&Path>, triple: &str) -> Result<PathBuf, String> {
+/// `$NEYUKI_RT_LIB`, else next to the running `neyuki` (qualified by target
+/// triple when cross-compiling).
+fn find_rt_lib(
+    explicit: Option<&Path>,
+    triple: &str,
+    explicit_target: bool,
+) -> Result<PathBuf, String> {
     if let Some(path) = explicit {
         return Ok(path.to_path_buf());
     }
@@ -226,6 +237,21 @@ fn find_rt_lib(explicit: Option<&Path>, triple: &str) -> Result<PathBuf, String>
     } else {
         "libnyk_rt.a"
     };
+    if explicit_target {
+        let host = TargetSpec::resolve(None).triple;
+        if triple != host {
+            let target_beside_exe = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join(triple).join(name)));
+            return match target_beside_exe {
+                Some(path) if path.is_file() => Ok(path),
+                _ => Err(format!(
+                    "cannot find the runtime library {} for target '{}' (pass --rt-lib or set NEYUKI_RT_LIB)\n\n{}",
+                    name, triple, BUILD_USAGE
+                )),
+            };
+        }
+    }
     let beside_exe = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join(name)));
@@ -236,6 +262,61 @@ fn find_rt_lib(explicit: Option<&Path>, triple: &str) -> Result<PathBuf, String>
             name, BUILD_USAGE
         )),
     }
+}
+
+/// Prefixes relative paths starting with `-` with `./` so clang does not
+/// interpret them as command-line options.
+fn safe_clang_path(path: &Path) -> PathBuf {
+    if path.is_relative() && path.as_os_str().to_string_lossy().starts_with('-') {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Creates a private, uniquely named temporary working directory using
+/// exclusive `mkdir` (mode `0o700` on Unix) so pre-existing symlinks cannot be
+/// followed.
+fn create_work_dir() -> Result<PathBuf, String> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..64 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let work = base.join(format!("neyuki-native-{}-{}-{}", pid, nanos, seq));
+        let created = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new().mode(0o700).create(&work)
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir(&work)
+            }
+        };
+        match created {
+            Ok(()) => return Ok(work),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => {
+                return Err(format!("failed to create {}: {}", work.display(), err));
+            }
+        }
+    }
+    Err(format!(
+        "failed to create temporary directory in {}: {}",
+        base.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "too many collisions".to_string())
+    ))
 }
 
 /// Runs `cmd`, turning a failure into an error naming `what`.
@@ -267,7 +348,11 @@ pub fn build_native_cli(args: &[String]) -> Result<PathBuf, String> {
     let args = parse_args(args, true)?;
     let input = args.input.clone().unwrap_or_else(|| PathBuf::from("."));
     let (ll, target) = emit(&args)?;
-    let rt_lib = find_rt_lib(args.rt_lib.as_deref(), &target.triple)?;
+    let rt_lib = find_rt_lib(
+        args.rt_lib.as_deref(),
+        &target.triple,
+        args.target.is_some(),
+    )?;
 
     // A script is named after its file, a project after its directory.
     let named = if input.is_dir() {
@@ -289,19 +374,10 @@ pub fn build_native_cli(args: &[String]) -> Result<PathBuf, String> {
         PathBuf::from(exe)
     });
 
-    let work = std::env::temp_dir().join(format!(
-        "neyuki-native-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&work)
-        .map_err(|err| format!("failed to create {}: {}", work.display(), err))?;
+    let work = create_work_dir()?;
     let result = (|| {
-        let ll_path = work.join(format!("{}.ll", stem));
-        let obj_path = work.join(format!("{}.o", stem));
+        let ll_path = work.join("module.ll");
+        let obj_path = work.join("module.o");
         std::fs::write(&ll_path, &ll)
             .map_err(|err| format!("failed to write {}: {}", ll_path.display(), err))?;
 
@@ -326,10 +402,10 @@ pub fn build_native_cli(args: &[String]) -> Result<PathBuf, String> {
         link.arg("-target")
             .arg(&target.triple)
             .arg(&obj_path)
-            .arg(&rt_lib)
+            .arg(safe_clang_path(&rt_lib))
             .args(native_libs(&target.triple))
             .arg("-o")
-            .arg(&output);
+            .arg(safe_clang_path(&output));
         run_tool(link, "linking with the runtime")
     })();
     let _ = std::fs::remove_dir_all(&work);
@@ -397,5 +473,27 @@ mod tests {
         let args = parse_args(&strings(&["--native"]), true).expect("valid arguments");
         assert_eq!(args.input.as_deref(), Some(Path::new(".")));
         assert!(parse_args(&strings(&["--native", "--runtime=builtin", "a.nyk"]), true).is_err());
+        assert!(parse_args(&strings(&["--native", "--target=bad\"x", "a.nyk"]), true).is_err());
+    }
+
+    #[test]
+    fn test_safe_clang_path_and_target_libs() {
+        assert_eq!(
+            safe_clang_path(Path::new("-Wl,--evil")),
+            PathBuf::from("./-Wl,--evil")
+        );
+        assert_eq!(safe_clang_path(Path::new("lib.a")), PathBuf::from("lib.a"));
+        assert_eq!(
+            safe_clang_path(Path::new("/abs/-lib.a")),
+            PathBuf::from("/abs/-lib.a")
+        );
+
+        let android = native_libs("aarch64-linux-android");
+        assert!(!android.iter().any(|l| l == "-lpthread" || l == "-lrt"));
+        assert!(android.iter().any(|l| l == "-lc"));
+
+        let musl = native_libs("x86_64-unknown-linux-musl");
+        assert!(!musl.iter().any(|l| l == "-lgcc_s" || l == "-lutil"));
+        assert!(musl.iter().any(|l| l == "-lc"));
     }
 }

@@ -87,6 +87,7 @@ const ERROR_MESSAGES: &[(&str, &str)] = &[
     ("@.err_mod_zero", "modulo by zero"),
     ("@.err_unary_minus", "unary minus expects a number"),
     ("@.err_len", "len expects string, table or buffer"),
+    ("@.err_for_step_zero", "numeric for step cannot be zero"),
 ];
 
 /// The runtime functions, as an external runtime must provide them (see the
@@ -238,8 +239,6 @@ s_fn:
   ret ptr @.str_function
 }
 
-@.str_function = private unnamed_addr constant [9 x i8] c"function\00"
-
 define internal void @__nyk_concat(ptr %out, i8 zeroext %a_tag, i64 %a_raw, i8 zeroext %b_tag, i64 %b_raw) {
   %sa = call ptr @__nyk_tostr(i8 %a_tag, i64 %a_raw)
   %sb = call ptr @__nyk_tostr(i8 %b_tag, i64 %b_raw)
@@ -365,6 +364,7 @@ declare double @llvm.fabs.f64(double)
 declare double @llvm.floor.f64(double)
 declare double @llvm.pow.f64(double, double)
 declare i64 @llvm.fptosi.sat.i64.f64(double)
+declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
 
 "#,
     );
@@ -389,6 +389,7 @@ declare i64 @llvm.fptosi.sat.i64.f64(double)
 @.fmt_false = private unnamed_addr constant [6 x i8] c"false\00"
 @.fmt_nil = private unnamed_addr constant [4 x i8] c"nil\00"
 @.str_table = private unnamed_addr constant [6 x i8] c"table\00"
+@.str_function = private unnamed_addr constant [9 x i8] c"function\00"
 @.fmt_nl = private unnamed_addr constant [2 x i8] c"\0A\00"
 @.fmt_sp = private unnamed_addr constant [2 x i8] c"\09\00"
 
@@ -992,6 +993,30 @@ define internal %NykVal @__nyk_ge(%NykVal %a, %NykVal %b) alwaysinline {
   ret %NykVal %res
 }
 
+define internal void @__nyk_for_check_step(%NykVal %step) alwaysinline {
+  %tag = extractvalue %NykVal %step, 0
+  %raw = extractvalue %NykVal %step, 1
+  switch i8 %tag, label %bad [
+    i8 2, label %chk_int
+    i8 3, label %chk_flt
+  ]
+chk_int:
+  %iz = icmp eq i64 %raw, 0
+  br i1 %iz, label %zero, label %ok
+chk_flt:
+  %f = bitcast i64 %raw to double
+  %fz = fcmp oeq double %f, 0.0
+  br i1 %fz, label %zero, label %ok
+zero:
+  call void @__nyk_error(ptr @.err_for_step_zero)
+  unreachable
+bad:
+  call void @__nyk_error(ptr @.err_number)
+  unreachable
+ok:
+  ret void
+}
+
 define internal void @__nyk_print_one(%NykVal %v) {
   %tag = extractvalue %NykVal %v, 0
   %raw = extractvalue %NykVal %v, 1
@@ -1001,6 +1026,9 @@ define internal void @__nyk_print_one(%NykVal %v) {
     i8 3, label %p_float
     i8 4, label %p_str
     i8 5, label %p_table
+    i8 6, label %p_fn
+    i8 7, label %p_fn
+    i8 8, label %p_fn
   ]
 p_nil:
   call i32 (ptr, ...) @printf(ptr @.fmt_nil)
@@ -1023,6 +1051,9 @@ p_str:
   ret void
 p_table:
   call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr @.str_table)
+  ret void
+p_fn:
+  call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr @.str_function)
   ret void
 }
 

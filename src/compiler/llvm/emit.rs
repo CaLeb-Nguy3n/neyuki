@@ -60,7 +60,7 @@ pub fn emit_llvm_modules(
 
     let mut fn_ir = String::new();
     for (module, unit) in units.iter().enumerate() {
-        let emitter = FunctionEmitter::new(&mut collector, module, 0);
+        let emitter = FunctionEmitter::new(&mut collector, module, 0, options.runtime);
         fn_ir.push_str(&emitter.emit_body(&unit.program.main, &main_symbol(module)));
     }
 
@@ -95,7 +95,9 @@ pub fn emit_llvm_modules(
     out.push('\n');
     emit_runtime_prelude(&mut out, options.runtime);
     out.push_str(&emit_string_constants(&collector.string_literals));
-    out.push_str(&emit_user_globals(&collector.user_globals));
+    if options.runtime == RuntimeMode::Builtin {
+        out.push_str(&emit_user_globals(&collector.user_globals));
+    }
     out.push_str(&fn_ir);
     out.push_str(&format!(
         "\ndefine i32 @main() {{\nentry:\n{}  %res = call i32 @nyk_main(ptr @nyk_main.closure, ptr null, i32 0)\n  ret i32 0\n}}\n",
