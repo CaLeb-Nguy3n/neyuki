@@ -94,6 +94,9 @@ pub const TAG_BUILTIN_PRINT: u8 = 7;
 pub const TAG_NATIVE: u8 = 8;
 /// A buffer of bytes; `raw` points to a leaked `Vec<u8>`.
 pub const TAG_BUFFER: u8 = 9;
+/// Internal snapshot table stored in `*state` by [`table_for_step`].
+/// Distinct from [`TAG_TABLE`] so a user table in `*state` is never mutated.
+const TAG_ITER_SNAPSHOT: u8 = 10;
 
 /// A Neyuki value, laid out like `%NykVal = type { i8, i64 }`.
 #[repr(C)]
@@ -271,6 +274,7 @@ pub unsafe extern "C" fn __nyk_global_get(out: *mut NykVal, name: *const c_char)
         .copied();
     let val = assigned
         .or_else(|| stdlib::library(name))
+        .or_else(|| (name == b"print").then(|| NykVal::new(TAG_BUILTIN_PRINT, 0)))
         .or_else(|| global_native(name))
         .unwrap_or(NykVal::NIL);
     // SAFETY: guaranteed by the caller.
@@ -334,36 +338,29 @@ pub unsafe extern "C" fn __nyk_upval_set(env: *const *mut NykVal, idx: u32, tag:
     unsafe { *__nyk_upval_cell(env, idx) = NykVal::new(tag, raw) }
 }
 
-// ---- library imports -----------------------------------------------------------
+// ---- modules / global member access ----------------------------------------------
 
-/// `module.field` where the compiler knows `module` is a standard library
-/// (`math.floor`, `string.format`): the field of that library, or of the
-/// global `module` when the script replaced it, else nil.
+/// `G.field` for a global `G`, lowered to `Rvalue::ModuleImport`: a library
+/// field (`math.floor`), or the field of whatever the script stored in `G`,
+/// indexed as `G.field` would be (so indexing nil fails as in the VM).
 ///
 /// # Safety
 ///
-/// `out` must be valid for writing, and `module` and `field` NUL-terminated
-/// strings.
+/// `out` must be valid for writing, and `module` and `field` must be
+/// NUL-terminated static strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __nyk_import_get(
     out: *mut NykVal,
     module: *const c_char,
     field: *const c_char,
 ) {
-    // SAFETY: guaranteed by the caller.
-    let (module, field) = unsafe { (CStr::from_ptr(module), CStr::from_ptr(field)) };
     let mut base = NykVal::NIL;
-    // SAFETY: `base` is valid for writing and `module` NUL-terminated.
-    unsafe { __nyk_global_get(&mut base, module.as_ptr()) };
-    let val = if base.tag == TAG_TABLE {
-        // SAFETY: table values come from this runtime.
-        unsafe { table_mut(base, false) }
-            .map_or(NykVal::NIL, |t| t.get(NykVal::string(field.to_bytes())))
-    } else {
-        NykVal::NIL
-    };
-    // SAFETY: guaranteed by the caller.
-    unsafe { put(out, val) }
+    // SAFETY: `module` is a NUL-terminated string.
+    unsafe { __nyk_global_get(&mut base, module) };
+    let key = NykVal::new(TAG_STRING, field as usize as i64);
+    // SAFETY: `out` is valid, `base` is a runtime value, and `field` is a
+    // NUL-terminated string only borrowed during lookup.
+    unsafe { __nyk_table_get(out, base.tag, base.raw, key.tag, key.raw) };
 }
 
 // ---- require -----------------------------------------------------------------------
@@ -522,7 +519,9 @@ fn normalize_key(key: NykVal) -> Result<NykVal, &'static str> {
             let f = f64::from_bits(key.raw as u64);
             if f.is_nan() {
                 Err("table index is NaN")
-            } else if f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+            } else if f.fract() == 0.0
+                && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f)
+            {
                 Ok(NykVal::int(f as i64))
             } else {
                 // `0.0` and `-0.0` were integers above, so the bits are unique.
@@ -641,6 +640,11 @@ impl Table {
     /// The entry after `key` in iteration order, matching the VM's
     /// `table::next_entry`. `key` need not still be in the table.
     fn next_entry(&self, key: NykVal) -> Result<Option<(NykVal, NykVal)>, &'static str> {
+        let key = if key.tag == TAG_NIL {
+            key
+        } else {
+            normalize_key(key).map_err(|_| "invalid key to 'next'")?
+        };
         let array_start = match key.tag {
             TAG_NIL => Some(0),
             TAG_INT if key.raw >= 1 && (key.raw as u64) <= self.array.len() as u64 => {
@@ -652,9 +656,6 @@ impl Table {
                     && !self.hash.contains_key(&Key::Int(key.raw)) =>
             {
                 Some(self.array.len())
-            }
-            TAG_FLOAT if f64::from_bits(key.raw as u64).is_nan() => {
-                return Err("invalid key to 'next'");
             }
             _ => None,
         };
@@ -1551,12 +1552,17 @@ pub extern "C" fn __nyk_ret_buf(n: u32) -> *mut NykVal {
 
 /// Leaves `vals` in the return area and returns how many there are.
 fn set_results(vals: &[NykVal]) -> u32 {
-    let area = __nyk_ret_buf(vals.len() as u32);
-    // SAFETY: the area holds at least `vals.len()` values, and `vals` is not
-    // in it (the generated code passes arguments from its own stack, and
-    // natives return their own values or a slice of the arguments).
-    unsafe { std::ptr::copy(vals.as_ptr(), area, vals.len()) };
-    vals.len() as u32
+    let Ok(count) = u32::try_from(vals.len()) else {
+        fail("too many return values");
+    };
+    let area = __nyk_ret_buf(count);
+    if count > 0 {
+        // SAFETY: the area holds at least `vals.len()` values, and `vals` is not
+        // in it (the generated code passes arguments from its own stack, and
+        // natives return their own values or a slice of the arguments).
+        unsafe { std::ptr::copy(vals.as_ptr(), area, vals.len()) };
+    }
+    count
 }
 
 /// Calls a value that the generated code does not call directly: a builtin
@@ -1707,8 +1713,8 @@ unsafe fn table_for_step(table_val: NykVal, state: *mut NykVal, retc: u32) -> u3
     // SAFETY: guaranteed by the caller.
     let cur_state = unsafe { *state };
     let mut next_index = match cur_state.tag {
-        TAG_INT => cur_state.raw as usize,
-        TAG_TABLE => usize::MAX,
+        TAG_INT if cur_state.raw >= 0 => cur_state.raw as usize,
+        TAG_ITER_SNAPSHOT => usize::MAX,
         _ => 0,
     };
     // SAFETY: `table_ptr` is a live table and no mutable borrow exists yet.
@@ -1728,7 +1734,7 @@ unsafe fn table_for_step(table_val: NykVal, state: *mut NykVal, retc: u32) -> u3
             };
         }
     }
-    let snapshot_ptr = if cur_state.tag == TAG_TABLE {
+    let snapshot_ptr = if cur_state.tag == TAG_ITER_SNAPSHOT {
         cur_state.raw as usize as *mut Table
     } else {
         // SAFETY: `table_ptr` is a live table.
@@ -1743,7 +1749,7 @@ unsafe fn table_for_step(table_val: NykVal, state: *mut NykVal, retc: u32) -> u3
             ..Table::default()
         }));
         // SAFETY: guaranteed by the caller.
-        unsafe { *state = NykVal::new(TAG_TABLE, snapshot as usize as i64) };
+        unsafe { *state = NykVal::new(TAG_ITER_SNAPSHOT, snapshot as usize as i64) };
         snapshot
     };
     loop {
@@ -2120,6 +2126,13 @@ mod table_tests {
         assert_eq!(get(t, NykVal::int(0)), NykVal::int(7));
         assert_eq!(get(t, float(f64::NAN)), NykVal::NIL);
         assert_eq!(get(t, NykVal::NIL), NykVal::NIL);
+
+        // 2^63 is strictly above i64::MAX and must stay a distinct float key.
+        let two63 = float(9_223_372_036_854_775_808.0);
+        set(t, NykVal::int(i64::MAX), NykVal::int(11));
+        set(t, two63, NykVal::int(22));
+        assert_eq!(get(t, NykVal::int(i64::MAX)), NykVal::int(11));
+        assert_eq!(get(t, two63), NykVal::int(22));
     }
 
     #[test]
@@ -2194,6 +2207,16 @@ mod table_tests {
             k = nk;
         }
         assert_eq!(seen, ["1", "2", "0.5"]);
+
+        // Integral float keys normalize to integer array slots in `next`.
+        let arr = Table {
+            array: vec![NykVal::int(10), NykVal::int(20)],
+            ..Default::default()
+        };
+        assert_eq!(
+            arr.next_entry(float(1.0)).unwrap(),
+            Some((NykVal::int(2), NykVal::int(20)))
+        );
     }
 
     #[test]
@@ -2411,5 +2434,83 @@ mod builtin_tests {
             ctrl = v;
         }
         assert_eq!(vals, [NykVal::int(10), NykVal::int(20), NykVal::int(30)]);
+    }
+
+    #[test]
+    fn tfor_step_ignores_user_table_and_negative_int_in_state() {
+        let mut t1 = NykVal::NIL;
+        let mut t2 = NykVal::NIL;
+        // SAFETY: valid out-pointers and tables created above.
+        unsafe {
+            __nyk_table_new(&mut t1, 2, 1);
+            __nyk_table_append(t1.tag, t1.raw, TAG_INT, 10);
+            __nyk_table_append(t1.tag, t1.raw, TAG_INT, 20);
+            let k = NykVal::string(b"a");
+            __nyk_table_set(t1.tag, t1.raw, k.tag, k.raw, TAG_INT, 30);
+
+            __nyk_table_new(&mut t2, 2, 0);
+            __nyk_table_append(t2.tag, t2.raw, TAG_INT, 99);
+            __nyk_table_append(t2.tag, t2.raw, TAG_INT, 100);
+        }
+
+        // User-supplied TAG_TABLE in `*state` must not be mistaken for a snapshot.
+        let (mut base, mut state, mut ctrl) = (t1, t2, NykVal::NIL);
+        let mut vals = Vec::new();
+        loop {
+            // SAFETY: pointers are valid local variables.
+            let n = unsafe { __nyk_tfor_step(&mut base, &mut state, &mut ctrl, 1) };
+            if n == 0 {
+                break;
+            }
+            // SAFETY: `n >= 1` results live in the return area.
+            let v = unsafe { *__nyk_ret_buf(0) };
+            vals.push(v);
+            ctrl = v;
+        }
+        assert_eq!(vals, [NykVal::int(10), NykVal::int(20), NykVal::int(30)]);
+        // `t2` must remain completely untouched.
+        assert_eq!(call("rawlen", &[t2]), NykVal::int(2));
+        assert_eq!(call("rawget", &[t2, NykVal::int(1)]), NykVal::int(99));
+        assert_eq!(call("rawget", &[t2, NykVal::int(2)]), NykVal::int(100));
+
+        // Negative TAG_INT in `*state` must start from index 0 rather than wrapping.
+        let (mut base, mut state, mut ctrl) = (t1, NykVal::int(-5), NykVal::NIL);
+        let mut vals2 = Vec::new();
+        loop {
+            // SAFETY: pointers are valid local variables.
+            let n = unsafe { __nyk_tfor_step(&mut base, &mut state, &mut ctrl, 1) };
+            if n == 0 {
+                break;
+            }
+            // SAFETY: `n >= 1` results live in the return area.
+            let v = unsafe { *__nyk_ret_buf(0) };
+            vals2.push(v);
+            ctrl = v;
+        }
+        assert_eq!(vals2, [NykVal::int(10), NykVal::int(20), NykVal::int(30)]);
+    }
+
+    #[test]
+    fn global_get_resolves_print_and_import_get_reads_global_fields() {
+        let mut prt = NykVal::NIL;
+        // SAFETY: valid out-pointer and NUL-terminated name.
+        unsafe { __nyk_global_get(&mut prt, c"print".as_ptr()) };
+        assert_eq!(prt, NykVal::new(TAG_BUILTIN_PRINT, 0));
+
+        let mut g = NykVal::NIL;
+        let mut out = NykVal::NIL;
+        // SAFETY: valid pointers and NUL-terminated names.
+        unsafe {
+            __nyk_table_new(&mut g, 0, 1);
+            let field = NykVal::string(b"answer");
+            __nyk_table_set(g.tag, g.raw, field.tag, field.raw, TAG_INT, 42);
+            __nyk_global_set(c"__test_import_global".as_ptr(), g.tag, g.raw);
+            __nyk_import_get(
+                &mut out,
+                c"__test_import_global".as_ptr(),
+                c"answer".as_ptr(),
+            );
+        }
+        assert_eq!(out, NykVal::int(42));
     }
 }

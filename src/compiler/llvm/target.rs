@@ -39,12 +39,28 @@ impl TargetSpec {
     }
 }
 
+/// Validates a user-supplied `--target` triple so it cannot break or inject
+/// into LLVM IR headers or be misinterpreted as a clang option.
+pub fn validate_triple(triple: &str) -> Result<(), String> {
+    if triple.is_empty()
+        || triple.starts_with('-')
+        || !triple
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(format!("invalid target triple '{}'", triple));
+    }
+    Ok(())
+}
+
 /// The triple of the host `neyuki` was built for, in Rust's spelling (which
 /// LLVM accepts).
 fn host_triple() -> String {
     let arch = std::env::consts::ARCH;
     let rest = if cfg!(target_os = "macos") {
         "apple-darwin"
+    } else if cfg!(target_os = "android") {
+        "linux-android"
     } else if cfg!(all(target_os = "windows", target_env = "gnu")) {
         "pc-windows-gnu"
     } else if cfg!(target_os = "windows") {
@@ -120,5 +136,18 @@ mod tests {
              target triple = \"x86_64-pc-linux-gnu\"\n"
         );
         assert_eq!(parse_target_lines("no target here"), None);
+    }
+
+    #[test]
+    fn test_validate_triple_rejects_injection_and_flags() {
+        assert!(validate_triple("x86_64-pc-linux-gnu").is_ok());
+        assert!(validate_triple("aarch64-linux-android").is_ok());
+        assert!(validate_triple("x86_64-pc-windows-msvc").is_ok());
+        assert!(validate_triple("aarch64-apple-darwin23.0").is_ok());
+
+        assert!(validate_triple("").is_err());
+        assert!(validate_triple("-O2").is_err());
+        assert!(validate_triple("x86_64\"\ndefine void @pwn() { ret void }\n;").is_err());
+        assert!(validate_triple("x86_64-linux gnu").is_err());
     }
 }
