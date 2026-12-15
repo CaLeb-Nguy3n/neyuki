@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::compiler::OptLevel;
+use crate::compiler::llvm::summary::{Node, Progress, Status, SummaryMode, format_size, render};
 use crate::compiler::llvm::{
     LlvmOptions, ModuleUnit, RuntimeMode, TargetSpec, emit_llvm_modules, project,
     target::clang_path,
 };
+use crate::compiler::mir::MirBody;
 
 pub const EMIT_USAGE: &str = "\
 Usage: neyuki emit-llvm [-O0|-O1] [--runtime=builtin|extern] [--target <triple>] <file|project> [out.ll]
@@ -24,18 +26,24 @@ Usage: neyuki emit-llvm [-O0|-O1] [--runtime=builtin|extern] [--target <triple>]
   --target <triple>  the target triple (default: the host's, from clang)";
 
 pub const BUILD_USAGE: &str = "\
-Usage: neyuki build --native [-O0|-O1] [--target <triple>] [--rt-lib <path>] [<file|project>] [-o <out>]
+Usage: neyuki build --native [-O0|-O1] [--target <triple>] [--rt-lib <path>]
+                             [--summary all|failures|none] [<file|project>] [-o <out>]
 
 Compiles a script, or a project (a directory with a neyuki.toml, by default
 the working directory), to a native executable through LLVM: every module
 the entry script requires with a constant string is compiled in, and so are
 the standard libraries math, string, table, buffer, @neyuki/io and
-@neyuki/fs. clang
-compiles the IR and links it with the runtime library libnyk_rt.a. That library is
-found with --rt-lib, else $NEYUKI_RT_LIB, else next to the neyuki
-executable; build it with
+@neyuki/fs.
+
+clang compiles the IR and links it with the runtime library libnyk_rt.a.
+That library is found with --rt-lib, else $NEYUKI_RT_LIB, else next to the
+neyuki executable; build it with
   cargo build --release --manifest-path crates/nyk_rt/Cargo.toml
-clang is $NEYUKI_CLANG, else clang on PATH.";
+clang is $NEYUKI_CLANG, else clang on PATH.
+
+  --summary <when>   print the build summary (a tree of the steps, what
+                     each did and how long it took) always (all, the
+                     default), only when the build fails, or never";
 
 /// Parsed `emit-llvm` / `build --native` arguments.
 #[derive(Debug, Default)]
@@ -46,6 +54,7 @@ struct Args {
     rt_lib: Option<PathBuf>,
     input: Option<PathBuf>,
     output: Option<PathBuf>,
+    summary: SummaryMode,
 }
 
 /// Reads `--name value` or `--name=value` at `args[*idx]`, advancing past it.
@@ -91,6 +100,13 @@ fn parse_args(args: &[String], native: bool) -> Result<Args, String> {
             };
         } else if native && let Some(path) = flag_value(args, &mut idx, "--rt-lib")? {
             parsed.rt_lib = Some(path.into());
+        } else if native && let Some(when) = flag_value(args, &mut idx, "--summary")? {
+            parsed.summary = SummaryMode::parse(&when).ok_or_else(|| {
+                format!(
+                    "unknown summary '{}' (expected all, failures or none)\n\n{}",
+                    when, usage
+                )
+            })?;
         } else if native && (arg == "-o" || arg == "--out") {
             idx += 1;
             let out = args
@@ -263,13 +279,192 @@ fn run_tool(mut cmd: Command, what: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The number of functions in `body`, its own included.
+fn count_functions(body: &MirBody) -> usize {
+    1 + body.functions.iter().map(count_functions).sum::<usize>()
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{} {}", n, if n == 1 { one } else { many })
+}
+
+/// The project directory of a native build: the directory given, or the
+/// one the entry script is in.
+fn project_root(input: &Path, entry: &Path) -> PathBuf {
+    if input.is_dir() {
+        return input.to_path_buf();
+    }
+    match entry.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// The steps of a native build, which the summary shows as a tree.
+struct Steps {
+    resolve: Node,
+    emit: Node,
+    runtime: Node,
+    compile: Node,
+    link: Node,
+}
+
+impl Steps {
+    const COUNT: usize = 5;
+
+    /// The tree: `install` needs the link, which needs the object file and
+    /// the runtime; the object file needs the IR, which needs the modules.
+    fn into_tree(self, install: Node) -> Node {
+        let emit = self.emit.with_children(vec![self.resolve]);
+        let compile = self.compile.with_children(vec![emit]);
+        let link = self.link.with_children(vec![compile, self.runtime]);
+        install.with_children(vec![link])
+    }
+}
+
+/// Runs the steps of `neyuki build --native` in order, recording each in
+/// `steps`, and returns the warnings to print.
+fn run_native_build(
+    args: &Args,
+    input: &Path,
+    stem: &str,
+    output: &Path,
+    target: &TargetSpec,
+    steps: &mut Steps,
+    progress: &mut Progress,
+) -> Result<Vec<String>, String> {
+    let project = progress.run(&mut steps.resolve, || {
+        let entry = project::entry_of(input)?;
+        let project = project::load(&entry, args.opt_level)?;
+        let root = project_root(input, &entry);
+        let notes = project
+            .modules
+            .iter()
+            .map(|module| {
+                let name = if module.bundled {
+                    module.path.display().to_string()
+                } else {
+                    module
+                        .path
+                        .strip_prefix(&root)
+                        .unwrap_or(&module.path)
+                        .display()
+                        .to_string()
+                };
+                let functions = plural(
+                    count_functions(&module.program.main),
+                    "function",
+                    "functions",
+                );
+                let detail = if module.bundled {
+                    format!("bundled, {}", functions)
+                } else {
+                    functions
+                };
+                Node::note(name, detail)
+            })
+            .collect();
+        let detail = plural(project.modules.len(), "module", "modules");
+        Ok(((project, notes), detail))
+    });
+    let (project, notes) = project?;
+    steps.resolve.children = notes;
+
+    let ll = progress.run(&mut steps.emit, || {
+        let units: Vec<ModuleUnit> = project
+            .modules
+            .iter()
+            .map(|module| ModuleUnit {
+                program: &module.program,
+                names: &module.names,
+            })
+            .collect();
+        let options = LlvmOptions {
+            runtime: RuntimeMode::Extern,
+            target: Some(target.clone()),
+        };
+        let ll = emit_llvm_modules(&units, args.opt_level, &options);
+        let functions: usize = project
+            .modules
+            .iter()
+            .map(|m| count_functions(&m.program.main))
+            .sum();
+        let detail = format!(
+            "{}, {}, {}",
+            target.triple,
+            plural(functions, "function", "functions"),
+            format_size(ll.len() as u64)
+        );
+        Ok((ll, detail))
+    })?;
+
+    let rt_lib = progress.run(&mut steps.runtime, || {
+        let rt_lib = find_rt_lib(args.rt_lib.as_deref(), &target.triple)?;
+        let detail = rt_lib.display().to_string();
+        Ok((rt_lib, detail))
+    })?;
+
+    let work = std::env::temp_dir().join(format!(
+        "neyuki-native-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&work)
+        .map_err(|err| format!("failed to create {}: {}", work.display(), err))?;
+    let result = (|| {
+        let ll_path = work.join(format!("{}.ll", stem));
+        let obj_path = work.join(format!("{}.o", stem));
+        // The same `-target` as the module's triple, so clang has nothing to
+        // override.
+        let clang_opt = match args.opt_level {
+            OptLevel::O0 => "-O0",
+            OptLevel::O1 => "-O2",
+        };
+        progress.run(&mut steps.compile, || {
+            std::fs::write(&ll_path, &ll)
+                .map_err(|err| format!("failed to write {}: {}", ll_path.display(), err))?;
+            let mut compile = Command::new(clang_path());
+            compile
+                .arg("-target")
+                .arg(&target.triple)
+                .arg(clang_opt)
+                .arg("-c")
+                .arg(&ll_path)
+                .arg("-o")
+                .arg(&obj_path);
+            run_tool(compile, "compiling the LLVM IR")?;
+            let size = std::fs::metadata(&obj_path).map_or(0, |m| m.len());
+            Ok(((), format!("clang {}, {}", clang_opt, format_size(size))))
+        })?;
+
+        progress.run(&mut steps.link, || {
+            let mut link = Command::new(clang_path());
+            link.arg("-target")
+                .arg(&target.triple)
+                .arg(&obj_path)
+                .arg(&rt_lib)
+                .args(native_libs(&target.triple))
+                .arg("-o")
+                .arg(output);
+            run_tool(link, "linking with the runtime")?;
+            let size = std::fs::metadata(output).map_or(0, |m| m.len());
+            Ok(((), format_size(size)))
+        })
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    result.map(|()| project.warnings)
+}
+
 /// `neyuki build --native`: compiles the script to an executable and
-/// returns its path.
+/// returns its path, printing the build summary (see `summary.rs`) to
+/// stderr.
 pub fn build_native_cli(args: &[String]) -> Result<PathBuf, String> {
     let args = parse_args(args, true)?;
     let input = args.input.clone().unwrap_or_else(|| PathBuf::from("."));
-    let (ll, target) = emit(&args)?;
-    let rt_lib = find_rt_lib(args.rt_lib.as_deref(), &target.triple)?;
+    let target = TargetSpec::resolve(args.target.as_deref());
 
     // A script is named after its file, a project after its directory.
     let named = if input.is_dir() {
@@ -291,51 +486,50 @@ pub fn build_native_cli(args: &[String]) -> Result<PathBuf, String> {
         PathBuf::from(exe)
     });
 
-    let work = std::env::temp_dir().join(format!(
-        "neyuki-native-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&work)
-        .map_err(|err| format!("failed to create {}: {}", work.display(), err))?;
-    let result = (|| {
-        let ll_path = work.join(format!("{}.ll", stem));
-        let obj_path = work.join(format!("{}.o", stem));
-        std::fs::write(&ll_path, &ll)
-            .map_err(|err| format!("failed to write {}: {}", ll_path.display(), err))?;
+    // The steps and intermediate files are named after the executable.
+    let stem = output
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or(stem);
+    let mut steps = Steps {
+        resolve: Node::step("resolve modules"),
+        emit: Node::step("emit LLVM IR"),
+        runtime: Node::step("runtime"),
+        compile: Node::step(format!("compile {}.o", stem)),
+        link: Node::step(format!("link {}", stem)),
+    };
+    let mut progress = Progress::new(Steps::COUNT, args.summary != SummaryMode::None);
+    let result = run_native_build(
+        &args,
+        &input,
+        &stem,
+        &output,
+        &target,
+        &mut steps,
+        &mut progress,
+    );
+    progress.finish();
 
-        // The same `-target` as the module's triple, so clang has nothing to
-        // override.
-        let clang_opt = match args.opt_level {
-            OptLevel::O0 => "-O0",
-            OptLevel::O1 => "-O2",
-        };
-        let mut compile = Command::new(clang_path());
-        compile
-            .arg("-target")
-            .arg(&target.triple)
-            .arg(clang_opt)
-            .arg("-c")
-            .arg(&ll_path)
-            .arg("-o")
-            .arg(&obj_path);
-        run_tool(compile, "compiling the LLVM IR")?;
-
-        let mut link = Command::new(clang_path());
-        link.arg("-target")
-            .arg(&target.triple)
-            .arg(&obj_path)
-            .arg(&rt_lib)
-            .args(native_libs(&target.triple))
-            .arg("-o")
-            .arg(&output);
-        run_tool(link, "linking with the runtime")
-    })();
-    let _ = std::fs::remove_dir_all(&work);
-    result.map(|()| output)
+    let mut install = Node::step(format!("install {}", output.display()));
+    if result.is_ok() {
+        install.status = Some(Status::Success);
+    }
+    let mut tree = steps.into_tree(install);
+    let failed = tree.propagate_failures();
+    if let Ok(warnings) = &result {
+        for warning in warnings {
+            eprintln!("warning: {}", warning);
+        }
+    }
+    let show = match args.summary {
+        SummaryMode::All => true,
+        SummaryMode::Failures => failed,
+        SummaryMode::None => false,
+    };
+    if show {
+        eprint!("{}", render(&tree, progress.color()));
+    }
+    result.map(|_| output)
 }
 
 #[cfg(test)]

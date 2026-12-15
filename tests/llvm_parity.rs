@@ -2216,3 +2216,63 @@ print(string.upper(\"via require\"), tbl.concat({ 1, 2 }, \"-\"), io.stdout.name
         Expect::SameAsVm,
     );
 }
+
+#[test]
+fn the_build_summary_shows_every_step() {
+    let Some(_) = clang() else {
+        return;
+    };
+    let files = [
+        ("main.nyk", "local m = require(\"mod\")\nprint(m.x)\n"),
+        ("mod.nyk", "return { x = 1 }\n"),
+    ];
+    let (dir, run) = neyuki_on_project("summary_ok", &files, &["build", "--native"]);
+    assert!(run.success, "{}", run.stderr);
+    for want in [
+        "Build Summary: 6/6 steps succeeded",
+        "└─ link app success",
+        "├─ compile app.o success clang -O2",
+        "emit LLVM IR success",
+        "resolve modules success 2 modules",
+        "main.nyk 1 function",
+        "mod.nyk 1 function",
+        "runtime success",
+    ] {
+        assert!(
+            run.stderr.contains(want),
+            "missing {:?} in\n{}",
+            want,
+            run.stderr
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let files = [("main.nyk", "print(1)\n")];
+    let (dir, run) = neyuki_on_project(
+        "summary_quiet",
+        &files,
+        &["build", "--native", "--summary", "failures"],
+    );
+    assert!(run.success, "{}", run.stderr);
+    assert!(!run.stderr.contains("Build Summary"), "{}", run.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let files = [("main.nyk", "require(\"nope\")\n")];
+    let (dir, run) = neyuki_on_project(
+        "summary_failure",
+        &files,
+        &["build", "--native", "--summary", "failures"],
+    );
+    assert!(!run.success);
+    assert!(
+        run.stderr
+            .contains("Build Summary: 0/6 steps succeeded; 1 failed")
+            && run.stderr.contains("resolve modules failure")
+            && run.stderr.contains("install")
+            && run.stderr.contains("transitive failure")
+            && run.stderr.contains("runtime skipped"),
+        "{}",
+        run.stderr
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -5,6 +5,7 @@ pub mod emit;
 pub mod native;
 pub mod project;
 pub mod runtime;
+pub mod summary;
 pub mod target;
 pub mod types;
 

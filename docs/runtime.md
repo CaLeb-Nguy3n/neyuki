@@ -58,7 +58,24 @@ The module starts with the `target triple` and `target datalayout` that the inst
 
 `--runtime=builtin` (the default) defines the runtime functions in the module as stubs, which is what lets `lli` run it on its own. `--runtime=extern` only declares them, for linking with `libnyk_rt.a` from [`crates/nyk_rt`](../crates/nyk_rt), which implements globals, closures, tables, table iteration (`next`, `pairs`, `ipairs` and `for k, v in t`), `..` and `#`, multiple values, core builtins (`type`, `typeof`, `tostring`, `tonumber`, `int`, `float`, `assert`, `error`, `warn`, `select`, `rawequal`, `rawget`, `rawset`, `rawlen`), the `math`, `string`, `table` and `buffer` libraries, the natives of `@neyuki/io` and `@neyuki/fs` and `require` so far. **Tables exist only there:** with `--runtime=builtin` they are stubs (a read gives `nil`, a write does nothing, `#t` is 0, though each table is still a distinct value), because a hash table is not worth writing in IR, so a program that uses tables needs `neyuki build --native`. The parity tests run the table cases against the native build only. Values cross into that library as a tag byte and 64 raw bits, results come back through a pointer, so the boundary has the same calling convention on Linux, macOS and Windows (the comments at the top of `crates/nyk_rt/src/lib.rs` have the details).
 
-`neyuki build --native [-O0|-O1] [--target <triple>] [app.nyk | project] [-o app]` does all of it: it emits the IR for the external runtime, compiles it with clang and links it with `libnyk_rt.a` through the system linker. It looks for the library given with `--rt-lib`, else in `$NEYUKI_RT_LIB`, else next to the `neyuki` executable; `cargo build --release --manifest-path crates/nyk_rt/Cargo.toml` builds it. The system libraries the Rust standard library inside it needs (on Linux `-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc`, as `cargo rustc -- --print native-static-libs` reports them) are added for the target, or taken from `$NEYUKI_RT_NATIVE_LIBS`.
+`neyuki build --native [-O0|-O1] [--target <triple>] [--summary all|failures|none] [app.nyk | project] [-o app]` does all of it: it emits the IR for the external runtime, compiles it with clang and links it with `libnyk_rt.a` through the system linker. It looks for the library given with `--rt-lib`, else in `$NEYUKI_RT_LIB`, else next to the `neyuki` executable; `cargo build --release --manifest-path crates/nyk_rt/Cargo.toml` builds it. The system libraries the Rust standard library inside it needs (on Linux `-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc`, as `cargo rustc -- --print native-static-libs` reports them) are added for the target, or taken from `$NEYUKI_RT_NATIVE_LIBS`.
+
+While it builds, a terminal shows the step it is on (`[3/5] emit LLVM IR...`), and at the end it prints a summary to standard error in the style of `zig build --summary all`: the build as a tree of steps, each with its status, what it did and how long it took, down to the modules it compiled:
+
+```text
+Build Summary: 6/6 steps succeeded
+install game success
+└─ link game success 5.7 MiB 186ms
+   ├─ compile game.o success clang -O2, 85 KiB 340ms
+   │  └─ emit LLVM IR success x86_64-pc-linux-gnu, 41 functions, 445 KiB 6ms
+   │     └─ resolve modules success 3 modules 17ms
+   │        ├─ main.nyk 1 function
+   │        ├─ @neyuki/fs bundled, 37 functions
+   │        └─ lib/wav.nyk 3 functions
+   └─ runtime success libnyk_rt.a 3us
+```
+
+A step that fails is marked `failure`, the steps that need it `transitive failure`, and the ones that never ran `skipped`. `--summary failures` prints the summary only when the build fails, and `--summary none` never. Colors follow the terminal and `NO_COLOR`.
 
 #### Standard library
 
