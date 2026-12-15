@@ -1,0 +1,252 @@
+-- Regression tests for VM core, threaded interpreter, GC,
+-- numeric comparisons, coroutines, and table/metatable invariants.
+
+-- 1. Recursive numeric `for` loops with differing steps and int/float bounds
+-- must not corrupt outer frames via shared ExecProgram mutation.
+local function rec_for(depth)
+    if depth == 0 then
+        local float_sum = 0
+        for i = 1.0, 3.0, 0.5 do
+            float_sum = float_sum + i
+        end
+        return float_sum
+    end
+    local out = {}
+    for i = 1, 9, 2 do
+        if i == 3 and depth == 2 then
+            local inner = 0
+            for j = 1, 3, 1 do
+                inner = inner + j
+            end
+            assert(inner == 6, "inner step-1 loop")
+            assert(rec_for(depth - 1) > 0, "inner recursive loop")
+        elseif i == 5 and depth == 1 then
+            assert(rec_for(0) == 10.0, "inner float loop")
+        end
+        out[#out + 1] = i
+    end
+    assert(#out == 5, "outer step-2 loop must keep 5 iterations, got " .. tostring(#out))
+    assert(
+        out[1] == 1 and out[2] == 3 and out[3] == 5 and out[4] == 7 and out[5] == 9,
+        "outer step-2 values"
+    )
+    return #out
+end
+assert(rec_for(2) == 5, "recursive numeric for")
+
+-- 2. 1-variable `for v in pairs(t)` yields values (matching direct table
+-- iteration and `tests/llvm_parity.rs`), and `pairs` works on tables with
+-- `__call` without leaking internal iteration state or invoking `__call`.
+local pvals = {}
+for v in pairs({ a = 10, b = 20 }) do
+    pvals[#pvals + 1] = v
+end
+assert(#pvals == 2 and pvals[1] == 10 and pvals[2] == 20, "1-var pairs yields values")
+
+local call_hits = 0
+local callable_tbl = setmetatable({ x = 1, y = 2 }, {
+    __call = function()
+        call_hits = call_hits + 1
+        return "called"
+    end,
+})
+local csum = 0
+for _, v in pairs(callable_tbl) do
+    csum = csum + v
+end
+assert(csum == 3 and call_hits == 0, "pairs on __call table must not invoke __call")
+local cvals = {}
+for v in pairs(callable_tbl) do
+    cvals[#cvals + 1] = v
+end
+assert(
+    #cvals == 2 and cvals[1] == 1 and cvals[2] == 2 and call_hits == 0,
+    "1-var pairs on a __call table yields values"
+)
+
+-- 3. Fast SetTable must still trigger `__newindex` on nil array holes.
+local hole_calls = 0
+local hole_tbl = setmetatable({ 10, nil, 30 }, {
+    __newindex = function(t, k, v)
+        hole_calls = hole_calls + 1
+        rawset(t, k, v * 2)
+    end,
+})
+hole_tbl[2] = 25
+assert(hole_calls == 1 and rawget(hole_tbl, 2) == 50, "__newindex fires on nil array hole")
+
+-- 4. `json.null` metatable is frozen and protected from cross-VM mutation.
+assert(getmetatable(json.null) == false, "json.null metatable is protected")
+local ok_sm = pcall(setmetatable, json.null, {})
+assert(not ok_sm, "setmetatable(json.null) must fail")
+local ok_dsm = pcall(debug.setmetatable, json.null, {})
+assert(not ok_dsm, "debug.setmetatable(json.null) must fail")
+local ok_ja = pcall(json.array, json.null)
+assert(not ok_ja, "json.array(json.null) must fail")
+-- Only json.null is refused: frozen tables and frozen metatables still work.
+assert(json.encode(json.array(table.freeze({ 1, 2, 3 }))) == "[1,2,3]", "json.array on a frozen table")
+local frozen_class = table.freeze({})
+assert(pcall(json.array, setmetatable({}, frozen_class)), "json.array with a frozen metatable")
+
+-- 5. Coroutine wrapping `coroutine.yield` must not leave vm.is_yielding stuck.
+local bad_co = coroutine.create(coroutine.yield)
+local ok_co = coroutine.resume(bad_co, 42)
+assert(not ok_co, "yielding native coroutine errors cleanly")
+local ok_after, msg_after = pcall(function()
+    error("normal error")
+end)
+assert(not ok_after and string.find(msg_after, "normal error") ~= nil, "pcall works after native yield")
+
+-- 6. Exact Int/BigInt vs Float comparison trichotomy and TableKey 2^63 separation.
+local big53 = 9007199254740993
+local flt53 = 9007199254740992.0
+assert(big53 ~= flt53 and big53 > flt53 and not (big53 <= flt53), "2^53+1 > 2^53.0")
+assert(flt53 < big53 and not (flt53 >= big53), "2^53.0 < 2^53+1")
+local huge_bi = 1 << 2000
+assert(huge_bi < math.huge and not (huge_bi >= math.huge), "BigInt < +inf")
+assert(-huge_bi > -math.huge and not (-huge_bi <= -math.huge), "-BigInt > -inf")
+
+local key_tbl = {}
+key_tbl[9223372036854775807] = "i64max"
+key_tbl[9223372036854775808.0] = "pow2_63"
+assert(key_tbl[9223372036854775807] == "i64max", "i64::MAX key preserved")
+assert(key_tbl[9223372036854775808.0] == "pow2_63", "2.0^63 key distinct from i64::MAX")
+
+local nk, nv = next({ 10, 20 }, 1.0)
+assert(nk == 2 and nv == 20, "next(t, 1.0) advances through array part")
+
+-- 7. Integer exponentiation >= 2^32 stays consistent with BigInt rules.
+local function id(x)
+    return x
+end
+assert(typeof(id(1) ^ id(4294967296)) == "bigint", "1 ^ 2^32 stays integer")
+assert(typeof(id(0) ^ id(4294967296)) == "bigint", "0 ^ 2^32 stays integer")
+local ok_pow = pcall(function()
+    return id(2) ^ id(4294967296)
+end)
+assert(not ok_pow, "2 ^ 2^32 must error instead of returning float inf")
+
+-- 8. `float()` accepts BigInt values.
+local fbig = float(1 << 100)
+assert(typeof(fbig) == "float" and fbig > 0.0, "float(BigInt)")
+
+-- 9. `debug.getlocal` / `debug.setlocal` handle i64::MIN without overflow panic.
+local min_i64 = -9223372036854775807 - 1
+assert(debug.getlocal(1, min_i64) == nil, "debug.getlocal(1, i64::MIN)")
+assert(debug.setlocal(1, min_i64, 1) == nil, "debug.setlocal(1, i64::MIN)")
+
+-- 10. `table.sort` rejects freezing during comparator; `table.clone` clears co_state.
+local sort_tbl = { 3, 1, 2 }
+local ok_sort = pcall(table.sort, sort_tbl, function(a, b)
+    table.freeze(sort_tbl)
+    return a < b
+end)
+assert(not ok_sort, "table.sort must fail if comparator freezes table")
+
+local real_co = coroutine.create(function()
+    return 1
+end)
+local fake_co = table.clone(real_co)
+assert(
+    type(fake_co) == "table" and not table.isfrozen(fake_co),
+    "cloned coroutine handle is plain table"
+)
+local ok_res = coroutine.resume(fake_co)
+assert(not ok_res, "cloned table must not share co_state")
+
+-- 11. GC finalizer settlement (no false resurrection), reentrancy safety, and weak keys.
+local weak_fin = setmetatable({}, { __mode = "v" })
+local fin_ran = 0
+local function make_fin_weak()
+    local obj = { x = 1 }
+    setmetatable(obj, {
+        __gc = function()
+            fin_ran = fin_ran + 1
+            -- Reentrant collectgarbage inside a finalizer must be a safe no-op.
+            collectgarbage("collect")
+        end,
+    })
+    weak_fin.obj = obj
+end
+local live_buf = buffer.create(16)
+buffer.writeu32(live_buf, 0, 12345)
+pcall(make_fin_weak)
+collectgarbage("collect")
+assert(fin_ran == 1, "finalizer ran once")
+assert(rawget(weak_fin, "obj") == nil, "non-resurrected finalized table pruned on first cycle")
+assert(buffer.readu32(live_buf, 0) == 12345, "live buffer intact after reentrant GC")
+
+local weak_k = setmetatable({}, { __mode = "k" })
+local function make_weak_key()
+    local k = { tag = 1 }
+    weak_k[k] = "val"
+end
+pcall(make_weak_key)
+collectgarbage("collect")
+local wk_count = 0
+for _ in pairs(weak_k) do
+    wk_count = wk_count + 1
+end
+assert(wk_count == 0, "weak-key table collects unreachable table keys")
+
+-- 12. Metamethods enabling `vm.trap` via `debug.sethook` preserve return values
+-- and conditional branch outcomes in both loop and threaded interpreters.
+local function enable_trap()
+    debug.sethook(function() end, "l")
+end
+
+local trap_obj = setmetatable({}, {
+    __index = function()
+        enable_trap()
+        return 77
+    end,
+    __len = function()
+        enable_trap()
+        return 88
+    end,
+    __unm = function()
+        enable_trap()
+        return 99
+    end,
+    __eq = function()
+        enable_trap()
+        return false
+    end,
+    __lt = function()
+        enable_trap()
+        return false
+    end,
+})
+local trap_obj2 = setmetatable({}, getmetatable(trap_obj))
+
+local v_idx = trap_obj.foo
+debug.sethook()
+assert(v_idx == 77, "__index result preserved when enabling trap")
+
+local v_len = #trap_obj
+debug.sethook()
+assert(v_len == 88, "__len result preserved when enabling trap")
+
+local v_unm = -trap_obj
+debug.sethook()
+assert(v_unm == 99, "__unm result preserved when enabling trap")
+
+local eq_branch = "wrong"
+if trap_obj == trap_obj2 then
+    eq_branch = "then"
+else
+    eq_branch = "else"
+end
+debug.sethook()
+assert(eq_branch == "else", "__eq false branch taken when enabling trap")
+
+local lt_branch = "wrong"
+if trap_obj < trap_obj2 then
+    lt_branch = "then"
+else
+    lt_branch = "else"
+end
+debug.sethook()
+assert(lt_branch == "else", "__lt false branch taken when enabling trap")
+
+print("[pass] hardening batch 1a")

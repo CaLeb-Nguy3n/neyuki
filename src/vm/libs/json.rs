@@ -37,6 +37,8 @@ thread_local! {
     static NULL: Rc<RefCell<VmTable>> = {
         let mut meta = VmTable::new();
         meta.set_str("__tostring", crate::native!("json.null", null_tostring));
+        meta.set_str("__metatable", Value::FALSE);
+        meta.frozen = true;
         let mut null = VmTable::new();
         null.metatable = Some(Rc::new(RefCell::new(meta)));
         null.frozen = true;
@@ -66,6 +68,11 @@ fn json_array(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let table = match args.first() {
         None => Rc::new(RefCell::new(VmTable::new())),
         Some(v) if v.is_nil() => Rc::new(RefCell::new(VmTable::new())),
+        // `json.null` shares one hidden metatable across every use, so
+        // marking it would turn every `null` into an empty array.
+        Some(v) if is_null(v) => {
+            return Err("attempted to mutate a frozen table".to_string());
+        }
         _ => table_arg(args, 0, "t")?.to_rc(),
     };
     let meta = table.borrow().metatable.clone();

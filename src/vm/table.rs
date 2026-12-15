@@ -5,7 +5,9 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use crate::vm::buffer::VmBuffer;
-use crate::vm::value::{NativeDef, StrRef, Value, ValueView, VmClosure, VmString, VmTable};
+use crate::vm::value::{
+    BorrowedStr, NativeDef, StrRef, Value, ValueView, VmClosure, VmString, VmTable,
+};
 
 #[derive(Clone, Debug)]
 pub enum TableKey {
@@ -63,8 +65,10 @@ impl TableKey {
                 if f.is_nan() {
                     return Err("table index is NaN");
                 }
-                // If float is an exact integer, represent as Int to unify lookup
-                if f.fract() == 0.0 && f >= (i64::MIN as f64) && f <= (i64::MAX as f64) {
+                // If float is an exact integer, represent as Int to unify lookup.
+                // `i64::MAX as f64` rounds up to 2^63 (9223372036854775808.0), so
+                // use strict `<` against 2^63 to avoid colliding 2.0^63 with i64::MAX.
+                if f.fract() == 0.0 && f >= (i64::MIN as f64) && f < 9_223_372_036_854_775_808.0 {
                     Ok(TableKey::Int(f as i64))
                 } else {
                     let bits = if f == 0.0 { 0u64 } else { f.to_bits() };
@@ -168,6 +172,20 @@ pub fn next_entry(table: &VmTable, key: &Value) -> Result<Option<(Value, Value)>
             Some(table.array.len())
         }
         ValueView::Float(f) if f.is_nan() => return Err("invalid key to 'next'".to_string()),
+        ValueView::Float(f)
+            if f.fract() == 0.0 && (1.0..9_223_372_036_854_775_808.0).contains(&f) =>
+        {
+            let i = f as i64;
+            if (i as u64) <= table.array.len() as u64 {
+                Some(i as usize)
+            } else if (i as u64) <= table.array_peak as u64
+                && table.get_general(&TableKey::Int(i)).is_none()
+            {
+                Some(table.array.len())
+            } else {
+                None
+            }
+        }
         _ => None,
     };
     if let Some(start) = array_start {
@@ -431,17 +449,12 @@ impl HashFieldMap {
     }
 
     #[inline]
-    fn set_by_vmstr(&mut self, key_ptr: *const VmString, key: &VmString, val: &Value) {
-        let clone_key = || {
-            // SAFETY: `key_ptr` came from `Rc::into_raw` on a live `VmString`.
-            unsafe {
-                Rc::increment_strong_count(key_ptr);
-                StrRef(Rc::from_raw(key_ptr))
-            }
-        };
-        let hash = key.hash;
+    fn set_by_vmstr(&mut self, key: BorrowedStr<'_>, val: &Value) {
+        let key_ptr = key.as_ptr();
+        let vm_str = key.vm_str();
+        let hash = vm_str.hash;
         if !self.entries.is_empty() {
-            match self.find_slot(hash, |e| entry_matches_vmstr(e, key_ptr, key)) {
+            match self.find_slot(hash, |e| entry_matches_vmstr(e, key_ptr, vm_str)) {
                 Ok(idx) => {
                     if let Some(entry) = &mut self.entries[idx] {
                         assign_value(&mut entry.val, val);
@@ -451,7 +464,7 @@ impl HashFieldMap {
                 Err(idx) if (self.count + 1) * 4 <= self.entries.len() * 3 => {
                     self.entries[idx] = Some(FieldEntry {
                         hash,
-                        key: clone_key(),
+                        key: key.to_str_ref(),
                         val: val.clone(),
                     });
                     self.count += 1;
@@ -461,12 +474,12 @@ impl HashFieldMap {
             }
         }
         self.grow();
-        let Err(idx) = self.find_slot(hash, |e| entry_matches_vmstr(e, key_ptr, key)) else {
+        let Err(idx) = self.find_slot(hash, |e| entry_matches_vmstr(e, key_ptr, vm_str)) else {
             unreachable!("missing key cannot exist after grow");
         };
         self.entries[idx] = Some(FieldEntry {
             hash,
-            key: clone_key(),
+            key: key.to_str_ref(),
             val: val.clone(),
         });
         self.count += 1;
@@ -1083,42 +1096,37 @@ impl FieldMap {
     }
 
     #[inline]
-    pub fn set_by_vmstr(&mut self, key_ptr: *const VmString, key: &VmString, val: &Value) {
+    pub fn set_by_vmstr(&mut self, key: BorrowedStr<'_>, val: &Value) {
         let before = self.len();
-        self.set_by_vmstr_inner(key_ptr, key, val);
+        self.set_by_vmstr_inner(key, val);
         if self.len() != before {
             self.bump_shape();
         }
     }
 
     #[inline]
-    fn set_by_vmstr_inner(&mut self, key_ptr: *const VmString, key: &VmString, val: &Value) {
-        let clone_key = || {
-            // SAFETY: `key_ptr` came from `Rc::into_raw` on a live `VmString`.
-            unsafe {
-                Rc::increment_strong_count(key_ptr);
-                StrRef(Rc::from_raw(key_ptr))
-            }
-        };
+    fn set_by_vmstr_inner(&mut self, key: BorrowedStr<'_>, val: &Value) {
+        let key_ptr = key.as_ptr();
+        let vm_str = key.vm_str();
         match &mut self.inner {
             FieldStorage::Small(entries) => {
                 for entry in entries.iter_mut() {
-                    if entry_matches_vmstr(entry, key_ptr, key) {
+                    if entry_matches_vmstr(entry, key_ptr, vm_str) {
                         assign_value(&mut entry.val, val);
                         return;
                     }
                 }
                 if entries.len() < SMALL_FIELD_LIMIT {
                     entries.push(FieldEntry {
-                        hash: key.hash,
-                        key: clone_key(),
+                        hash: vm_str.hash,
+                        key: key.to_str_ref(),
                         val: val.clone(),
                     });
                     return;
                 }
-                self.promote_to_hash().set_by_vmstr(key_ptr, key, val);
+                self.promote_to_hash().set_by_vmstr(key, val);
             }
-            FieldStorage::Hash(map) => map.set_by_vmstr(key_ptr, key, val),
+            FieldStorage::Hash(map) => map.set_by_vmstr(key, val),
         }
     }
 
