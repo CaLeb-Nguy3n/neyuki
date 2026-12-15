@@ -2032,3 +2032,230 @@ end
         Expect::Error("attempt to call a non-function value"),
     );
 }
+
+#[test]
+fn globals_and_builtin_reassignment_match_the_vm() {
+    check_extern_case(
+        "global_table_member_access",
+        "\
+global G = { x = 42, y = \"ok\" }
+print(G.x, G.y)
+G.x = 99
+print(G.x)
+",
+        Expect::SameAsVm,
+    );
+    check_extern_case(
+        "builtin_type_reassignment",
+        "\
+local orig_type = type
+type = function(v) return \"custom:\" .. orig_type(v) end
+print(type(1), orig_type(1))
+",
+        Expect::SameAsVm,
+    );
+    check_extern_case(
+        "builtin_print_reassignment",
+        "\
+local orig_print = print
+local seen = {}
+print = function(a, b)
+  seen[#seen + 1] = tostring(a) .. \":\" .. tostring(b)
+end
+print(\"hi\", 7)
+orig_print(seen[1])
+",
+        Expect::SameAsVm,
+    );
+    check_case(
+        "conditional_print_alias",
+        "\
+local function custom(x) return x * 10 end
+local p = custom or print
+print(p(3))
+local q = false or print
+q(\"fallback\")
+",
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
+fn print_functions_prints_function_not_nil() {
+    check_case(
+        "print_fn_builtin",
+        "\
+local function f() end
+print(f, print)
+",
+        Expect::Output("function\tfunction\n"),
+    );
+    check_extern_case(
+        "print_fn_extern",
+        "\
+local function f() end
+print(f, print, type)
+",
+        Expect::Output("function\tfunction\tfunction\n"),
+    );
+}
+
+#[test]
+fn numeric_for_zero_step_and_extreme_bounds() {
+    check_case(
+        "for_zero_int_step",
+        "for i = 1, 5, 0 do print(i) end\n",
+        Expect::Error("numeric for step cannot be zero"),
+    );
+    check_case(
+        "for_zero_float_step",
+        "for i = 1, 5, 0.0 do print(i) end\n",
+        Expect::Error("numeric for step cannot be zero"),
+    );
+    check_case(
+        "for_i64_max_terminates",
+        "\
+local hi = 9223372036854775807
+for i = hi - 1, hi, 1 do
+  print(i)
+end
+",
+        Expect::Output("9223372036854775806\n9223372036854775807\n"),
+    );
+    check_case(
+        "for_i64_min_terminates",
+        "\
+local lo = -9223372036854775807 - 1
+for i = lo + 1, lo, -1 do
+  print(i)
+end
+for i = lo, lo, 1 do
+  print(i)
+end
+",
+        Expect::Output("-9223372036854775807\n-9223372036854775808\n-9223372036854775808\n"),
+    );
+    check_extern_case(
+        "for_float_step_typeof",
+        "\
+for i = 1, 3, 0.5 do
+  print(typeof(i), i)
+end
+",
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
+fn many_sibling_and_deeply_nested_closures_do_not_collide() {
+    let mut src = String::new();
+    src.push_str("local sum = 0\n");
+    for i in 0..105 {
+        src.push_str(&format!(
+            "local function f{i}() local function inner() return {i} end return inner() end\nsum = sum + f{i}()\n"
+        ));
+    }
+    src.push_str(
+        "\
+local function d0()
+  local function d1()
+    local function d2()
+      local function d3()
+        local function d4()
+          local function d5()
+            local function d6()
+              local function d7()
+                local function d8()
+                  local function d9()
+                    local function d10()
+                      local function d11()
+                        return 77
+                      end
+                      return d11()
+                    end
+                    return d10()
+                  end
+                  return d9()
+                end
+                return d8()
+              end
+              return d7()
+            end
+            return d6()
+          end
+          return d5()
+        end
+        return d4()
+      end
+      return d3()
+    end
+    return d2()
+  end
+  return d1()
+end
+print(sum, d0())
+",
+    );
+    check_case("many_and_deep_closures", &src, Expect::SameAsVm);
+}
+
+#[test]
+fn table_edge_keys_next_float_and_tfor_two_tables() {
+    check_extern_case(
+        "table_key_2_pow_63_distinct_from_i64_max",
+        "\
+local t = {}
+local max_i = 9223372036854775807
+local two63 = 2.0 ^ 63
+t[max_i] = \"max\"
+t[two63] = \"two63\"
+print(t[max_i], t[two63])
+",
+        Expect::Output("max\ttwo63\n"),
+    );
+    check_extern_case(
+        "next_with_float_integer_key",
+        "\
+local arr = { 10, 20 }
+local k, v = next(arr, 1.0)
+print(k, v)
+",
+        Expect::Output("2\t20\n"),
+    );
+    check_extern_case(
+        "tfor_two_tables_does_not_corrupt_second",
+        "\
+local t1 = { 10, 20 }
+local t2 = { 99, 100 }
+local function gen() return t1, t2 end
+local sum = 0
+for v in gen() do
+  sum = sum + v
+end
+print(sum, #t2, t2[1], t2[2])
+",
+        Expect::Output("30\t2\t99\t100\n"),
+    );
+}
+
+#[test]
+fn empty_varargs_and_zero_spread_return() {
+    check_case(
+        "empty_varargs_builtin",
+        "\
+local function id(...) return ... end
+local function wrap(...) return id(...) end
+print(wrap())
+",
+        Expect::SameAsVm,
+    );
+    check_extern_case(
+        "empty_varargs_extern",
+        "\
+local function id(...) return ... end
+local function wrap(...) return id(...) end
+print(wrap(), select(\"#\", wrap()))
+",
+        Expect::SameAsVm,
+    );
+}

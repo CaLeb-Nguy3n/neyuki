@@ -7,6 +7,7 @@ use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
 use crate::ast::op::{BinOp, UnOp};
+use crate::compiler::llvm::runtime::RuntimeMode;
 use crate::compiler::llvm::types::{LlvmTypeHint, format_llvm_cstring, sanitize_ident};
 use crate::compiler::mir::{
     BasicBlockId, LocalId, MirBody, MirConst, MirProgram, MirSpreadSource, Operand, Place,
@@ -19,6 +20,9 @@ pub struct LlvmModuleCollector {
     pub user_globals: BTreeSet<String>,
     /// The symbol of each nested function, by module, scope and index.
     pub fn_names: HashMap<(usize, usize, usize), String>,
+    /// Unique child scope ID allocated for each nested function.
+    child_scopes: HashMap<(usize, usize, usize), usize>,
+    next_scope_id: usize,
 }
 
 impl LlvmModuleCollector {
@@ -28,6 +32,8 @@ impl LlvmModuleCollector {
             string_map: HashMap::new(),
             user_globals: BTreeSet::new(),
             fn_names: HashMap::new(),
+            child_scopes: HashMap::new(),
+            next_scope_id: 1,
         }
     }
 
@@ -51,6 +57,8 @@ impl LlvmModuleCollector {
 
     fn collect_body(&mut self, body: &MirBody, module: usize, scope_id: usize) {
         for (idx, child) in body.functions.iter().enumerate() {
+            let child_scope = self.next_scope_id;
+            self.next_scope_id += 1;
             let child_name = format!(
                 "@{}_{}_{}_{}",
                 fn_prefix(module),
@@ -59,7 +67,9 @@ impl LlvmModuleCollector {
                 sanitize_ident(child.name.as_deref().unwrap_or("anon"))
             );
             self.fn_names.insert((module, scope_id, idx), child_name);
-            self.collect_body(child, module, scope_id * 100 + idx + 1);
+            self.child_scopes
+                .insert((module, scope_id, idx), child_scope);
+            self.collect_body(child, module, child_scope);
         }
         for bb in &body.blocks {
             for stmt in &bb.statements {
@@ -119,9 +129,9 @@ pub struct FunctionEmitter<'a> {
     collector: &'a mut LlvmModuleCollector,
     module: usize,
     scope_id: usize,
+    runtime: RuntimeMode,
     next_tmp: usize,
     out: String,
-    local_is_print_builtin: HashMap<LocalId, bool>,
     /// Locals that a closure captures. They live in heap cells (see
     /// `emit_body`), and their `%cell_N` slot holds the cell's pointer.
     boxed: HashSet<LocalId>,
@@ -139,22 +149,31 @@ pub struct FunctionEmitter<'a> {
     /// They need not follow the base, as evaluating the limit or the step
     /// may allocate temporaries.
     for_locals: HashMap<LocalId, (LocalId, LocalId, LocalId)>,
+    /// Per-loop `i1` stack slot set by `ForPrep` so `ForLoop` uses the initial
+    /// value on the first iteration instead of pre-subtracting `step`.
+    for_first: HashMap<LocalId, String>,
 }
 
 impl<'a> FunctionEmitter<'a> {
-    pub fn new(collector: &'a mut LlvmModuleCollector, module: usize, scope_id: usize) -> Self {
+    pub fn new(
+        collector: &'a mut LlvmModuleCollector,
+        module: usize,
+        scope_id: usize,
+        runtime: RuntimeMode,
+    ) -> Self {
         Self {
             collector,
             module,
             scope_id,
+            runtime,
             next_tmp: 0,
             out: String::new(),
-            local_is_print_builtin: HashMap::new(),
             boxed: HashSet::new(),
             child_upvalue_sources: Vec::new(),
             entry_allocas: String::new(),
             next_label: 0,
             for_locals: HashMap::new(),
+            for_first: HashMap::new(),
         }
     }
 
@@ -318,16 +337,6 @@ impl<'a> FunctionEmitter<'a> {
         argv
     }
 
-    fn emit_print(&mut self, args: &[String]) {
-        for (i, a) in args.iter().enumerate() {
-            if i > 0 {
-                self.out.push_str("  call void @__nyk_print_sp()\n");
-            }
-            let _ = writeln!(self.out, "  call void @__nyk_print_one(%NykVal {})", a);
-        }
-        self.out.push_str("  call void @__nyk_print_nl()\n");
-    }
-
     /// The size in bytes of a `%NykVal`, as a register.
     fn val_size(&mut self) -> String {
         let end = self.tmp();
@@ -434,8 +443,20 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     /// Copies the `count` values at `src` to the value array `base`, from
-    /// element `at` on. The arrays may overlap.
+    /// element `at` on. The arrays may overlap. Skips `llvm.memmove` when
+    /// `count == 0` because `src` or `base` may be null for empty spreads.
     fn copy_values(&mut self, base: &str, at: usize, src: &str, count: &str) {
+        let id = self.label_id();
+        let lbl_copy = format!("copy_do_{}", id);
+        let lbl_done = format!("copy_done_{}", id);
+        let nz = self.tmp();
+        let _ = writeln!(self.out, "  {} = icmp ne i32 {}, 0", nz, count);
+        let _ = writeln!(
+            self.out,
+            "  br i1 {}, label %{}, label %{}",
+            nz, lbl_copy, lbl_done
+        );
+        let _ = writeln!(self.out, "{}:", lbl_copy);
         let dst = self.tmp();
         let _ = writeln!(
             self.out,
@@ -452,6 +473,8 @@ impl<'a> FunctionEmitter<'a> {
             "  call void @llvm.memmove.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)",
             dst, src, bytes
         );
+        let _ = writeln!(self.out, "  br label %{}", lbl_done);
+        let _ = writeln!(self.out, "{}:", lbl_done);
     }
 
     /// Reads the first `want` results of the call that returned `count`
@@ -693,21 +716,9 @@ impl<'a> FunctionEmitter<'a> {
         }
     }
 
-    fn eval_rvalue(&mut self, rv: &Rvalue, dst_local: Option<LocalId>) -> String {
+    fn eval_rvalue(&mut self, rv: &Rvalue) -> String {
         match rv {
-            Rvalue::Use(op) => {
-                if let (Some(dst), Operand::Copy(p) | Operand::Move(p)) = (dst_local, op)
-                    && p.projections.is_empty()
-                {
-                    let is_p = self
-                        .local_is_print_builtin
-                        .get(&p.local)
-                        .copied()
-                        .unwrap_or(false);
-                    self.local_is_print_builtin.insert(dst, is_p);
-                }
-                self.eval_operand(op)
-            }
+            Rvalue::Use(op) => self.eval_operand(op),
             Rvalue::BinaryOp { op, lhs, rhs } => {
                 let l = self.eval_operand(lhs);
                 let r = self.eval_operand(rhs);
@@ -768,25 +779,22 @@ impl<'a> FunctionEmitter<'a> {
                 res
             }
             Rvalue::Global(name) => {
-                if name == "print" {
-                    if let Some(dst) = dst_local {
-                        self.local_is_print_builtin.insert(dst, true);
-                    }
+                if self.runtime == RuntimeMode::Extern {
+                    let s = self.emit_string_ptr(name);
+                    return self.rt_call("__nyk_global_get", &[RtArg::Ptr(&s)]);
+                }
+                if self.collector.user_globals.contains(name) {
+                    let gsym = format!("@__nyk_glob_{}", sanitize_ident(name));
+                    let res = self.tmp();
+                    let _ = writeln!(self.out, "  {} = load %NykVal, ptr {}", res, gsym);
+                    res
+                } else if name == "print" {
                     let res = self.tmp();
                     let _ = writeln!(
                         self.out,
                         "  {} = insertvalue %NykVal {{ i8 7, i64 0 }}, i64 0, 1",
                         res
                     );
-                    return res;
-                }
-                if let Some(dst) = dst_local {
-                    self.local_is_print_builtin.insert(dst, false);
-                }
-                if self.collector.user_globals.contains(name) {
-                    let gsym = format!("@__nyk_glob_{}", sanitize_ident(name));
-                    let res = self.tmp();
-                    let _ = writeln!(self.out, "  {} = load %NykVal, ptr {}", res, gsym);
                     res
                 } else {
                     let s = self.emit_string_ptr(name);
@@ -798,6 +806,21 @@ impl<'a> FunctionEmitter<'a> {
                 &[RtArg::Ptr("%env"), RtArg::I32(*idx as usize)],
             ),
             Rvalue::ModuleImport { module, field } => {
+                if self.runtime == RuntimeMode::Builtin
+                    && self.collector.user_globals.contains(module)
+                {
+                    let gsym = format!("@__nyk_glob_{}", sanitize_ident(module));
+                    let base = self.tmp();
+                    let _ = writeln!(self.out, "  {} = load %NykVal, ptr {}", base, gsym);
+                    let fp = self.emit_string_ptr(field);
+                    let key = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = call %NykVal @__nyk_mk_str(ptr {})",
+                        key, fp
+                    );
+                    return self.rt_call("__nyk_table_get", &[RtArg::Val(&base), RtArg::Val(&key)]);
+                }
                 let mp = self.emit_string_ptr(module);
                 let fp = self.emit_string_ptr(field);
                 self.rt_call("__nyk_import_get", &[RtArg::Ptr(&mp), RtArg::Ptr(&fp)])
@@ -882,17 +905,6 @@ impl<'a> FunctionEmitter<'a> {
         }
     }
 
-    fn is_print_operand(&self, op: &Operand) -> bool {
-        match op {
-            Operand::Copy(p) | Operand::Move(p) if p.projections.is_empty() => self
-                .local_is_print_builtin
-                .get(&p.local)
-                .copied()
-                .unwrap_or(false),
-            _ => false,
-        }
-    }
-
     pub fn emit_body(mut self, body: &MirBody, llvm_name: &str) -> String {
         // A local that a closure captures is shared with it, so it lives in
         // a heap cell instead of a stack slot.
@@ -913,6 +925,8 @@ impl<'a> FunctionEmitter<'a> {
             } = &bb.terminator
             {
                 self.for_locals.insert(*base, (*limit, *step, *loop_var));
+                let first_slot = self.entry_alloca("i1");
+                self.for_first.insert(*base, first_slot);
             }
         }
         self.child_upvalue_sources = body
@@ -936,8 +950,9 @@ impl<'a> FunctionEmitter<'a> {
                 .unwrap_or_else(|| {
                     format!("@{}_{}_{}", fn_prefix(self.module), self.scope_id, idx)
                 });
+            let child_scope = self.collector.child_scopes[&(self.module, self.scope_id, idx)];
             let child_emitter =
-                FunctionEmitter::new(self.collector, self.module, self.scope_id * 100 + idx + 1);
+                FunctionEmitter::new(self.collector, self.module, child_scope, self.runtime);
             child_defs.push_str(&child_emitter.emit_body(child, &child_name[1..]));
             child_defs.push('\n');
         }
@@ -1029,17 +1044,14 @@ impl<'a> FunctionEmitter<'a> {
             for stmt in &bb.statements {
                 match &stmt.kind {
                     StatementKind::Assign(place, rvalue) => {
-                        let dst_local = if place.projections.is_empty() {
-                            Some(place.local)
-                        } else {
-                            None
-                        };
-                        let val = self.eval_rvalue(rvalue, dst_local);
+                        let val = self.eval_rvalue(rvalue);
                         self.store_place(place, &val);
                     }
                     StatementKind::SetGlobal { name, value } => {
                         let val = self.eval_operand(value);
-                        if self.collector.user_globals.contains(name) {
+                        if self.runtime == RuntimeMode::Builtin
+                            && self.collector.user_globals.contains(name)
+                        {
                             let gsym = format!("@__nyk_glob_{}", sanitize_ident(name));
                             let _ = writeln!(self.out, "  store %NykVal {}, ptr {}", val, gsym);
                         } else {
@@ -1124,17 +1136,10 @@ impl<'a> FunctionEmitter<'a> {
                     target,
                     ..
                 } => {
-                    if self.is_print_operand(callee) {
-                        let arg_vals: Vec<String> =
-                            args.iter().map(|a| self.eval_operand(a)).collect();
-                        self.emit_print(&arg_vals);
-                        self.store_call_results(dsts, &[]);
-                    } else {
-                        let (c_val, argv, argc, _) = self.eval_call_parts(callee, args, None);
-                        let n = self.emit_call(&c_val, &argv, &argc);
-                        let vals = self.read_results(&n, dsts.len());
-                        self.store_call_results(dsts, &vals);
-                    }
+                    let (c_val, argv, argc, _) = self.eval_call_parts(callee, args, None);
+                    let n = self.emit_call(&c_val, &argv, &argc);
+                    let vals = self.read_results(&n, dsts.len());
+                    self.store_call_results(dsts, &vals);
                     let _ = writeln!(self.out, "  br label %{}", Self::bb_name(*target));
                 }
                 TerminatorKind::SpreadCall {
@@ -1179,15 +1184,10 @@ impl<'a> FunctionEmitter<'a> {
                     test_bb,
                     ..
                 } => {
-                    let b = self.eval_place(&Place::local(*base));
                     let s = self.eval_place(&Place::local(*step));
-                    let init = self.tmp();
-                    let _ = writeln!(
-                        self.out,
-                        "  {} = call %NykVal @__nyk_sub(%NykVal {}, %NykVal {})",
-                        init, b, s
-                    );
-                    self.store_local(*base, &init);
+                    let _ = writeln!(self.out, "  call void @__nyk_for_check_step(%NykVal {})", s);
+                    let first_slot = self.for_first[base].clone();
+                    let _ = writeln!(self.out, "  store i1 true, ptr {}", first_slot);
                     let _ = writeln!(self.out, "  br label %{}", Self::bb_name(*test_bb));
                 }
                 TerminatorKind::ForLoop {
@@ -1196,16 +1196,145 @@ impl<'a> FunctionEmitter<'a> {
                     exit_bb,
                 } => {
                     let (limit_local, step_local, loop_var_local) = self.for_locals[base];
+                    let first_slot = self.for_first[base].clone();
+                    let id = self.label_id();
+                    let lbl_first = format!("for_first_{}", id);
+                    let lbl_first_int = format!("for_fint_{}", id);
+                    let lbl_first_flt = format!("for_fflt_{}", id);
+                    let lbl_step = format!("for_step_{}", id);
+                    let lbl_step_int = format!("for_sint_{}", id);
+                    let lbl_step_flt = format!("for_sflt_{}", id);
+                    let lbl_cmp = format!("for_cmp_{}", id);
 
                     let b = self.eval_place(&Place::local(*base));
                     let lim = self.eval_place(&Place::local(limit_local));
                     let stp = self.eval_place(&Place::local(step_local));
 
-                    let next = self.tmp();
+                    let is_first = self.tmp();
+                    let _ = writeln!(self.out, "  {} = load i1, ptr {}", is_first, first_slot);
+                    let _ = writeln!(self.out, "  store i1 false, ptr {}", first_slot);
+
+                    let b_tag = self.tmp();
+                    let _ = writeln!(self.out, "  {} = extractvalue %NykVal {}, 0", b_tag, b);
+                    let s_tag = self.tmp();
+                    let _ = writeln!(self.out, "  {} = extractvalue %NykVal {}, 0", s_tag, stp);
+                    let b_is_int = self.tmp();
+                    let _ = writeln!(self.out, "  {} = icmp eq i8 {}, 2", b_is_int, b_tag);
+                    let s_is_int = self.tmp();
+                    let _ = writeln!(self.out, "  {} = icmp eq i8 {}, 2", s_is_int, s_tag);
+                    let both_int = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = and i1 {}, {}",
+                        both_int, b_is_int, s_is_int
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {}, label %{}, label %{}",
+                        is_first, lbl_first, lbl_step
+                    );
+
+                    // First iteration: keep `init` without subtracting `step` (avoids i64 underflow).
+                    let _ = writeln!(self.out, "{}:", lbl_first);
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {}, label %{}, label %{}",
+                        both_int, lbl_first_int, lbl_first_flt
+                    );
+
+                    let _ = writeln!(self.out, "{}:", lbl_first_int);
+                    let _ = writeln!(self.out, "  br label %{}", lbl_cmp);
+
+                    let _ = writeln!(self.out, "{}:", lbl_first_flt);
+                    let fb = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = call double @__nyk_as_f64(%NykVal {})",
+                        fb, b
+                    );
+                    let fs = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = call double @__nyk_as_f64(%NykVal {})",
+                        fs, stp
+                    );
+                    let s_nan = self.tmp();
+                    let _ = writeln!(self.out, "  {} = fcmp uno double {}, 0.0", s_nan, fs);
+                    let ffirst_raw = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = select i1 {}, double {}, double {}",
+                        ffirst_raw, s_nan, fs, fb
+                    );
+                    let ffirst = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = call %NykVal @__nyk_mk_float(double {})",
+                        ffirst, ffirst_raw
+                    );
+                    let _ = writeln!(self.out, "  br label %{}", lbl_cmp);
+
+                    // Subsequent iterations: overflow-checked i64 addition or float addition.
+                    let _ = writeln!(self.out, "{}:", lbl_step);
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {}, label %{}, label %{}",
+                        both_int, lbl_step_int, lbl_step_flt
+                    );
+
+                    let _ = writeln!(self.out, "{}:", lbl_step_int);
+                    let b_raw = self.tmp();
+                    let _ = writeln!(self.out, "  {} = extractvalue %NykVal {}, 1", b_raw, b);
+                    let s_raw = self.tmp();
+                    let _ = writeln!(self.out, "  {} = extractvalue %NykVal {}, 1", s_raw, stp);
+                    let sadd = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = call {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64 {}, i64 {})",
+                        sadd, b_raw, s_raw
+                    );
+                    let sum = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = extractvalue {{ i64, i1 }} {}, 0",
+                        sum, sadd
+                    );
+                    let ov = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = extractvalue {{ i64, i1 }} {}, 1",
+                        ov, sadd
+                    );
+                    let sint_next = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = call %NykVal @__nyk_mk_int(i64 {})",
+                        sint_next, sum
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {}, label %{}, label %{}",
+                        ov,
+                        Self::bb_name(*exit_bb),
+                        lbl_cmp
+                    );
+
+                    let _ = writeln!(self.out, "{}:", lbl_step_flt);
+                    let sflt_next = self.tmp();
                     let _ = writeln!(
                         self.out,
                         "  {} = call %NykVal @__nyk_add(%NykVal {}, %NykVal {})",
-                        next, b, stp
+                        sflt_next, b, stp
+                    );
+                    let _ = writeln!(self.out, "  br label %{}", lbl_cmp);
+
+                    let _ = writeln!(self.out, "{}:", lbl_cmp);
+                    let next = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {next} = phi %NykVal [ {b}, %{lbl_first_int} ], \
+                         [ {ffirst}, %{lbl_first_flt} ], [ {sint_next}, %{lbl_step_int} ], \
+                         [ {sflt_next}, %{lbl_step_flt} ]"
                     );
                     self.store_local(*base, &next);
                     self.store_local(loop_var_local, &next);
@@ -1413,10 +1542,16 @@ fn wrap_to_i64(bi: &BigInt) -> i64 {
 pub fn emit_user_globals(globals: &BTreeSet<String>) -> String {
     let mut out = String::new();
     for g in globals {
+        let init = if g == "print" {
+            "{ i8 7, i64 0 }"
+        } else {
+            "zeroinitializer"
+        };
         let _ = writeln!(
             out,
-            "@__nyk_glob_{} = internal global %NykVal zeroinitializer",
-            sanitize_ident(g)
+            "@__nyk_glob_{} = internal global %NykVal {}",
+            sanitize_ident(g),
+            init
         );
     }
     if !globals.is_empty() {

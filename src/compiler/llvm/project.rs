@@ -14,11 +14,11 @@
 //! fails when the program runs.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::compiler::mir::{
-    LocalId, MirBody, MirProgram, MirSpreadSource, Operand, Place, Rvalue, StatementKind,
-    TerminatorKind,
+    LocalId, LocalKind, MirBody, MirProgram, MirSpreadSource, Operand, Place, Rvalue,
+    StatementKind, TerminatorKind,
 };
 use crate::compiler::{self, OptLevel};
 use crate::module_loader::{Located, ModuleLoader, packages};
@@ -92,8 +92,15 @@ struct Locals {
 impl Locals {
     fn of(body: &MirBody) -> Self {
         let mut assigned: HashMap<LocalId, usize> = HashMap::new();
+        // Parameters already hold a caller-supplied value on entry.
+        for decl in &body.locals {
+            if matches!(decl.kind, LocalKind::Arg) {
+                assigned.insert(decl.id, 1);
+            }
+        }
         let mut require = HashSet::new();
         let mut strings = HashMap::new();
+        let mut copies: Vec<(LocalId, LocalId)> = Vec::new();
         let mut note = |local: LocalId| *assigned.entry(local).or_insert(0) += 1;
         for bb in &body.blocks {
             for stmt in &bb.statements {
@@ -108,6 +115,11 @@ impl Locals {
                                 crate::compiler::mir::MirConst::String(s),
                             )) => {
                                 strings.insert(place.local, s.clone());
+                            }
+                            Rvalue::Use(op) => {
+                                if let Some(src) = Self::local(op) {
+                                    copies.push((place.local, src));
+                                }
                             }
                             _ => {}
                         }
@@ -135,6 +147,24 @@ impl Locals {
         // A local assigned more than once may hold anything at the call.
         require.retain(|l| assigned.get(l) == Some(&1));
         strings.retain(|l, _| assigned.get(l) == Some(&1));
+        copies.retain(|(dst, src)| assigned.get(dst) == Some(&1) && assigned.get(src) == Some(&1));
+        loop {
+            let mut changed = false;
+            for &(dst, src) in &copies {
+                if require.contains(&src) && require.insert(dst) {
+                    changed = true;
+                }
+                if !strings.contains_key(&dst)
+                    && let Some(val) = strings.get(&src).cloned()
+                {
+                    strings.insert(dst, val);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         Locals { require, strings }
     }
 
@@ -151,7 +181,7 @@ impl Locals {
     }
 
     /// The module `callee(args...)` requires, when `callee` is `require`.
-    fn required(&self, callee: &Operand, args: &[Operand]) -> Option<Required> {
+    fn required(&self, callee: &Operand, args: &[Operand], has_trailing: bool) -> Option<Required> {
         if !Self::local(callee).is_some_and(|l| self.require.contains(&l)) {
             return None;
         }
@@ -163,6 +193,8 @@ impl Locals {
                 Some(s) => Required::Constant(s.clone()),
                 None => Required::Dynamic,
             },
+            // `require(get_name())` or `require(...)` receives its argument from the spread.
+            None if has_trailing => Required::Dynamic,
             // `require()` fails when it runs, whatever it names.
             None => return None,
         })
@@ -175,7 +207,7 @@ impl Locals {
             trailing,
         } = source
         {
-            out.extend(self.required(callee, args));
+            out.extend(self.required(callee, args, trailing.is_some()));
             if let Some(trailing) = trailing {
                 self.spread(trailing, out);
             }
@@ -189,7 +221,7 @@ fn scan_requires(body: &MirBody, out: &mut Vec<Required>) {
     for bb in &body.blocks {
         match &bb.terminator {
             TerminatorKind::Call { callee, args, .. } => {
-                out.extend(locals.required(callee, args));
+                out.extend(locals.required(callee, args, false));
             }
             TerminatorKind::SpreadCall {
                 callee,
@@ -197,7 +229,7 @@ fn scan_requires(body: &MirBody, out: &mut Vec<Required>) {
                 trailing,
                 ..
             } => {
-                out.extend(locals.required(callee, fixed_args));
+                out.extend(locals.required(callee, fixed_args, true));
                 locals.spread(trailing, out);
             }
             TerminatorKind::SpreadList { source, .. }
@@ -252,6 +284,12 @@ fn resolve(spec: &str, base_dir: &Path, stdlib: &HashSet<String>) -> Result<Reso
         || spec.contains("..")
         || spec.starts_with(['/', '\\'])
         || path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                Component::Prefix(_) | Component::RootDir | Component::ParentDir
+            )
+        })
     {
         return Err(format!(
             "security error: path traversal forbidden in require: '{}'",
@@ -427,6 +465,22 @@ print(a, f, require(path))",
         assert!(
             requires("local function require(x) return x end\nprint(require(\"a\"))").is_empty()
         );
+    }
+
+    #[test]
+    fn test_scan_detects_spread_call_and_local_copies() {
+        let found = requires(
+            "\
+local function pick() return \"dyn\" end
+local req = require
+local p = \"copied\"
+local q = p
+local a = req(q)
+local b = require(pick())
+print(a, b)",
+        );
+        assert!(found.contains(&Required::Constant("copied".to_string())));
+        assert!(found.contains(&Required::Dynamic));
     }
 
     #[test]
