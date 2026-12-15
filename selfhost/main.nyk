@@ -1,0 +1,56 @@
+-- CLI driver for the self-hosted Neyuki -> LLVM IR compiler.
+-- Usage:
+--   neyuki selfhost/main.nyk [-- --runtime=builtin|extern [input.nyk [output.ll]]]
+-- When no input file is given, reads Neyuki source from stdin and writes LLVM IR to stdout.
+
+local fs = require("@neyuki/fs")
+local io = require("@neyuki/io")
+local parser = require("parser")
+local emit = require("emit_llvm")
+
+local runtimeMode = "builtin"
+local inputPath = nil
+local outputPath = nil
+
+if os != nil and os.args != nil then
+    local args = os.args()
+    for i = 1, #args do
+        local a = args[i]
+        if a == "--" then
+            -- ignore argument separator
+        elseif a == "--runtime=extern" then
+            runtimeMode = "extern"
+        elseif a == "--runtime=builtin" then
+            runtimeMode = "builtin"
+        elseif inputPath == nil then
+            inputPath = a
+        elseif outputPath == nil then
+            outputPath = a
+        else
+            error("unexpected argument: " .. a)
+        end
+    end
+end
+
+local source = nil
+if inputPath != nil then
+    source = fs.read(inputPath)
+else
+    source = io.read("a") ?? ""
+end
+
+local okParse, astOrErr = parser.parse(source)
+if not okParse then
+    error("parse error: " .. tostring(astOrErr))
+end
+
+local okEmit, irOrErr = emit.compile(astOrErr, runtimeMode)
+if not okEmit then
+    error("emit error: " .. tostring(irOrErr))
+end
+
+if outputPath != nil then
+    fs.write(outputPath, irOrErr)
+else
+    io.write(irOrErr)
+end

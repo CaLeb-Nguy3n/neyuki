@@ -1,0 +1,52 @@
+-- Unit and self-parsing tests for the self-hosted Neyuki compiler (Milestone 1).
+-- Run with: neyuki selfhost/test.nyk
+
+local fs = require("@neyuki/fs")
+local lexer = require("lexer")
+local parser = require("parser")
+local emit = require("emit_llvm")
+
+-- 1. Lexer checks: hex + concat, binary literals, comments, long strings
+local ok1, toks1 = lexer.tokenize("local a = 0x1..0x2 + 0b101 -- comment\nlocal s = [[hi]]")
+assert(ok1, "lexer should tokenize hex + concat + binary + long string")
+assert(toks1[4].kind == "int" and toks1[4].value == "0x1", "0x1 token")
+assert(toks1[5].kind == "symbol" and toks1[5].value == "..", ".. token after hex")
+assert(toks1[6].kind == "int" and toks1[6].value == "0x2", "0x2 token")
+assert(toks1[8].kind == "int" and toks1[8].value == "0b101", "0b101 token")
+
+-- 2. Parser precedence checks: `-2 ^ 2 == -(2 ^ 2)`, `2 ^ 3 ^ 2 == 2 ^ (3 ^ 2)`, `a .. b .. c == a .. (b .. c)`
+local ok2, ast2 = parser.parse("local a = -2 ^ 2\nlocal b = 2 ^ 3 ^ 2\nlocal c = \"x\" .. \"y\" .. \"z\"")
+assert(ok2, "parser should parse precedence expressions")
+local e1 = ast2.body[1].values[1]
+assert(e1.kind == "unary" and e1.op == "-" and e1.expr.kind == "binary" and e1.expr.op == "^", "-2 ^ 2 must parse as -(2 ^ 2)")
+local e2 = ast2.body[2].values[1]
+assert(e2.kind == "binary" and e2.op == "^" and e2.right.kind == "binary" and e2.right.op == "^", "^ must be right-associative")
+local e3 = ast2.body[3].values[1]
+assert(e3.kind == "binary" and e3.op == ".." and e3.right.kind == "binary" and e3.right.op == "..", ".. must be right-associative")
+
+-- 3. Self-parsing test: the self-hosted parser parses its own source files
+for _, path in ipairs({ "selfhost/lexer.nyk", "selfhost/parser.nyk", "selfhost/emit_llvm.nyk", "selfhost/main.nyk" }) do
+    local src = fs.read(path)
+    local okSelf, resSelf = parser.parse(src)
+    assert(okSelf, "failed to self-parse " .. path .. ": " .. tostring(resSelf))
+    assert(#resSelf.body > 0, "expected non-empty AST for " .. path)
+end
+
+-- 4. LLVM IR emission sanity checks (both builtin and extern modes)
+local sample = [[
+local function fib(n)
+    if n <= 1 then return n end
+    return fib(n - 1) + fib(n - 2)
+end
+print(fib(10))
+]]
+local okS, astS = parser.parse(sample)
+assert(okS, "sample parse")
+local okB, irB = emit.compile(astS, "builtin")
+assert(okB, "builtin emit")
+assert(string.find(irB, "define i32 @nyk_main", 1, true) != nil, "builtin IR has nyk_main")
+local okE, irE = emit.compile(astS, "extern")
+assert(okE, "extern emit")
+assert(string.find(irE, "declare void @__nyk_global_get", 1, true) != nil, "extern IR declares runtime")
+
+print("[pass] selfhost lexer, parser, self-parse, and LLVM IR emit tests")

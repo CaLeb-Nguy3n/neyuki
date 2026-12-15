@@ -1,0 +1,400 @@
+-- Self-hosted Neyuki lexer.
+-- Produces a flat array of tokens: `{ kind = "...", value = "...", line = n }`.
+-- Uses only plain tables and core/string/table libraries so it runs identically
+-- on the VM and under native LLVM builds.
+
+local lexer = {}
+
+local KEYWORDS = {
+    ["and"] = true,
+    ["break"] = true,
+    ["const"] = true,
+    ["continue"] = true,
+    ["do"] = true,
+    ["else"] = true,
+    ["elseif"] = true,
+    ["end"] = true,
+    ["false"] = true,
+    ["for"] = true,
+    ["function"] = true,
+    ["global"] = true,
+    ["if"] = true,
+    ["in"] = true,
+    ["local"] = true,
+    ["nil"] = true,
+    ["not"] = true,
+    ["or"] = true,
+    ["repeat"] = true,
+    ["return"] = true,
+    ["then"] = true,
+    ["true"] = true,
+    ["until"] = true,
+    ["while"] = true,
+}
+
+local THREE_CHAR = {
+    ["..."] = true,
+    ["..="] = true,
+    ["<<<"] = true,
+    [">>>"] = true,
+    ["<<="] = true,
+    [">>="] = true,
+    ["//="] = true,
+    ["??="] = true,
+}
+
+local TWO_CHAR = {
+    [".."] = true,
+    ["//"] = true,
+    ["??"] = true,
+    ["=="] = true,
+    ["!="] = true,
+    ["~="] = true,
+    ["<="] = true,
+    [">="] = true,
+    ["<<"] = true,
+    [">>"] = true,
+    ["+="] = true,
+    ["-="] = true,
+    ["*="] = true,
+    ["/="] = true,
+    ["%="] = true,
+    ["^="] = true,
+    ["&="] = true,
+    ["|="] = true,
+    ["++"] = true,
+    ["--"] = true,
+    ["::"] = true,
+    ["->"] = true,
+}
+
+local ONE_CHAR = {
+    ["+"] = true,
+    ["-"] = true,
+    ["*"] = true,
+    ["/"] = true,
+    ["%"] = true,
+    ["^"] = true,
+    ["#"] = true,
+    ["&"] = true,
+    ["|"] = true,
+    ["~"] = true,
+    ["<"] = true,
+    [">"] = true,
+    ["="] = true,
+    ["("] = true,
+    [")"] = true,
+    ["{"] = true,
+    ["}"] = true,
+    ["["] = true,
+    ["]"] = true,
+    [","] = true,
+    [";"] = true,
+    [":"] = true,
+    ["."] = true,
+    ["?"] = true,
+}
+
+local function isDigit(b: any): boolean
+    return b != nil and b >= 48 and b <= 57
+end
+
+local function isHexDigit(b: any): boolean
+    if b == nil then return false end
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+end
+
+local function isAlpha(b: any): boolean
+    if b == nil then return false end
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+end
+
+local function isIdentCont(b: any): boolean
+    return isAlpha(b) or isDigit(b)
+end
+
+local function hexVal(b: any): any
+    if b == nil then return nil end
+    if b >= 48 and b <= 57 then return b - 48 end
+    if b >= 65 and b <= 70 then return b - 55 end
+    if b >= 97 and b <= 102 then return b - 87 end
+    return nil
+end
+
+local function scanString(src: string, pos: number, len: number, line: number, quote: number)
+    local parts = {}
+    local startLine = line
+    pos = pos + 1
+    while pos <= len do
+        local b = string.byte(src, pos)
+        if b == quote then
+            return true, table.concat(parts), pos + 1, line
+        elseif b == 10 then
+            return false, string.format("[line %d] unterminated string literal", startLine), pos, line
+        elseif b == 92 then
+            pos = pos + 1
+            if pos > len then
+                return false, string.format("[line %d] unterminated string escape", startLine), pos, line
+            end
+            local esc = string.byte(src, pos)
+            if esc == 110 then
+                parts[#parts + 1] = "\n"
+                pos = pos + 1
+            elseif esc == 114 then
+                parts[#parts + 1] = "\r"
+                pos = pos + 1
+            elseif esc == 116 then
+                parts[#parts + 1] = "\t"
+                pos = pos + 1
+            elseif esc == 92 then
+                parts[#parts + 1] = "\\"
+                pos = pos + 1
+            elseif esc == 34 then
+                parts[#parts + 1] = "\""
+                pos = pos + 1
+            elseif esc == 39 then
+                parts[#parts + 1] = "'"
+                pos = pos + 1
+            elseif esc == 48 then
+                parts[#parts + 1] = string.char(0)
+                pos = pos + 1
+            elseif esc == 120 then
+                local h1 = hexVal(string.byte(src, pos + 1))
+                local h2 = hexVal(string.byte(src, pos + 2))
+                if h1 == nil or h2 == nil then
+                    return false, string.format("[line %d] invalid \\x escape", line), pos, line
+                end
+                parts[#parts + 1] = string.char(h1 * 16 + h2)
+                pos = pos + 3
+            else
+                parts[#parts + 1] = string.char(esc)
+                pos = pos + 1
+            end
+        else
+            local segStart = pos
+            while pos <= len do
+                local c = string.byte(src, pos)
+                if c == quote or c == 92 or c == 10 then
+                    break
+                end
+                pos = pos + 1
+            end
+            parts[#parts + 1] = string.sub(src, segStart, pos - 1)
+        end
+    end
+    return false, string.format("[line %d] unterminated string literal", startLine), pos, line
+end
+
+local function scanLongString(src: string, pos: number, len: number, line: number)
+    local startLine = line
+    pos = pos + 2
+    if pos <= len and string.byte(src, pos) == 10 then
+        pos = pos + 1
+        line = line + 1
+    end
+    local bodyStart = pos
+    while pos <= len do
+        local b = string.byte(src, pos)
+        if b == 93 and string.byte(src, pos + 1) == 93 then
+            return true, string.sub(src, bodyStart, pos - 1), pos + 2, line
+        end
+        if b == 10 then
+            line = line + 1
+        end
+        pos = pos + 1
+    end
+    return false, string.format("[line %d] unterminated long string", startLine), pos, line
+end
+
+local function scanNumber(src: string, pos: number, len: number)
+    local start = pos
+    local b0 = string.byte(src, pos)
+    local b1 = string.byte(src, pos + 1)
+    local isFloat = false
+
+    if b0 == 48 and (b1 == 120 or b1 == 88) then
+        pos = pos + 2
+        while pos <= len do
+            local c = string.byte(src, pos)
+            if isHexDigit(c) or c == 95 then
+                pos = pos + 1
+            else
+                break
+            end
+        end
+        return "int", string.sub(src, start, pos - 1), pos
+    elseif b0 == 48 and (b1 == 98 or b1 == 66) then
+        pos = pos + 2
+        while pos <= len do
+            local c = string.byte(src, pos)
+            if c == 48 or c == 49 or c == 95 then
+                pos = pos + 1
+            else
+                break
+            end
+        end
+        return "int", string.sub(src, start, pos - 1), pos
+    end
+
+    while pos <= len do
+        local c = string.byte(src, pos)
+        if isDigit(c) or c == 95 then
+            pos = pos + 1
+        else
+            break
+        end
+    end
+
+    if string.byte(src, pos) == 46 and string.byte(src, pos + 1) != 46 then
+        isFloat = true
+        pos = pos + 1
+        while pos <= len do
+            local c = string.byte(src, pos)
+            if isDigit(c) or c == 95 then
+                pos = pos + 1
+            else
+                break
+            end
+        end
+    end
+
+    local e = string.byte(src, pos)
+    if e == 101 or e == 69 then
+        isFloat = true
+        pos = pos + 1
+        local sign = string.byte(src, pos)
+        if sign == 43 or sign == 45 then
+            pos = pos + 1
+        end
+        while pos <= len and isDigit(string.byte(src, pos)) do
+            pos = pos + 1
+        end
+    end
+
+    local kind = "int"
+    if isFloat then
+        kind = "float"
+    end
+    return kind, string.sub(src, start, pos - 1), pos
+end
+
+function lexer.tokenize(src: string)
+    local tokens = {}
+    local pos = 1
+    local len = #src
+    local line = 1
+
+    while pos <= len do
+        local b = string.byte(src, pos)
+
+        -- Whitespace
+        if b == 32 or b == 9 or b == 13 then
+            pos = pos + 1
+        elseif b == 10 then
+            line = line + 1
+            pos = pos + 1
+
+        -- Comments: -- and --[[ ... ]]
+        elseif b == 45 and string.byte(src, pos + 1) == 45 then
+            if string.byte(src, pos + 2) == 91 and string.byte(src, pos + 3) == 91 then
+                local startLine = line
+                pos = pos + 4
+                local closed = false
+                while pos <= len do
+                    local c = string.byte(src, pos)
+                    if c == 93 and string.byte(src, pos + 1) == 93 then
+                        pos = pos + 2
+                        closed = true
+                        break
+                    end
+                    if c == 10 then
+                        line = line + 1
+                    end
+                    pos = pos + 1
+                end
+                if not closed then
+                    return false, string.format("[line %d] unterminated block comment", startLine)
+                end
+            else
+                pos = pos + 2
+                while pos <= len and string.byte(src, pos) != 10 do
+                    pos = pos + 1
+                end
+            end
+
+        -- Quoted strings
+        elseif b == 34 or b == 39 then
+            local ok, val, nextPos, nextLine = scanString(src, pos, len, line, b)
+            if not ok then
+                return false, val
+            end
+            tokens[#tokens + 1] = { kind = "string", value = val, line = line }
+            pos = nextPos
+            line = nextLine
+
+        -- Long bracket strings [[...]]
+        elseif b == 91 and string.byte(src, pos + 1) == 91 then
+            local ok, val, nextPos, nextLine = scanLongString(src, pos, len, line)
+            if not ok then
+                return false, val
+            end
+            tokens[#tokens + 1] = { kind = "string", value = val, line = line }
+            pos = nextPos
+            line = nextLine
+
+        -- Numbers
+        elseif isDigit(b) or (b == 46 and isDigit(string.byte(src, pos + 1))) then
+            local nkind, nval, nextPos = scanNumber(src, pos, len)
+            tokens[#tokens + 1] = { kind = nkind, value = nval, line = line }
+            pos = nextPos
+
+        -- Identifiers & keywords
+        elseif isAlpha(b) then
+            local start = pos
+            pos = pos + 1
+            while pos <= len and isIdentCont(string.byte(src, pos)) do
+                pos = pos + 1
+            end
+            local word = string.sub(src, start, pos - 1)
+            local kind = "name"
+            if KEYWORDS[word] then
+                kind = "keyword"
+            end
+            tokens[#tokens + 1] = { kind = kind, value = word, line = line }
+
+        -- Symbols (longest match: 3, 2, 1)
+        else
+            local matched = false
+            if pos + 2 <= len then
+                local s3 = string.sub(src, pos, pos + 2)
+                if THREE_CHAR[s3] then
+                    tokens[#tokens + 1] = { kind = "symbol", value = s3, line = line }
+                    pos = pos + 3
+                    matched = true
+                end
+            end
+            if not matched and pos + 1 <= len then
+                local s2 = string.sub(src, pos, pos + 1)
+                if TWO_CHAR[s2] then
+                    tokens[#tokens + 1] = { kind = "symbol", value = s2, line = line }
+                    pos = pos + 2
+                    matched = true
+                end
+            end
+            if not matched then
+                local s1 = string.sub(src, pos, pos)
+                if ONE_CHAR[s1] then
+                    tokens[#tokens + 1] = { kind = "symbol", value = s1, line = line }
+                    pos = pos + 1
+                else
+                    return false, string.format("[line %d] unexpected character '%s'", line, s1)
+                end
+            end
+        end
+    end
+
+    tokens[#tokens + 1] = { kind = "eof", value = "", line = line }
+    return true, tokens
+end
+
+return lexer
