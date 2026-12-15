@@ -55,6 +55,14 @@ for _, v in pairs(callable_tbl) do
     csum = csum + v
 end
 assert(csum == 3 and call_hits == 0, "pairs on __call table must not invoke __call")
+local cvals = {}
+for v in pairs(callable_tbl) do
+    cvals[#cvals + 1] = v
+end
+assert(
+    #cvals == 2 and cvals[1] == 1 and cvals[2] == 2 and call_hits == 0,
+    "1-var pairs on a __call table yields values"
+)
 
 -- 3. Fast SetTable must still trigger `__newindex` on nil array holes.
 local hole_calls = 0
@@ -75,6 +83,10 @@ local ok_dsm = pcall(debug.setmetatable, json.null, {})
 assert(not ok_dsm, "debug.setmetatable(json.null) must fail")
 local ok_ja = pcall(json.array, json.null)
 assert(not ok_ja, "json.array(json.null) must fail")
+-- Only json.null is refused: frozen tables and frozen metatables still work.
+assert(json.encode(json.array(table.freeze({ 1, 2, 3 }))) == "[1,2,3]", "json.array on a frozen table")
+local frozen_class = table.freeze({})
+assert(pcall(json.array, setmetatable({}, frozen_class)), "json.array with a frozen metatable")
 
 -- 5. Coroutine wrapping `coroutine.yield` must not leave vm.is_yielding stuck.
 local bad_co = coroutine.create(coroutine.yield)

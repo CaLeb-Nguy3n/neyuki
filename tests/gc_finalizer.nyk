@@ -58,3 +58,44 @@ assert(resurrected ~= nil)
 assert(resurrected.val == 7)
 collectgarbage("collect")
 assert(resurrected.val == 7)
+
+-- Resurrection keeps what the table leads to, not just the table itself.
+global resurrected_parent = nil
+
+local function make_res_child()
+    local p = { child = { v = 1 } }
+    setmetatable(p, {
+        __gc = function(x)
+            resurrected_parent = x
+        end,
+    })
+end
+
+pcall(make_res_child)
+collectgarbage("collect")
+assert(resurrected_parent ~= nil)
+assert(resurrected_parent.child.v == 1)
+
+-- A finalizer can revive a closure it captured: the closure keeps its own
+-- upvalues and the tables they hold.
+global revived = nil
+
+local function make_revived()
+    local state = { n = 0 }
+    local cb = function()
+        state.n += 1
+        return state.n
+    end
+    setmetatable({}, {
+        __gc = function()
+            revived = cb
+        end,
+    })
+end
+
+pcall(make_revived)
+collectgarbage("collect")
+assert(revived ~= nil)
+assert(revived() == 1)
+collectgarbage("collect")
+assert(revived() == 2)

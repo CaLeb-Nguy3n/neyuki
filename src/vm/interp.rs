@@ -2947,13 +2947,22 @@ impl VM {
             ValueView::Native(def)
                 if std::ptr::eq(def, crate::vm::builtins::NEXT)
                     && self.stack[iter_idx + 2].is_nil()
-                    && self.stack[iter_idx + 1]
-                        .as_table()
-                        .is_some_and(|t| t.borrow().metamethod("__call").is_none()) =>
+                    && self.stack[iter_idx + 1].is_table() =>
             {
                 let tbl = std::mem::replace(&mut self.stack[iter_idx + 1], Value::NIL);
-                self.stack[iter_idx] = tbl;
-                true
+                let callable = tbl
+                    .as_table()
+                    .is_some_and(|t| t.borrow().metamethod("__call").is_some());
+                if callable {
+                    // In the iterator slot this table would be called through
+                    // its `__call` on the next step, so walk it through an
+                    // iterator object that yields what the fast path would.
+                    self.stack[iter_idx] = Self::table_iterator(tbl, retc);
+                    false
+                } else {
+                    self.stack[iter_idx] = tbl;
+                    true
+                }
             }
             _ => false,
         };
@@ -2977,6 +2986,38 @@ impl VM {
             self.stack[var_base + i] = results.get(i).cloned().unwrap_or(Value::NIL);
         }
         Ok(())
+    }
+
+    /// A callable iterator over `tbl` for a generic `for` with `retc` loop
+    /// variables, yielding the same entries as [`Self::table_for_step_into`].
+    fn table_iterator(tbl: Value, retc: u8) -> Value {
+        let mut meta = VmTable::new();
+        meta.set_str(
+            "__call",
+            crate::native!("table iterator", VM::table_iterator_step),
+        );
+        let mut it = VmTable::new();
+        it.set_str("t", tbl);
+        it.set_str("n", Value::int(i64::from(retc)));
+        it.metatable = Some(Rc::new(RefCell::new(meta)));
+        Value::table(Rc::new(RefCell::new(it)))
+    }
+
+    fn table_iterator_step(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+        let Some(it) = args.first().and_then(|v| v.as_table()) else {
+            return Ok(vec![Value::NIL]);
+        };
+        let (tbl, mut state, n) = {
+            let it = it.borrow();
+            let n = it.get_str("n").as_int().unwrap_or(1).max(1) as usize;
+            (it.get_str("t"), it.get_str("s"), n)
+        };
+        let mut vars = vec![Value::NIL; n];
+        if let Some(t) = tbl.as_table() {
+            Self::table_for_step_into(&t, &mut state, &mut vars);
+        }
+        it.borrow_mut().set_str("s", state);
+        Ok(vars)
     }
 
     /// One step of `for k, v in t`, writing results straight into `vars` with

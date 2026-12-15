@@ -788,52 +788,67 @@ impl GcTracker {
         // runs on a task's stack while the main program's locals hold a
         // module table: the module table is spared through its refcount, and
         // its fields must not be cleared under it.
+        //
+        // A second pass does the same for tables queued for finalization:
+        // a finalizer can store its table, its handler or anything they reach
+        // somewhere live, so all of that survives this cycle (as in Lua) and
+        // is collected by the next one if the finalizer did not keep it.
         let mut seen_closures: FxHashSet<*const VmClosure> = FxHashSet::default();
-        while let Some(rc) = frontier.pop() {
-            let mut found: Vec<Rc<RefCell<VmTable>>> = Vec::new();
-            {
-                let tbl = rc.borrow();
-                let weak_values = tbl.metatable.is_some() && table_weak_values(&rc);
-                if !weak_values {
-                    for val in tbl.array.iter().chain(tbl.fields.values()) {
-                        push_tables(val, &mut found, &mut seen_closures);
-                    }
-                }
-                for (key, val) in tbl.general.iter().flat_map(|g| g.values()) {
-                    push_tables(key, &mut found, &mut seen_closures);
+        let mut queue: Vec<(Rc<RefCell<VmTable>>, Value)> = Vec::new();
+        let mut queued: FxHashSet<*const RefCell<VmTable>> = FxHashSet::default();
+        for pass in 0..2 {
+            while let Some(rc) = frontier.pop() {
+                let mut found: Vec<Rc<RefCell<VmTable>>> = Vec::new();
+                {
+                    let tbl = rc.borrow();
+                    let weak_values = tbl.metatable.is_some() && table_weak_values(&rc);
                     if !weak_values {
-                        push_tables(val, &mut found, &mut seen_closures);
+                        for val in tbl.array.iter().chain(tbl.fields.values()) {
+                            push_tables(val, &mut found, &mut seen_closures);
+                        }
+                    }
+                    for (key, val) in tbl.general.iter().flat_map(|g| g.values()) {
+                        push_tables(key, &mut found, &mut seen_closures);
+                        if !weak_values {
+                            push_tables(val, &mut found, &mut seen_closures);
+                        }
+                    }
+                    if let Some(mt) = &tbl.metatable {
+                        found.push(Rc::clone(mt));
                     }
                 }
-                if let Some(mt) = &tbl.metatable {
-                    found.push(Rc::clone(mt));
+                for table in found {
+                    let ptr = Rc::as_ptr(&table);
+                    if white_tables.contains_key(&ptr)
+                        && !queued.contains(&ptr)
+                        && spared.insert(ptr)
+                    {
+                        frontier.push(table);
+                    }
                 }
             }
-            for table in found {
-                let ptr = Rc::as_ptr(&table);
-                if white_tables.contains_key(&ptr) && spared.insert(ptr) {
-                    frontier.push(table);
+            if pass == 0 {
+                for (&ptr, rc) in &white_tables {
+                    if spared.contains(&ptr)
+                        || self.tables.get(&ptr).is_some_and(|(_, h)| h.finalized)
+                    {
+                        continue;
+                    }
+                    if let Some(handler) = gc_handler(rc) {
+                        queue.push((rc.clone(), handler));
+                        queued.insert(ptr);
+                        frontier.push(rc.clone());
+                    }
                 }
             }
         }
 
-        let mut plain: Vec<Rc<RefCell<VmTable>>> = Vec::new();
-        let mut queue: Vec<(Rc<RefCell<VmTable>>, Value)> = Vec::new();
-        for (&ptr, rc) in &white_tables {
-            if spared.contains(&ptr) {
-                // Still referenced externally (or from something that is):
-                // spare it (recolored in finish).
-                continue;
-            }
-            match gc_handler(rc) {
-                Some(handler) if !self.tables.get(&ptr).is_some_and(|(_, h)| h.finalized) => {
-                    queue.push((rc.clone(), handler));
-                }
-                _ => {
-                    plain.push(rc.clone());
-                }
-            }
-        }
+        // Neither spared nor queued: collected without a finalizer.
+        let plain: Vec<Rc<RefCell<VmTable>>> = white_tables
+            .iter()
+            .filter(|(ptr, _)| !spared.contains(*ptr) && !queued.contains(*ptr))
+            .map(|(_, rc)| rc.clone())
+            .collect();
         // Newest finalizers first (Lua: reverse chronological order).
         queue.sort_by_key(|(rc, _)| {
             std::cmp::Reverse(

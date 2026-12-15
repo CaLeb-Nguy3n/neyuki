@@ -68,20 +68,14 @@ fn json_array(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let table = match args.first() {
         None => Rc::new(RefCell::new(VmTable::new())),
         Some(v) if v.is_nil() => Rc::new(RefCell::new(VmTable::new())),
-        _ => {
-            let t = table_arg(args, 0, "t")?;
-            if t.borrow().frozen {
-                return Err("attempted to mutate a frozen table".to_string());
-            }
-            t.to_rc()
+        // `json.null` shares one hidden metatable across every use, so
+        // marking it would turn every `null` into an empty array.
+        Some(v) if is_null(v) => {
+            return Err("attempted to mutate a frozen table".to_string());
         }
+        _ => table_arg(args, 0, "t")?.to_rc(),
     };
     let meta = table.borrow().metatable.clone();
-    if let Some(ref mt) = meta
-        && mt.borrow().frozen
-    {
-        return Err("attempted to mutate a frozen table".to_string());
-    }
     let meta = meta.unwrap_or_else(|| {
         let meta = Rc::new(RefCell::new(VmTable::new()));
         table.borrow_mut().metatable = Some(meta.clone());
