@@ -1,6 +1,6 @@
 [package]
 name = "neyuki"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 # The oldest toolchain CI checks (the `release-threaded` job runs the threaded
 # interpreter's tail-call checks on it). Set by `tiny_http_dh`, which needs
