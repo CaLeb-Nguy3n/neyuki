@@ -2218,6 +2218,88 @@ print(string.upper(\"via require\"), tbl.concat({ 1, 2 }, \"-\"), io.stdout.name
 }
 
 #[test]
+fn assets_are_embedded_in_the_executable() {
+    let Some(clang) = clang() else {
+        return;
+    };
+    let dir = scratch_dir("assets_embedded");
+    let write = |file: &str, data: &[u8]| {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create dirs");
+        std::fs::write(&path, data).expect("write file");
+    };
+    // A tiny WAV file: a RIFF header and four 16-bit samples.
+    let mut wav = b"RIFF\x2c\x00\x00\x00WAVEfmt ".to_vec();
+    wav.extend_from_slice(&[
+        16, 0, 0, 0, 1, 0, 1, 0, 0x40, 0x1f, 0, 0, 0x80, 0x3e, 0, 0, 2, 0, 16, 0,
+    ]);
+    wav.extend_from_slice(b"data\x08\x00\x00\x00");
+    for sample in [0i16, 1200, -3000, 7] {
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    write("assets/sfx/boom.wav", &wav);
+    write("assets/level.txt", b"##..\n#..#\n");
+    write("extra/notes.txt", b"from --asset\n");
+    write(
+        "main.nyk",
+        b"\
+local fs = require(\"@neyuki/fs\")
+local b = fs.readBuffer(\"assets/sfx/boom.wav\")
+print(buffer.readstring(b, 0, 4), buffer.readu32(b, 24), buffer.readu16(b, 34), buffer.readi16(b, 48))
+for line in fs.lines(\"./assets//level.txt\") do print(line) end
+print(table.concat(fs.list(\"assets\"), \",\"), fs.isDir(\"assets/sfx\"), fs.info(\"assets/sfx/boom.wav\").size)
+print(fs.read(\"extra/notes.txt\"))
+local ok = fs.exists(\"assets/sfx/boom.wav\")
+print(ok)
+fs.write(\"assets/level.txt\", \"overwrite\")
+",
+    );
+    let exe = dir.join(if cfg!(windows) { "app.exe" } else { "app" });
+    let build: Run = neyuki()
+        .args(["build", "--native", "--asset", "extra/notes.txt"])
+        .arg(&dir)
+        .arg("-o")
+        .arg(&exe)
+        .env("NEYUKI_CLANG", clang)
+        .env("NEYUKI_RT_LIB", nyk_rt())
+        .output()
+        .expect("run neyuki build --native")
+        .into();
+    assert!(build.success, "{}", build.stderr);
+    // The summary names the assets it embedded.
+    assert!(
+        build.stderr.contains("embed assets success 3 files"),
+        "{}",
+        build.stderr
+    );
+    assert!(
+        build.stderr.contains("assets/sfx/boom.wav"),
+        "{}",
+        build.stderr
+    );
+    // Run it somewhere else, without the files: they are in the executable.
+    let elsewhere = scratch_dir("assets_embedded_run");
+    let run: Run = Command::new(&exe)
+        .current_dir(&elsewhere)
+        .output()
+        .expect("run executable")
+        .into();
+    assert_eq!(
+        run.stdout.replace("\r\n", "\n"),
+        "RIFF\t8000\t16\t-3000\n##..\n#..#\nlevel.txt,sfx\ttrue\t52\nfrom --asset\n\ntrue\n"
+    );
+    assert!(!run.success);
+    assert!(
+        run.stderr
+            .contains("runtime error: `assets/level.txt` is bundled with the app and read-only"),
+        "{}",
+        run.stderr
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&elsewhere);
+}
+
+#[test]
 fn the_build_summary_shows_every_step() {
     let Some(_) = clang() else {
         return;
@@ -2229,13 +2311,14 @@ fn the_build_summary_shows_every_step() {
     let (dir, run) = neyuki_on_project("summary_ok", &files, &["build", "--native"]);
     assert!(run.success, "{}", run.stderr);
     for want in [
-        "Build Summary: 6/6 steps succeeded",
+        "Build Summary: 7/7 steps succeeded",
         "└─ link app success",
         "├─ compile app.o success clang -O2",
         "emit LLVM IR success",
         "resolve modules success 2 modules",
         "main.nyk 1 function",
         "mod.nyk 1 function",
+        "embed assets success none",
         "runtime success",
     ] {
         assert!(
@@ -2266,11 +2349,11 @@ fn the_build_summary_shows_every_step() {
     assert!(!run.success);
     assert!(
         run.stderr
-            .contains("Build Summary: 0/6 steps succeeded; 1 failed")
+            .contains("Build Summary: 0/7 steps succeeded; 1 failed")
             && run.stderr.contains("resolve modules failure")
             && run.stderr.contains("install")
             && run.stderr.contains("transitive failure")
-            && run.stderr.contains("runtime skipped"),
+            && run.stderr.contains("embed assets skipped"),
         "{}",
         run.stderr
     );

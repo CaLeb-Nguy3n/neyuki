@@ -10,8 +10,9 @@
 //! `tonumber`, `int`, `float`, `assert`, `error`, `warn`, `select`,
 //! `rawequal`, `rawget`, `rawset`, `rawlen`), the `math`, `string`,
 //! `table` and `buffer` libraries (see `stdlib.rs`), the natives that the
-//! bundled `@neyuki/io` and `@neyuki/fs` modules are written on and
-//! `require` of the modules the program was built with work.
+//! bundled `@neyuki/io` and `@neyuki/fs` modules are written on, assets
+//! embedded in the executable (see `fslib.rs`) and `require` of the modules
+//! the program was built with work.
 //!
 //! # ABI
 //!

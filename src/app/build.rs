@@ -590,12 +590,34 @@ fn collect_files(
         }
     }
 
-    let mut assets: Vec<String> = match &project.manifest.app.assets {
-        Some(list) => list.clone(),
+    files.extend(collect_assets(
+        root,
+        project.manifest.app.assets.as_deref(),
+        extra_assets,
+    )?);
+
+    if let Some(skip) = skip {
+        files.retain(|_, disk| fs::canonicalize(disk).ok().as_ref() != Some(&skip));
+    }
+    Ok(files)
+}
+
+/// The assets of the project at `root`, by bundle path: `listed` (the
+/// `[app] assets` of its neyuki.toml), or `assets` when that is not set and
+/// the directory exists, plus `extra`. Directories are walked, skipping
+/// hidden entries. `neyuki build --native` embeds the same files.
+pub(crate) fn collect_assets(
+    root: &Path,
+    listed: Option<&[String]>,
+    extra: &[String],
+) -> Result<BTreeMap<String, PathBuf>, String> {
+    let mut assets: Vec<String> = match listed {
+        Some(list) => list.to_vec(),
         None if root.join("assets").is_dir() => vec!["assets".to_string()],
         None => Vec::new(),
     };
-    assets.extend(extra_assets.iter().cloned());
+    assets.extend(extra.iter().cloned());
+    let mut files = BTreeMap::new();
     for asset in assets {
         let normalized = normalize(&asset).ok_or_else(|| {
             format!(
@@ -613,10 +635,6 @@ fn collect_files(
         } else {
             return Err(format!("asset {} not found", disk.display()));
         }
-    }
-
-    if let Some(skip) = skip {
-        files.retain(|_, disk| fs::canonicalize(disk).ok().as_ref() != Some(&skip));
     }
     Ok(files)
 }

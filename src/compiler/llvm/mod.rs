@@ -9,7 +9,10 @@ pub mod summary;
 pub mod target;
 pub mod types;
 
-pub use emit::{LlvmOptions, ModuleUnit, emit_llvm_ir, emit_llvm_ir_with, emit_llvm_modules};
+pub use emit::{
+    Asset, LlvmOptions, ModuleUnit, emit_llvm_ir, emit_llvm_ir_with, emit_llvm_modules,
+    emit_llvm_program,
+};
 pub use runtime::RuntimeMode;
 pub use target::TargetSpec;
 
@@ -136,6 +139,7 @@ print(y, v, bump(), va(1))";
             "ret_buf",
             "module",
             "print_val",
+            "asset",
         ] {
             assert!(declared.iter().any(|d| d == name), "{} not declared", name);
             assert!(
@@ -145,7 +149,7 @@ print(y, v, bump(), va(1))";
                 name
             );
         }
-        assert_eq!(declared.len(), 20, "{:?}", declared);
+        assert_eq!(declared.len(), 21, "{:?}", declared);
         // The small helpers stay defined, so they still inline.
         for helper in ["mk_int", "truthy", "as_f64", "add", "idiv", "eq", "lt"] {
             assert!(

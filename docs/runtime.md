@@ -56,32 +56,37 @@ The bytecode format changes between Neyuki versions. A `.nykb` written by anothe
 
 The module starts with the `target triple` and `target datalayout` that the installed clang uses for the host (`$NEYUKI_CLANG`, else `clang` on `PATH`), so clang compiles it without overriding the triple; `--target <triple>` picks another one. Without clang the module names the host triple only and LLVM supplies the data layout.
 
-`--runtime=builtin` (the default) defines the runtime functions in the module as stubs, which is what lets `lli` run it on its own. `--runtime=extern` only declares them, for linking with `libnyk_rt.a` from [`crates/nyk_rt`](../crates/nyk_rt), which implements globals, closures, tables, table iteration (`next`, `pairs`, `ipairs` and `for k, v in t`), `..` and `#`, multiple values, core builtins (`type`, `typeof`, `tostring`, `tonumber`, `int`, `float`, `assert`, `error`, `warn`, `select`, `rawequal`, `rawget`, `rawset`, `rawlen`), the `math`, `string`, `table` and `buffer` libraries, the natives of `@neyuki/io` and `@neyuki/fs` and `require` so far. **Tables exist only there:** with `--runtime=builtin` they are stubs (a read gives `nil`, a write does nothing, `#t` is 0, though each table is still a distinct value), because a hash table is not worth writing in IR, so a program that uses tables needs `neyuki build --native`. The parity tests run the table cases against the native build only. Values cross into that library as a tag byte and 64 raw bits, results come back through a pointer, so the boundary has the same calling convention on Linux, macOS and Windows (the comments at the top of `crates/nyk_rt/src/lib.rs` have the details).
+`--runtime=builtin` (the default) defines the runtime functions in the module as stubs, which is what lets `lli` run it on its own. `--runtime=extern` only declares them, for linking with `libnyk_rt.a` from [`crates/nyk_rt`](../crates/nyk_rt), which implements globals, closures, tables, table iteration (`next`, `pairs`, `ipairs` and `for k, v in t`), `..` and `#`, multiple values, core builtins (`type`, `typeof`, `tostring`, `tonumber`, `int`, `float`, `assert`, `error`, `warn`, `select`, `rawequal`, `rawget`, `rawset`, `rawlen`), the `math`, `string`, `table` and `buffer` libraries, the natives of `@neyuki/io` and `@neyuki/fs`, embedded assets and `require` so far. **Tables exist only there:** with `--runtime=builtin` they are stubs (a read gives `nil`, a write does nothing, `#t` is 0, though each table is still a distinct value), because a hash table is not worth writing in IR, so a program that uses tables needs `neyuki build --native`. The parity tests run the table cases against the native build only. Values cross into that library as a tag byte and 64 raw bits, results come back through a pointer, so the boundary has the same calling convention on Linux, macOS and Windows (the comments at the top of `crates/nyk_rt/src/lib.rs` have the details).
 
-`neyuki build --native [-O0|-O1] [--target <triple>] [--summary all|failures|none] [app.nyk | project] [-o app]` does all of it: it emits the IR for the external runtime, compiles it with clang and links it with `libnyk_rt.a` through the system linker. It looks for the library given with `--rt-lib`, else in `$NEYUKI_RT_LIB`, else next to the `neyuki` executable; `cargo build --release --manifest-path crates/nyk_rt/Cargo.toml` builds it. The system libraries the Rust standard library inside it needs (on Linux `-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc`, as `cargo rustc -- --print native-static-libs` reports them) are added for the target, or taken from `$NEYUKI_RT_NATIVE_LIBS`.
+`neyuki build --native [-O0|-O1] [--target <triple>] [--asset <path>]... [--summary all|failures|none] [app.nyk | project] [-o app]` does all of it: it emits the IR for the external runtime, compiles it with clang and links it with `libnyk_rt.a` through the system linker. It looks for the library given with `--rt-lib`, else in `$NEYUKI_RT_LIB`, else next to the `neyuki` executable; `cargo build --release --manifest-path crates/nyk_rt/Cargo.toml` builds it. The system libraries the Rust standard library inside it needs (on Linux `-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc`, as `cargo rustc -- --print native-static-libs` reports them) are added for the target, or taken from `$NEYUKI_RT_NATIVE_LIBS`.
 
-While it builds, a terminal shows the step it is on (`[3/5] emit LLVM IR...`), and at the end it prints a summary to standard error in the style of `zig build --summary all`: the build as a tree of steps, each with its status, what it did and how long it took, down to the modules it compiled:
+While it builds, a terminal shows the step it is on (`[3/6] emit LLVM IR...`), and at the end it prints a summary to standard error in the style of `zig build --summary all`: the build as a tree of steps, each with its status, what it did and how long it took, down to the modules it compiled and the assets it embedded:
 
 ```text
-Build Summary: 6/6 steps succeeded
+Build Summary: 7/7 steps succeeded
 install game success
 └─ link game success 5.7 MiB 186ms
    ├─ compile game.o success clang -O2, 85 KiB 340ms
    │  └─ emit LLVM IR success x86_64-pc-linux-gnu, 41 functions, 445 KiB 6ms
-   │     └─ resolve modules success 3 modules 17ms
-   │        ├─ main.nyk 1 function
-   │        ├─ @neyuki/fs bundled, 37 functions
-   │        └─ lib/wav.nyk 3 functions
+   │     ├─ resolve modules success 3 modules 17ms
+   │     │  ├─ main.nyk 1 function
+   │     │  ├─ @neyuki/fs bundled, 37 functions
+   │     │  └─ lib/wav.nyk 3 functions
+   │     └─ embed assets success 2 files, 2 KiB 139us
+   │        ├─ assets/level.txt 14 B
+   │        └─ assets/sfx/boom.wav 2 KiB
    └─ runtime success libnyk_rt.a 3us
 ```
 
 A step that fails is marked `failure`, the steps that need it `transitive failure`, and the ones that never ran `skipped`. `--summary failures` prints the summary only when the build fails, and `--summary none` never. Colors follow the terminal and `NO_COLOR`.
 
-#### Standard library
+#### Standard library and assets
 
 The `math`, `string` (with `s:upper()` style methods on strings), `table` and `buffer` libraries are part of `libnyk_rt`, as globals and as what `require("math")` or `require("@neyuki/math")` returns. They are ports of the VM's, with the same Lua patterns, `string.format` conversions and error messages; `string.pack`, `string.unpack`, `string.packsize`, `buffer.tobase64` and `buffer.frombase64` are not there yet, and `math.random` uses a different generator, so a seeded sequence differs from the VM's. Library functions call back into the program, so `table.sort` takes a comparator, `string.gsub` a replacement function, and `string.gmatch` works in a `for` loop and when called directly.
 
 `require("@neyuki/io")` and `require("@neyuki/fs")` compile in the bundled `lib/io.nyk` and `lib/fs.nyk` like any other module, on top of their natives in `libnyk_rt` (`__io_write`, `__fs_read`, ...). `io.write` and `print` share C's stdout, so their output stays in order. Other standard library modules (`json`, `http`, ...) are a build warning and fail when the program runs. Native builds have no permission sandbox (`--allow-read` and friends).
+
+The project's assets are embedded in the executable, chosen as `neyuki build` chooses them: the `assets` of `[app]` in `neyuki.toml`, else the `assets` directory if there is one, plus every `--asset`. As in a bundled app, an embedded file shadows the disk under its path in the project: `fs.read("assets/level.txt")` and `fs.readBuffer("assets/sfx/boom.wav")` (a [buffer](reference/buffer.md) for binary data such as audio) read the copy inside the executable wherever it runs from, `fs.list`, `fs.isDir`, `fs.exists` and `fs.info` see the embedded directories, and writing to an embedded path is an error (`` `assets/level.txt` is bundled with the app and read-only``). Paths are normalized first, so `./assets//level.txt` is the same file. Every other path is the real file system. Each asset is a constant in the LLVM module that `main` registers with `__nyk_asset` before the entry script runs.
 
 Within what it supports, a program prints what it prints on the VM, with these differences:
 
@@ -102,7 +107,7 @@ Within what it supports, a program prints what it prints on the VM, with these d
 
 `main` registers every module with the runtime under each name the project requires it by (`__nyk_module(name, closure)`). `require` is a builtin of `libnyk_rt` that looks the name up, runs the module's chunk with no arguments the first time and keeps its first result, so a module runs once whatever its spelling, and returns the kept value afterwards (`nil` for a module that returns nothing). While a module runs, a `require` of it, as in a cycle, returns an empty table, as on the VM. The runtime holds no borrow of its module registry or of a table while the chunk runs, so a module may require others and use tables freely. A runtime error in a module ends the program, as everywhere in the native runtime.
 
-A module that does not exist is a **build error** that names the file that requires it (`main.nyk: cannot find module 'nope'`), where the VM fails only when the line runs. A `require` whose argument is not a constant string (`require(name)`) is a build **warning**: at run time it succeeds if the string is one of the names the project requires somewhere else, and fails with `cannot find module` otherwise. What native builds cannot include yet is a warning at build time and the same failure at run time: the standard library modules other than those [above](#standard-library), [native packages](#native-packages) (`[native]`) and `.nykb` bytecode. The `--runtime=builtin` runtime has no `require` (it is nil there), so a project is only useful with `--runtime=extern` or `build --native`; `emit-llvm` still emits it.
+A module that does not exist is a **build error** that names the file that requires it (`main.nyk: cannot find module 'nope'`), where the VM fails only when the line runs. A `require` whose argument is not a constant string (`require(name)`) is a build **warning**: at run time it succeeds if the string is one of the names the project requires somewhere else, and fails with `cannot find module` otherwise. What native builds cannot include yet is a warning at build time and the same failure at run time: the standard library modules other than those [above](#standard-library-and-assets), [native packages](#native-packages) (`[native]`) and `.nykb` bytecode. The `--runtime=builtin` runtime has no `require` (it is nil there), so a project is only useful with `--runtime=extern` or `build --native`; `emit-llvm` still emits it.
 
 ### Building apps
 

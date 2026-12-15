@@ -43,6 +43,15 @@ pub struct ModuleUnit<'a> {
     pub names: &'a [String],
 }
 
+/// A file embedded in the executable, which the program reads with
+/// `fs.read`, `fs.readBuffer` and the rest of `@neyuki/fs` (see
+/// `crates/nyk_rt/src/fslib.rs`).
+pub struct Asset {
+    /// Its path inside the project, normalized (`assets/boom.wav`).
+    pub path: String,
+    pub data: Vec<u8>,
+}
+
 /// Emits textual LLVM IR (`.ll`) for a program of several modules: the
 /// first of `units` is the entry script, which `main` runs, and the others
 /// are the modules it (transitively) `require`s. They share one LLVM module,
@@ -50,6 +59,18 @@ pub struct ModuleUnit<'a> {
 /// the runtime under its `names` (see `__nyk_module`) for `require`.
 pub fn emit_llvm_modules(
     units: &[ModuleUnit],
+    opt_level: OptLevel,
+    options: &LlvmOptions,
+) -> String {
+    emit_llvm_program(units, &[], opt_level, options)
+}
+
+/// Like [`emit_llvm_modules`], with `assets` embedded in the module: each
+/// is a constant that `main` registers with the runtime (`__nyk_asset`)
+/// before the entry script runs.
+pub fn emit_llvm_program(
+    units: &[ModuleUnit],
+    assets: &[Asset],
     opt_level: OptLevel,
     options: &LlvmOptions,
 ) -> String {
@@ -76,6 +97,26 @@ pub fn emit_llvm_modules(
         }
     }
 
+    let mut asset_data = String::new();
+    for (i, asset) in assets.iter().enumerate() {
+        let (name, _) = collector.intern_string(&asset.path);
+        asset_data.push_str(&format!(
+            "@.asset.{} = private unnamed_addr constant [{} x i8] {}, align 16\n",
+            i,
+            asset.data.len(),
+            llvm_bytes(&asset.data)
+        ));
+        registrations.push_str(&format!(
+            "  call void @__nyk_asset(ptr {}, ptr @.asset.{}, i64 {})\n",
+            name,
+            i,
+            asset.data.len()
+        ));
+    }
+    if !asset_data.is_empty() {
+        asset_data.push('\n');
+    }
+
     let opt_note = match opt_level {
         OptLevel::O0 => "-O0",
         OptLevel::O1 => "-O1",
@@ -95,6 +136,7 @@ pub fn emit_llvm_modules(
     out.push('\n');
     emit_runtime_prelude(&mut out, options.runtime);
     out.push_str(&emit_string_constants(&collector.string_literals));
+    out.push_str(&asset_data);
     out.push_str(&emit_user_globals(&collector.user_globals));
     out.push_str(&fn_ir);
     out.push_str(&format!(
@@ -102,4 +144,41 @@ pub fn emit_llvm_modules(
         registrations
     ));
     out
+}
+
+/// `data` as an LLVM IR array initializer: a `c"..."` literal with
+/// printable ASCII kept as it is and every other byte escaped, or
+/// `zeroinitializer` when empty.
+fn llvm_bytes(data: &[u8]) -> String {
+    if data.is_empty() {
+        return "zeroinitializer".to_string();
+    }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(data.len() * 2 + 3);
+    out.push_str("c\"");
+    for &b in data {
+        if (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\' {
+            out.push(b as char);
+        } else {
+            out.push('\\');
+            out.push(HEX[usize::from(b >> 4)] as char);
+            out.push(HEX[usize::from(b & 15)] as char);
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_llvm_bytes_escapes_everything_but_printable_ascii() {
+        assert_eq!(llvm_bytes(b""), "zeroinitializer");
+        assert_eq!(
+            llvm_bytes(b"RIFF\0\xff\"\\ok\n"),
+            "c\"RIFF\\00\\FF\\22\\5Cok\\0A\""
+        );
+    }
 }

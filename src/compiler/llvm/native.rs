@@ -9,8 +9,8 @@ use std::process::Command;
 use crate::compiler::OptLevel;
 use crate::compiler::llvm::summary::{Node, Progress, Status, SummaryMode, format_size, render};
 use crate::compiler::llvm::{
-    LlvmOptions, ModuleUnit, RuntimeMode, TargetSpec, emit_llvm_modules, project,
-    target::clang_path,
+    Asset, LlvmOptions, ModuleUnit, RuntimeMode, TargetSpec, emit_llvm_modules, emit_llvm_program,
+    project, target::clang_path,
 };
 use crate::compiler::mir::MirBody;
 
@@ -26,14 +26,16 @@ Usage: neyuki emit-llvm [-O0|-O1] [--runtime=builtin|extern] [--target <triple>]
   --target <triple>  the target triple (default: the host's, from clang)";
 
 pub const BUILD_USAGE: &str = "\
-Usage: neyuki build --native [-O0|-O1] [--target <triple>] [--rt-lib <path>]
+Usage: neyuki build --native [-O0|-O1] [--target <triple>] [--rt-lib <path>] [--asset <path>]...
                              [--summary all|failures|none] [<file|project>] [-o <out>]
 
 Compiles a script, or a project (a directory with a neyuki.toml, by default
 the working directory), to a native executable through LLVM: every module
 the entry script requires with a constant string is compiled in, and so are
 the standard libraries math, string, table, buffer, @neyuki/io and
-@neyuki/fs.
+@neyuki/fs. The project's assets ([app] assets in neyuki.toml, else the
+assets directory if there is one, plus every --asset) are embedded in the
+executable, where fs.read and fs.readBuffer find them.
 
 clang compiles the IR and links it with the runtime library libnyk_rt.a.
 That library is found with --rt-lib, else $NEYUKI_RT_LIB, else next to the
@@ -54,6 +56,8 @@ struct Args {
     rt_lib: Option<PathBuf>,
     input: Option<PathBuf>,
     output: Option<PathBuf>,
+    /// `--asset`s, embedded besides the project's own.
+    assets: Vec<String>,
     summary: SummaryMode,
 }
 
@@ -100,6 +104,8 @@ fn parse_args(args: &[String], native: bool) -> Result<Args, String> {
             };
         } else if native && let Some(path) = flag_value(args, &mut idx, "--rt-lib")? {
             parsed.rt_lib = Some(path.into());
+        } else if native && let Some(path) = flag_value(args, &mut idx, "--asset")? {
+            parsed.assets.push(path);
         } else if native && let Some(when) = flag_value(args, &mut idx, "--summary")? {
             parsed.summary = SummaryMode::parse(&when).ok_or_else(|| {
                 format!(
@@ -300,9 +306,34 @@ fn project_root(input: &Path, entry: &Path) -> PathBuf {
     }
 }
 
+/// The assets of the project at `root` (see `collect_assets`), read.
+fn load_assets(root: &Path, extra: &[String]) -> Result<Vec<Asset>, String> {
+    let manifest_path = root.join("neyuki.toml");
+    let listed = if manifest_path.is_file() {
+        let text = std::fs::read_to_string(&manifest_path)
+            .map_err(|err| format!("cannot read {}: {}", manifest_path.display(), err))?;
+        crate::pkg::PackageManifest::parse(&text)
+            .map_err(|err| format!("{}: {}", manifest_path.display(), err))?
+            .app
+            .assets
+    } else {
+        None
+    };
+    let files = crate::app::build::collect_assets(root, listed.as_deref(), extra)?;
+    files
+        .into_iter()
+        .map(|(path, disk)| {
+            let data = std::fs::read(&disk)
+                .map_err(|err| format!("cannot read {}: {}", disk.display(), err))?;
+            Ok(Asset { path, data })
+        })
+        .collect()
+}
+
 /// The steps of a native build, which the summary shows as a tree.
 struct Steps {
     resolve: Node,
+    assets: Node,
     emit: Node,
     runtime: Node,
     compile: Node,
@@ -310,12 +341,13 @@ struct Steps {
 }
 
 impl Steps {
-    const COUNT: usize = 5;
+    const COUNT: usize = 6;
 
     /// The tree: `install` needs the link, which needs the object file and
-    /// the runtime; the object file needs the IR, which needs the modules.
+    /// the runtime; the object file needs the IR, which needs the modules
+    /// and the assets.
     fn into_tree(self, install: Node) -> Node {
-        let emit = self.emit.with_children(vec![self.resolve]);
+        let emit = self.emit.with_children(vec![self.resolve, self.assets]);
         let compile = self.compile.with_children(vec![emit]);
         let link = self.link.with_children(vec![compile, self.runtime]);
         install.with_children(vec![link])
@@ -365,10 +397,37 @@ fn run_native_build(
             })
             .collect();
         let detail = plural(project.modules.len(), "module", "modules");
-        Ok(((project, notes), detail))
+        Ok(((project, root, notes), detail))
     });
-    let (project, notes) = project?;
+    let (project, root, notes) = project?;
     steps.resolve.children = notes;
+
+    let assets = progress.run(&mut steps.assets, || {
+        let assets = load_assets(&root, &args.assets)?;
+        let bytes: u64 = assets.iter().map(|a| a.data.len() as u64).sum();
+        let detail = if assets.is_empty() {
+            "none".to_string()
+        } else {
+            format!(
+                "{}, {}",
+                plural(assets.len(), "file", "files"),
+                format_size(bytes)
+            )
+        };
+        Ok((assets, detail))
+    })?;
+    const SHOWN: usize = 8;
+    steps.assets.children = assets
+        .iter()
+        .take(SHOWN)
+        .map(|a| Node::note(&a.path, format_size(a.data.len() as u64)))
+        .collect();
+    if assets.len() > SHOWN {
+        steps
+            .assets
+            .children
+            .push(Node::note(format!("... {} more", assets.len() - SHOWN), ""));
+    }
 
     let ll = progress.run(&mut steps.emit, || {
         let units: Vec<ModuleUnit> = project
@@ -383,7 +442,7 @@ fn run_native_build(
             runtime: RuntimeMode::Extern,
             target: Some(target.clone()),
         };
-        let ll = emit_llvm_modules(&units, args.opt_level, &options);
+        let ll = emit_llvm_program(&units, &assets, args.opt_level, &options);
         let functions: usize = project
             .modules
             .iter()
@@ -493,6 +552,7 @@ pub fn build_native_cli(args: &[String]) -> Result<PathBuf, String> {
         .unwrap_or(stem);
     let mut steps = Steps {
         resolve: Node::step("resolve modules"),
+        assets: Node::step("embed assets"),
         emit: Node::step("emit LLVM IR"),
         runtime: Node::step("runtime"),
         compile: Node::step(format!("compile {}.o", stem)),
