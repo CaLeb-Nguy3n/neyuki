@@ -118,6 +118,7 @@ declare void @__nyk_print_val(i8 zeroext, i64)
 declare void @__nyk_asset(ptr, ptr, i64)
 declare void @__nyk_arith_mm(ptr, i32, i8 zeroext, i64, i8 zeroext, i64)
 declare i32 @__nyk_compare_mm(i32, i8 zeroext, i64, i8 zeroext, i64)
+declare void @__nyk_finish()
 
 "#;
 
@@ -364,6 +365,12 @@ unequal:
 order:
   call void @__nyk_error(ptr @.err_number)
   unreachable
+}
+
+; Called once the main chunk returns. Tasks exist in libnyk_rt only, so
+; there is nothing left to run.
+define internal void @__nyk_finish() {
+  ret void
 }
 
 ; The return area (see "Calls and multiple values"): room for at least `n`

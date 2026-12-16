@@ -13,19 +13,22 @@
 //! functions and buffers are handles, local to the extension call that got
 //! them unless retained. A stale handle is an error, not undefined
 //! behaviour. The differences come from the runtime: there is no sandbox,
-//! so `check_permission` allows everything; there is no task scheduler, so
-//! `task_park` never parks (the extension pumps its events in place, as the
-//! ABI asks when it cannot park), `next_due` reports no task and
-//! `run_tasks` does nothing. An error in a script function that an
-//! extension calls comes back to it as an error result, as on the VM.
+//! so `check_permission` allows everything, and no background work ever
+//! calls the waker `set_waker` installs. `task_park`, `next_due` and
+//! `run_tasks` drive the scheduler of `tasklib.rs` as they drive the VM's.
+//! An error in a script function that an extension calls comes back to it
+//! as an error result, as on the VM.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use crate::args::{set_field, table_of, text};
 use crate::bufferlib::new_buffer;
+use crate::tasklib;
 use crate::{
     NykVal, TAG_BOOL, TAG_BUFFER, TAG_BUILTIN_PRINT, TAG_FLOAT, TAG_FN, TAG_INT, TAG_NATIVE,
     TAG_NIL, TAG_STRING, TAG_TABLE, Table, call_value, fail, set_results,
@@ -502,6 +505,18 @@ fn call_ext(id: usize, args: &[NykVal]) -> Result<Vec<NykVal>, String> {
     // SAFETY: the extension registered `func` with `user_data`; the
     // arguments and everything they point to live until `frame` drops.
     let ret = unsafe { (bound.func)(ext_args.len(), ext_args.as_ptr(), bound.user_data) };
+    let (serial, parked) = STATE.with_borrow_mut(|s| (s.serial(), s.parked.take()));
+    if ret.tag == EXT_YIELD {
+        let Some((_, wait, pump, data)) = parked.filter(|p| p.0 == serial) else {
+            return Err("extension returned YIELD without parking the task".to_string());
+        };
+        // The frame goes first: the task is suspended past this return.
+        drop(frame);
+        let thread =
+            tasklib::current_task().ok_or_else(|| "extension parked outside a task".to_string())?;
+        let deadline = tasklib::deadline_after(Instant::now(), wait);
+        return tasklib::park_poller(thread, deadline, ext_pump(pump, data));
+    }
     // Converted before the frame (which owns what the values point to) goes.
     let result = STATE.with_borrow(|s| match ret.tag {
         EXT_MULTI => {
@@ -519,8 +534,6 @@ fn call_ext(id: usize, args: &[NykVal]) -> Result<Vec<NykVal>, String> {
             };
             items.iter().map(|v| s.import(v)).collect()
         }
-        // `task_park` never parks here, so there is nothing to yield to.
-        EXT_YIELD => Err("extension returned YIELD without parking the task".to_string()),
         _ => s.import(&ret).map(|v| vec![v]),
     });
     drop(frame);
@@ -540,6 +553,9 @@ struct State {
     persistent: HashMap<i64, NykVal>,
     next_persistent: i64,
     next_serial: u32,
+    /// Set by `api->task_park` for the frame with this serial; taken by
+    /// `call_ext` when the function returns `YIELD`.
+    parked: Option<(u32, Duration, PumpFn, *mut c_void)>,
 }
 
 #[allow(dead_code)] // the boxes are only held to keep their memory alive
@@ -1000,18 +1016,48 @@ unsafe extern "C" fn api_lookup_service(name_ptr: *const u8, name_len: usize) ->
     })
 }
 
-/// There is no task scheduler: nothing is ever parked, so the extension
-/// pumps its events in place.
+/// Parks the running task on `pump` for up to `timeout_secs` and returns
+/// `YIELD`, which the calling function must return at once. Returns `NIL`
+/// (nothing parked) outside a task, under a native that called back into
+/// the program, or for a zero timeout: the caller then pumps in place. The
+/// task resumes with the events table `pump` returns, or an empty table once
+/// the timeout passes, as the result of the function that parked.
 unsafe extern "C" fn api_task_park(
     timeout_secs: f64,
-    _pump: PumpFn,
-    _data: *mut c_void,
+    pump: PumpFn,
+    user_data: *mut c_void,
 ) -> ExtValue {
-    api_value(|_| {
+    api_value(|s| {
         if timeout_secs.is_nan() || timeout_secs < 0.0 {
             return Err("task_park: the timeout must be a non-negative number".to_string());
         }
-        Ok(ExtValue::NIL)
+        let wait = Duration::try_from_secs_f64(timeout_secs).unwrap_or(Duration::MAX);
+        if wait.is_zero() || tasklib::current_task().is_none() {
+            return Ok(ExtValue::NIL);
+        }
+        s.parked = Some((s.serial(), wait, pump, user_data));
+        Ok(ExtValue::with(EXT_YIELD, 0, 0.0, std::ptr::null(), 0))
+    })
+}
+
+/// The scheduler side of a parked extension pump: calls it inside a frame
+/// and checks that it handed back an events table.
+fn ext_pump(pump: PumpFn, user_data: *mut c_void) -> tasklib::PumpHook {
+    Rc::new(move |wait: Duration| {
+        let frame = Frame::push();
+        // SAFETY: the extension parked with this pump and its data.
+        let ret = unsafe { pump(wait.as_secs_f64(), user_data) };
+        let value = STATE.with_borrow(|s| s.import(&ret));
+        drop(frame);
+        let value = value?;
+        if value.tag == TAG_TABLE {
+            Ok(value)
+        } else {
+            Err(format!(
+                "native event pump returned {} instead of an events table",
+                String::from_utf8_lossy(value.type_cstr().to_bytes())
+            ))
+        }
     })
 }
 
@@ -1028,12 +1074,31 @@ unsafe extern "C" fn api_has_waker() -> bool {
     in_frame(|_| Ok(())).is_ok() && REGISTRY.with_borrow(|r| r.waker.is_some())
 }
 
-/// No task ever waits.
-unsafe extern "C" fn api_next_due(_out_secs: *mut f64) -> bool {
-    false
+/// Seconds until the next task is due (0 when one is ready) in
+/// `*out_secs`; false when no task is waiting.
+unsafe extern "C" fn api_next_due(out_secs: *mut f64) -> bool {
+    if in_frame(|_| Ok(())).is_err() {
+        return false;
+    }
+    let Some(due) = tasklib::next_due() else {
+        return false;
+    };
+    if !out_secs.is_null() {
+        let secs = due.saturating_duration_since(Instant::now()).as_secs_f64();
+        // SAFETY: the caller passes a pointer it can write a double to.
+        unsafe { out_secs.write(secs) };
+    }
+    true
 }
 
-unsafe extern "C" fn api_run_tasks(_budget_secs: f64) {}
+/// Resumes the tasks that are due, for about `budget_secs`.
+unsafe extern "C" fn api_run_tasks(budget_secs: f64) {
+    if in_frame(|_| Ok(())).is_err() {
+        return;
+    }
+    let budget = Duration::try_from_secs_f64(budget_secs.max(0.0)).unwrap_or(Duration::ZERO);
+    tasklib::run_for(budget);
+}
 
 #[cfg(test)]
 mod tests {

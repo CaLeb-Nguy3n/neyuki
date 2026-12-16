@@ -277,10 +277,17 @@ pub(crate) fn close(args: &[NykVal]) -> Res {
     let Some(id) = coroutine_id(args.first(), "coroutine.close")? else {
         return Ok(vec![NykVal::bool(true)]);
     };
+    Ok(match close_id(id) {
+        Ok(()) => vec![NykVal::bool(true)],
+        Err(msg) => vec![NykVal::bool(false), NykVal::string(msg.as_bytes())],
+    })
+}
+
+/// Closes coroutine `id` if it is suspended or dead (see [`close`]).
+fn close_id(id: usize) -> Result<(), String> {
     let status = status_of(id);
     if status != Status::Suspended && status != Status::Dead {
-        let msg = format!("cannot close a {} coroutine", status.name());
-        return Ok(vec![NykVal::bool(false), NykVal::string(msg.as_bytes())]);
+        return Err(format!("cannot close a {} coroutine", status.name()));
     }
     let (body, saved) = COROUTINES.with_borrow_mut(|cos| {
         cos[id].status = Status::Dead;
@@ -293,7 +300,28 @@ pub(crate) fn close(args: &[NykVal]) -> Res {
     crate::set_stack_state(saved);
     drop(body);
     crate::set_stack_state(outer);
-    Ok(vec![NykVal::bool(true)])
+    Ok(())
+}
+
+/// Closes the coroutine of `handle` (see [`close`]); a value that is not a
+/// handle is left alone.
+pub(crate) fn close_handle(handle: NykVal) -> Result<(), String> {
+    handle_id(handle).map_or(Ok(()), close_id)
+}
+
+/// The id of the coroutine whose handle is `val`, if it is one.
+pub(crate) fn handle_id(val: NykVal) -> Option<usize> {
+    coroutine_id(Some(&val), "").ok().flatten()
+}
+
+/// Whether `handle` is a suspended coroutine's.
+pub(crate) fn is_suspended(handle: NykVal) -> bool {
+    handle_id(handle).is_some_and(|id| status_of(id) == Status::Suspended)
+}
+
+/// The id of the running coroutine, or `None` in the main program.
+pub(crate) fn current() -> Option<usize> {
+    CURRENT.get()
 }
 
 /// `coroutine.wrap(f)`: a callable table that resumes a new coroutine and

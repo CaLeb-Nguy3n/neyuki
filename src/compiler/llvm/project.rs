@@ -42,7 +42,15 @@ use crate::compiler::{self, OptLevel};
 use crate::module_loader::{Located, ModuleLoader, packages};
 
 /// The standard library modules that are part of `libnyk_rt` itself.
-pub const RUNTIME_LIBRARIES: &[&str] = &["math", "string", "table", "buffer", "os", "coroutine"];
+pub const RUNTIME_LIBRARIES: &[&str] = &[
+    "math",
+    "string",
+    "table",
+    "buffer",
+    "os",
+    "coroutine",
+    "task",
+];
 
 /// The bundled `lib/*.nyk` modules a native build compiles in: those whose
 /// natives `libnyk_rt` has.
@@ -391,7 +399,7 @@ fn resolve(
     if stdlib.contains(bare) {
         return Ok(Resolved::Unsupported(format!(
             "require(\"{}\"): this standard library module is not available in native builds yet \
-             (math, string, table, buffer, os, coroutine, @neyuki/io and @neyuki/fs are)",
+             (math, string, table, buffer, os, coroutine, task, @neyuki/io and @neyuki/fs are)",
             spec
         )));
     }

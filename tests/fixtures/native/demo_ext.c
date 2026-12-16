@@ -1,4 +1,5 @@
 /* A small native extension used by the FFI tests (src/vm/libs/ffi). */
+#include <stdlib.h>
 #include <string.h>
 
 #include "../../../include/neyuki_ext.h"
@@ -84,12 +85,80 @@ static NeyukiExtValue readable(size_t argc, const NeyukiExtValue *argv, void *ud
     return r.tag == NEYUKI_ERROR ? r : neyuki_bool(true);
 }
 
+/* An event loop for the task scheduler: emit(name) queues an event,
+ * fail_next() makes the next pump fail, poll(timeout) parks the running task
+ * on the pump (or pumps in place where it cannot park), due() and
+ * run(budget) ask the scheduler. */
+static const char *queued[16];
+static size_t queued_len[16];
+static size_t queued_count;
+static bool pump_fails;
+
+static NeyukiExtValue pump(double timeout_secs, void *ud) {
+    (void)timeout_secs;
+    (void)ud;
+    if (pump_fails) {
+        static const char msg[] = "the pump failed";
+        pump_fails = false;
+        return neyuki_error(msg, sizeof msg - 1);
+    }
+    NeyukiExtValue events = api->new_table(queued_count, 0);
+    for (size_t i = 0; i < queued_count; i++)
+        api->table_set(events, neyuki_int((int64_t)i + 1), neyuki_string(queued[i], queued_len[i]));
+    queued_count = 0;
+    return events;
+}
+
+static NeyukiExtValue emit(size_t argc, const NeyukiExtValue *argv, void *ud) {
+    (void)ud;
+    if (argc != 1 || argv[0].tag != NEYUKI_STRING || queued_count == 16) return neyuki_bool(false);
+    char *copy = malloc(argv[0].len);
+    memcpy(copy, argv[0].ptr, argv[0].len);
+    queued[queued_count] = copy;
+    queued_len[queued_count++] = argv[0].len;
+    return neyuki_bool(true);
+}
+
+static NeyukiExtValue fail_next(size_t argc, const NeyukiExtValue *argv, void *ud) {
+    (void)argc;
+    (void)argv;
+    (void)ud;
+    pump_fails = true;
+    return neyuki_nil();
+}
+
+static NeyukiExtValue poll(size_t argc, const NeyukiExtValue *argv, void *ud) {
+    (void)ud;
+    double timeout = argc == 1 && argv[0].tag == NEYUKI_FLOAT ? argv[0].f
+                     : argc == 1 && argv[0].tag == NEYUKI_INT ? (double)argv[0].i
+                                                              : 0.0;
+    NeyukiExtValue parked = api->task_park(timeout, pump, NULL);
+    if (parked.tag == NEYUKI_YIELD || parked.tag == NEYUKI_ERROR) return parked;
+    return pump(0.0, NULL);
+}
+
+static NeyukiExtValue due(size_t argc, const NeyukiExtValue *argv, void *ud) {
+    (void)argc;
+    (void)argv;
+    (void)ud;
+    double secs = -1.0;
+    return neyuki_bool(api->next_due(&secs) && secs >= 0.0);
+}
+
+static NeyukiExtValue run(size_t argc, const NeyukiExtValue *argv, void *ud) {
+    (void)ud;
+    api->run_tasks(argc == 1 && argv[0].tag == NEYUKI_FLOAT ? argv[0].f : 0.0);
+    return neyuki_nil();
+}
+
 NEYUKI_EXPORT int32_t neyuki_extension_init(const NeyukiExtApi *host, void *ctx) {
     static const struct {
         const char *name;
         NeyukiExtFn fn;
     } fns[] = {
         {"greet", greet}, {"stats", stats}, {"map", map}, {"reverse", reverse}, {"readable", readable},
+        {"emit", emit},   {"fail_next", fail_next}, {"poll", poll}, {"due", due},
+        {"run", run},
     };
     if (host->abi_version != NEYUKI_EXT_ABI_VERSION) return 1;
     api = host;

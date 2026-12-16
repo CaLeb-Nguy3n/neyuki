@@ -202,7 +202,7 @@ pub fn emit_llvm_program(
     }
     out.push_str(&fn_ir);
     out.push_str(&format!(
-        "\ndefine i32 @main() {{\nentry:\n{}  %res = call i32 @nyk_main(ptr @nyk_main.closure, ptr null, i32 0)\n  ret i32 0\n}}\n",
+        "\ndefine i32 @main() {{\nentry:\n{}  %res = call i32 @nyk_main(ptr @nyk_main.closure, ptr null, i32 0)\n  call void @__nyk_finish()\n  ret i32 0\n}}\n",
         registrations
     ));
     out

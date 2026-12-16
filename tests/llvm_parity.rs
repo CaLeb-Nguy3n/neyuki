@@ -3058,3 +3058,172 @@ print(type(copy), coroutine.status(copy))
         Expect::SameAsVm,
     );
 }
+
+#[test]
+fn tasks_match_the_vm() {
+    check_extern_case(
+        "tasks",
+        "\
+local task = require(\"@neyuki/task\")
+print(task == require(\"task\"), type(task.spawn))
+local log = {}
+local function note(s) table.insert(log, s) end
+
+-- spawn runs at once, until the task first waits
+local t = task.spawn(function(a, b)
+    note(\"spawned \" .. a .. b)
+    local dt = task.wait()
+    note(\"resumed \" .. tostring(dt >= 0))
+    task.wait(0.01)
+    note(\"slept\")
+end, \"x\", \"y\")
+print(type(t), coroutine.status(t))
+
+-- defer runs on the next pass, in order; delay after its deadline
+task.defer(function(v) note(\"deferred \" .. v) end, 1)
+task.defer(function(v) note(\"deferred \" .. v) end, 2)
+task.delay(0.005, function(v) note(\"delayed \" .. v) end, \"d\")
+
+-- a thread can be scheduled too
+local co = coroutine.create(function(v) note(\"thread \" .. v); coroutine.yield(); note(\"never\") end)
+task.defer(co, \"t\")
+
+-- cancel unschedules and closes
+local doomed = task.delay(0.001, function() note(\"cancelled ran\") end)
+task.cancel(doomed)
+print(coroutine.status(doomed))
+local sleeper = task.spawn(function() task.wait(10); note(\"woke\") end)
+task.cancel(sleeper)
+
+-- the main program's wait runs the others
+local waited = task.wait(0.02)
+print(waited >= 0.02)
+for _, s in log do print(s) end
+print(coroutine.status(t), coroutine.status(co))
+
+-- wait inside a plain coroutine parks it too, and later tasks still run
+task.spawn(function()
+    local gen = coroutine.wrap(function() task.wait(0.001); coroutine.yield(\"from gen\") end)
+    print(\"in task\", coroutine.isyieldable())
+end)
+
+-- errors in the arguments
+print(pcall(task.spawn, 1))
+print(pcall(task.delay, -1, print))
+print(pcall(task.delay, \"soon\", print))
+print(pcall(task.wait, 0 / 0))
+print(pcall(task.cancel, {}))
+print(pcall(task.defer))
+
+task.defer(function() print(\"after main\") end)
+print(\"main end\")
+",
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
+fn task_errors_fail_the_program_after_the_rest_ran() {
+    check_extern_case(
+        "task_errors",
+        "\
+task.spawn(function() error(\"first\") end)
+task.defer(function() local x = nil; return x.y end)
+task.delay(0.001, function() print(\"still runs\") end)
+print(\"main end\")
+",
+        Expect::Error("2 tasks raised an error"),
+    );
+}
+
+/// A native package parks a task on its event pump (`api->task_park`), and
+/// asks the scheduler when the next task is due and to run them.
+#[cfg(unix)]
+#[test]
+fn native_packages_park_tasks() {
+    let Some(clang) = clang() else {
+        return;
+    };
+    if llvm_tool("opt").is_none() {
+        return;
+    }
+    let dir = scratch_dir("native_package_tasks");
+    demo_native_package(&dir, &clang);
+    std::fs::write(
+        dir.join("neyuki.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        dir.join("main.nyk"),
+        "\
+local demo = require(\"@pkg/tester/demo/native\")
+local task = require(\"@neyuki/task\")
+print(\"due before\", demo.due())
+local poller = task.spawn(function()
+    local events = demo.poll(5)
+    print(\"events\", #events, events[1], events[2])
+    print(\"timed out\", #demo.poll(0.01))
+    local ok, inline = pcall(demo.poll, 5)
+    print(\"in pcall\", ok, #inline)
+    local got = demo.poll(5)
+    print(\"main wait\", #got, got[1])
+    got = demo.poll(5)
+    print(\"run_tasks\", #got, got[1])
+    demo.poll(5)
+    print(\"never\")
+end)
+print(\"spawned\", coroutine.status(poller), demo.due())
+print(\"inline\", #demo.poll(1))
+demo.emit(\"a\"); demo.emit(\"b\")
+task.wait(0.05)
+demo.emit(\"c\")
+task.wait(0.02)
+demo.emit(\"d\")
+demo.run(0.0)
+print(\"after run\")
+demo.fail_next()
+print(\"main end\")
+",
+    )
+    .expect("write main");
+    let vm: Run = neyuki()
+        .arg(dir.join("main.nyk"))
+        .output()
+        .expect("run vm")
+        .into();
+    let exe = dir.join("app");
+    let build: Run = neyuki()
+        .args(["build", "--native", "--summary", "none"])
+        .arg(&dir)
+        .arg("-o")
+        .arg(&exe)
+        .env("NEYUKI_CLANG", &clang)
+        .env("NEYUKI_RT_LIB", nyk_rt())
+        .output()
+        .expect("run neyuki build")
+        .into();
+    assert!(build.success, "{}", build.stderr);
+    let native: Run = Command::new(&exe)
+        .current_dir(&dir)
+        .env("NEYUKI_HOME", dir.join("home"))
+        .output()
+        .expect("run executable")
+        .into();
+    assert_eq!(
+        vm.stdout, native.stdout,
+        "vm: {}\nnative: {}",
+        vm.stderr, native.stderr
+    );
+    assert!(vm.stdout.contains("run_tasks\t1\td"), "{}", vm.stdout);
+    assert!(!vm.success && !native.success);
+    for stderr in [&vm.stderr, &native.stderr] {
+        assert!(
+            stderr.contains("task error: the pump failed")
+                && stderr.contains("a task raised an error"),
+            "{}",
+            stderr
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
