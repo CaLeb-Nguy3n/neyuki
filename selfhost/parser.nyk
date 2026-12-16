@@ -1,0 +1,813 @@
+-- Self-hosted Neyuki parser (Pratt expressions + recursive-descent statements).
+-- Produces plain-table AST nodes with exact operator precedence from docs/spec.md.
+
+local lexer = require("lexer")
+
+local parser = {}
+
+local INFIX_BP = {
+    ["or"] = { 1, 2 },
+    ["and"] = { 3, 4 },
+    ["??"] = { 5, 6 },
+    ["=="] = { 7, 8 },
+    ["!="] = { 7, 8 },
+    ["~="] = { 7, 8 },
+    ["<"] = { 7, 8 },
+    ["<="] = { 7, 8 },
+    [">"] = { 7, 8 },
+    [">="] = { 7, 8 },
+    ["|"] = { 9, 10 },
+    ["~"] = { 11, 12 },
+    ["&"] = { 13, 14 },
+    ["<<"] = { 15, 16 },
+    [">>"] = { 15, 16 },
+    ["<<<"] = { 15, 16 },
+    [">>>"] = { 15, 16 },
+    [".."] = { 18, 17 },
+    ["+"] = { 19, 20 },
+    ["-"] = { 19, 20 },
+    ["*"] = { 21, 22 },
+    ["/"] = { 21, 22 },
+    ["//"] = { 21, 22 },
+    ["%"] = { 21, 22 },
+    ["^"] = { 26, 25 },
+}
+
+local UNARY_BP = 23
+
+local COMPOUND_OPS = {
+    ["+="] = "+",
+    ["-="] = "-",
+    ["*="] = "*",
+    ["/="] = "/",
+    ["//="] = "//",
+    ["%="] = "%",
+    ["^="] = "^",
+    ["..="] = "..",
+    ["<<="] = "<<",
+    [">>="] = ">>",
+    ["&="] = "&",
+    ["|="] = "|",
+    ["??="] = "??",
+}
+
+local function peek(p: any, offset: number?): any
+    local idx = p.pos + (offset ?? 0)
+    if idx > #p.tokens then
+        return p.tokens[#p.tokens]
+    end
+    return p.tokens[idx]
+end
+
+local function isEof(p: any): boolean
+    return peek(p).kind == "eof"
+end
+
+local function fail(p: any, msg: string)
+    if p.err == nil then
+        p.err = string.format("[line %d] %s", peek(p).line, msg)
+    end
+    return nil
+end
+
+local function checkSym(p: any, v: string): boolean
+    local t = peek(p)
+    return t.kind == "symbol" and t.value == v
+end
+
+local function matchSym(p: any, v: string): boolean
+    if checkSym(p, v) then
+        p.pos = p.pos + 1
+        return true
+    end
+    return false
+end
+
+local function expectSym(p: any, v: string): boolean
+    if matchSym(p, v) then
+        return true
+    end
+    fail(p, "expected '" .. v .. "', got '" .. peek(p).value .. "'")
+    return false
+end
+
+local function checkKw(p: any, v: string): boolean
+    local t = peek(p)
+    return t.kind == "keyword" and t.value == v
+end
+
+local function matchKw(p: any, v: string): boolean
+    if checkKw(p, v) then
+        p.pos = p.pos + 1
+        return true
+    end
+    return false
+end
+
+local function expectKw(p: any, v: string): boolean
+    if matchKw(p, v) then
+        return true
+    end
+    fail(p, "expected keyword '" .. v .. "', got '" .. peek(p).value .. "'")
+    return false
+end
+
+local function expectIdent(p: any): any
+    local t = peek(p)
+    if t.kind == "name" then
+        p.pos = p.pos + 1
+        return t.value
+    end
+    return fail(p, "expected identifier, got '" .. t.value .. "'")
+end
+
+local function expectFieldName(p: any): any
+    local t = peek(p)
+    if t.kind == "name" or t.kind == "keyword" then
+        p.pos = p.pos + 1
+        return t.value
+    end
+    return fail(p, "expected field name, got '" .. t.value .. "'")
+end
+
+-- Skips a static type annotation (`int`, `string?`, `{[string]: any}`, `(a: int) -> string`, etc.).
+local skipType
+
+local function skipTypeAtom(p: any)
+    if matchSym(p, "...") then
+        if peek(p).kind == "name" then
+            p.pos = p.pos + 1
+        end
+    elseif matchSym(p, "(") then
+        if not checkSym(p, ")") then
+            while not isEof(p) and not checkSym(p, ")") do
+                if peek(p).kind == "name" and peek(p, 1).kind == "symbol" and peek(p, 1).value == ":" then
+                    p.pos = p.pos + 2
+                end
+                skipType(p)
+                if not matchSym(p, ",") then
+                    break
+                end
+            end
+        end
+        matchSym(p, ")")
+    elseif matchSym(p, "{") then
+        local depth = 1
+        while not isEof(p) and depth > 0 do
+            if matchSym(p, "{") then
+                depth = depth + 1
+            elseif matchSym(p, "}") then
+                depth = depth - 1
+            else
+                p.pos = p.pos + 1
+            end
+        end
+    elseif matchSym(p, "[") then
+        local depth = 1
+        while not isEof(p) and depth > 0 do
+            if matchSym(p, "[") then
+                depth = depth + 1
+            elseif matchSym(p, "]") then
+                depth = depth - 1
+            else
+                p.pos = p.pos + 1
+            end
+        end
+    elseif peek(p).kind == "name" or checkKw(p, "nil") or checkKw(p, "function") then
+        p.pos = p.pos + 1
+        while matchSym(p, ".") do
+            if peek(p).kind == "name" then
+                p.pos = p.pos + 1
+            end
+        end
+    end
+    while matchSym(p, "?") do
+    end
+end
+
+skipType = function(p: any)
+    skipTypeAtom(p)
+    while matchSym(p, "->") or matchSym(p, "|") do
+        skipTypeAtom(p)
+    end
+end
+
+local parseExpr
+local parseBlock
+
+local function parseParamList(p: any)
+    local params = {}
+    local isVararg = false
+    if not checkSym(p, ")") then
+        while not isEof(p) do
+            if matchSym(p, "...") then
+                isVararg = true
+                if matchSym(p, ":") then
+                    skipType(p)
+                end
+                break
+            end
+            local name = expectIdent(p)
+            if p.err != nil then return nil, false end
+            if matchSym(p, ":") then
+                skipType(p)
+            end
+            params[#params + 1] = name
+            if not matchSym(p, ",") then
+                break
+            end
+        end
+    end
+    if not expectSym(p, ")") then return nil, false end
+    return params, isVararg
+end
+
+local function parseCallArgs(p: any)
+    local args = {}
+    if not checkSym(p, ")") then
+        while not isEof(p) do
+            local arg = parseExpr(p, 0)
+            if p.err != nil then return nil end
+            args[#args + 1] = arg
+            if not matchSym(p, ",") then
+                break
+            end
+        end
+    end
+    if not expectSym(p, ")") then return nil end
+    return args
+end
+
+local function parseTable(p: any)
+    local line = peek(p).line
+    if not expectSym(p, "{") then return nil end
+    local entries = {}
+    while not isEof(p) and not checkSym(p, "}") do
+        local t0 = peek(p)
+        local t1 = peek(p, 1)
+        if (t0.kind == "name" or t0.kind == "keyword") and t1.kind == "symbol" and t1.value == "=" then
+            local key = expectFieldName(p)
+            p.pos = p.pos + 1
+            local val = parseExpr(p, 0)
+            if p.err != nil then return nil end
+            entries[#entries + 1] = { key = key, value = val }
+        elseif matchSym(p, "[") then
+            local keyExpr = parseExpr(p, 0)
+            if p.err != nil then return nil end
+            if not expectSym(p, "]") then return nil end
+            if not expectSym(p, "=") then return nil end
+            local val = parseExpr(p, 0)
+            if p.err != nil then return nil end
+            entries[#entries + 1] = { computed = keyExpr, value = val }
+        else
+            local val = parseExpr(p, 0)
+            if p.err != nil then return nil end
+            entries[#entries + 1] = { value = val }
+        end
+        if not (matchSym(p, ",") or matchSym(p, ";")) then
+            break
+        end
+    end
+    if not expectSym(p, "}") then return nil end
+    return { kind = "table", entries = entries, line = line }
+end
+
+local function parsePostfix(p: any, expr: any)
+    while not isEof(p) and p.err == nil do
+        local line = peek(p).line
+        if matchSym(p, ".") then
+            local field = expectFieldName(p)
+            if p.err != nil then return nil end
+            expr = { kind = "member", object = expr, field = field, line = line }
+        elseif matchSym(p, "(") then
+            local args = parseCallArgs(p)
+            if p.err != nil then return nil end
+            expr = { kind = "call", callee = expr, args = args, line = line }
+        elseif checkSym(p, ":") and (peek(p, 1).kind == "name" or peek(p, 1).kind == "keyword")
+            and peek(p, 2).kind == "symbol" and peek(p, 2).value == "("
+        then
+            p.pos = p.pos + 1
+            local method = expectFieldName(p)
+            p.pos = p.pos + 1
+            local args = parseCallArgs(p)
+            if p.err != nil then return nil end
+            expr = { kind = "method_call", object = expr, method = method, args = args, line = line }
+        elseif matchSym(p, "[") then
+            local idx = parseExpr(p, 0)
+            if p.err != nil then return nil end
+            if not expectSym(p, "]") then return nil end
+            expr = { kind = "index", object = expr, index = idx, line = line }
+        else
+            break
+        end
+    end
+    return expr
+end
+
+local function parsePrefix(p: any)
+    local t = peek(p)
+    local line = t.line
+
+    -- Unary operators: -, not, #, ~
+    if (t.kind == "symbol" and (t.value == "-" or t.value == "#" or t.value == "~"))
+        or (t.kind == "keyword" and t.value == "not")
+    then
+        local op = t.value
+        p.pos = p.pos + 1
+        local inner = parseExpr(p, UNARY_BP)
+        if p.err != nil then return nil end
+        return { kind = "unary", op = op, expr = inner, line = line }
+    end
+
+    -- Anonymous function
+    if matchKw(p, "function") then
+        if not expectSym(p, "(") then return nil end
+        local params, isVararg = parseParamList(p)
+        if p.err != nil then return nil end
+        if matchSym(p, ":") then
+            skipType(p)
+        end
+        local body = parseBlock(p, { ["end"] = true })
+        if p.err != nil then return nil end
+        if not expectKw(p, "end") then return nil end
+        return { kind = "function", params = params, is_vararg = isVararg, body = body, line = line }
+    end
+
+    -- Parenthesized expression
+    if matchSym(p, "(") then
+        local inner = parseExpr(p, 0)
+        if p.err != nil then return nil end
+        if not expectSym(p, ")") then return nil end
+        if inner.kind == "call" or inner.kind == "method_call" or inner.kind == "vararg" then
+            inner = { kind = "paren", expr = inner, line = line }
+        end
+        return parsePostfix(p, inner)
+    end
+
+    -- Table constructor
+    if checkSym(p, "{") then
+        local tbl = parseTable(p)
+        if p.err != nil then return nil end
+        return parsePostfix(p, tbl)
+    end
+
+    -- Vararg `...`
+    if matchSym(p, "...") then
+        return { kind = "vararg", line = line }
+    end
+
+    -- Literals
+    if matchKw(p, "nil") then
+        return { kind = "nil", line = line }
+    end
+    if matchKw(p, "true") then
+        return { kind = "bool", value = true, line = line }
+    end
+    if matchKw(p, "false") then
+        return { kind = "bool", value = false, line = line }
+    end
+    if t.kind == "int" then
+        p.pos = p.pos + 1
+        local raw = t.value
+        local n = nil
+        if #raw > 2 and (string.sub(raw, 1, 2) == "0b" or string.sub(raw, 1, 2) == "0B") then
+            n = tonumber(string.sub(raw, 3), 2)
+        else
+            n = tonumber(raw)
+        end
+        if n == nil then
+            return fail(p, "invalid integer literal '" .. raw .. "'")
+        end
+        return { kind = "int", value = n, raw = raw, line = line }
+    end
+    if t.kind == "float" then
+        p.pos = p.pos + 1
+        local n = tonumber(t.value)
+        if n == nil then
+            return fail(p, "invalid float literal '" .. t.value .. "'")
+        end
+        return { kind = "float", value = n, raw = t.value, line = line }
+    end
+    if t.kind == "string" then
+        p.pos = p.pos + 1
+        return { kind = "string", value = t.value, line = line }
+    end
+
+    -- Variable
+    if t.kind == "name" then
+        p.pos = p.pos + 1
+        return parsePostfix(p, { kind = "var", name = t.value, line = line })
+    end
+
+    return fail(p, "unexpected token in expression: '" .. t.value .. "'")
+end
+
+parseExpr = function(p: any, minBp: number)
+    local left = parsePrefix(p)
+    if p.err != nil then return nil end
+
+    while not isEof(p) and p.err == nil do
+        local t = peek(p)
+        local bp = nil
+        if t.kind == "symbol" or t.kind == "keyword" then
+            bp = INFIX_BP[t.value]
+        end
+        if bp == nil or bp[1] < minBp then
+            break
+        end
+        local op = t.value
+        local line = t.line
+        if op == "~=" then
+            op = "!="
+        end
+        p.pos = p.pos + 1
+        local right = parseExpr(p, bp[2])
+        if p.err != nil then return nil end
+        left = { kind = "binary", op = op, left = left, right = right, line = line }
+    end
+    return left
+end
+
+local function parseExprList(p: any)
+    local list = {}
+    while not isEof(p) do
+        local e = parseExpr(p, 0)
+        if p.err != nil then return nil end
+        list[#list + 1] = e
+        if not matchSym(p, ",") then
+            break
+        end
+    end
+    return list
+end
+
+local function parseFunctionStmt(p: any, isLocal: boolean, isGlobal: boolean, line: number)
+    local firstName = expectIdent(p)
+    if p.err != nil then return nil end
+    local target = { kind = "var", name = firstName, line = line }
+    local isMethod = false
+
+    while matchSym(p, ".") do
+        local field = expectFieldName(p)
+        if p.err != nil then return nil end
+        target = { kind = "member", object = target, field = field, line = line }
+    end
+    if matchSym(p, ":") then
+        local method = expectFieldName(p)
+        if p.err != nil then return nil end
+        target = { kind = "member", object = target, field = method, line = line }
+        isMethod = true
+    end
+
+    if not expectSym(p, "(") then return nil end
+    local params, isVararg = parseParamList(p)
+    if p.err != nil then return nil end
+    if isMethod then
+        table.insert(params, 1, "self")
+    end
+    if matchSym(p, ":") then
+        skipType(p)
+    end
+    local body = parseBlock(p, { ["end"] = true })
+    if p.err != nil then return nil end
+    if not expectKw(p, "end") then return nil end
+
+    local fnExpr = {
+        kind = "function",
+        name = firstName,
+        params = params,
+        is_vararg = isVararg,
+        body = body,
+        line = line,
+    }
+
+    if target.kind == "var" then
+        return {
+            kind = "func_decl",
+            name = firstName,
+            is_local = isLocal,
+            is_global = isGlobal,
+            func = fnExpr,
+            line = line,
+        }
+    end
+    return {
+        kind = "assign",
+        targets = { target },
+        values = { fnExpr },
+        line = line,
+    }
+end
+
+local function isAssignable(expr: any): boolean
+    return expr.kind == "var" or expr.kind == "member" or expr.kind == "index"
+end
+
+local function parseStatement(p: any)
+    local t = peek(p)
+    local line = t.line
+
+    -- Contextual `type Alias = ...` / `export type Alias = ...` (erased)
+    if t.kind == "name" and t.value == "export" and peek(p, 1).kind == "name"
+        and peek(p, 1).value == "type" and peek(p, 2).kind == "name"
+        and peek(p, 3).kind == "symbol" and peek(p, 3).value == "="
+    then
+        p.pos = p.pos + 4
+        skipType(p)
+        return { kind = "noop", line = line }
+    end
+    if t.kind == "name" and t.value == "type" and peek(p, 1).kind == "name"
+        and peek(p, 2).kind == "symbol" and peek(p, 2).value == "="
+    then
+        p.pos = p.pos + 3
+        skipType(p)
+        return { kind = "noop", line = line }
+    end
+
+    -- local / const / global declarations
+    if checkKw(p, "local") or checkKw(p, "const") or checkKw(p, "global") then
+        local isLocal = false
+        local isGlobal = false
+        while true do
+            if matchKw(p, "local") then
+                isLocal = true
+            elseif matchKw(p, "global") then
+                isGlobal = true
+            elseif matchKw(p, "const") then
+                if not isGlobal then
+                    isLocal = true
+                end
+            else
+                break
+            end
+        end
+        if matchKw(p, "function") then
+            return parseFunctionStmt(p, isLocal, isGlobal, line)
+        end
+        local names = {}
+        while not isEof(p) do
+            local name = expectIdent(p)
+            if p.err != nil then return nil end
+            if matchSym(p, ":") then
+                skipType(p)
+            end
+            names[#names + 1] = name
+            if not matchSym(p, ",") then
+                break
+            end
+        end
+        local values = {}
+        if matchSym(p, "=") then
+            values = parseExprList(p)
+            if p.err != nil then return nil end
+        end
+        return {
+            kind = "var_decl",
+            names = names,
+            values = values,
+            is_global = isGlobal,
+            line = line,
+        }
+    end
+
+    -- Bare function declaration
+    if matchKw(p, "function") then
+        return parseFunctionStmt(p, false, false, line)
+    end
+
+    -- if / elseif / else / end
+    if matchKw(p, "if") then
+        local cond = parseExpr(p, 0)
+        if p.err != nil then return nil end
+        if not expectKw(p, "then") then return nil end
+        local thenBody = parseBlock(p, { ["elseif"] = true, ["else"] = true, ["end"] = true })
+        if p.err != nil then return nil end
+        local elseifs = {}
+        while matchKw(p, "elseif") do
+            local eCond = parseExpr(p, 0)
+            if p.err != nil then return nil end
+            if not expectKw(p, "then") then return nil end
+            local eBody = parseBlock(p, { ["elseif"] = true, ["else"] = true, ["end"] = true })
+            if p.err != nil then return nil end
+            elseifs[#elseifs + 1] = { cond = eCond, body = eBody }
+        end
+        local elseBody = nil
+        if matchKw(p, "else") then
+            elseBody = parseBlock(p, { ["end"] = true })
+            if p.err != nil then return nil end
+        end
+        if not expectKw(p, "end") then return nil end
+        return {
+            kind = "if",
+            cond = cond,
+            then_body = thenBody,
+            elseifs = elseifs,
+            else_body = elseBody,
+            line = line,
+        }
+    end
+
+    -- while ... do ... end
+    if matchKw(p, "while") then
+        local cond = parseExpr(p, 0)
+        if p.err != nil then return nil end
+        if not expectKw(p, "do") then return nil end
+        local body = parseBlock(p, { ["end"] = true })
+        if p.err != nil then return nil end
+        if not expectKw(p, "end") then return nil end
+        return { kind = "while", cond = cond, body = body, line = line }
+    end
+
+    -- repeat ... until cond
+    if matchKw(p, "repeat") then
+        local body = parseBlock(p, { ["until"] = true })
+        if p.err != nil then return nil end
+        if not expectKw(p, "until") then return nil end
+        local cond = parseExpr(p, 0)
+        if p.err != nil then return nil end
+        return { kind = "repeat", body = body, cond = cond, line = line }
+    end
+
+    -- do ... end
+    if matchKw(p, "do") then
+        local body = parseBlock(p, { ["end"] = true })
+        if p.err != nil then return nil end
+        if not expectKw(p, "end") then return nil end
+        return { kind = "do_block", body = body, line = line }
+    end
+
+    -- for (numeric or generic)
+    if matchKw(p, "for") then
+        local firstVar = expectIdent(p)
+        if p.err != nil then return nil end
+        if matchSym(p, "=") then
+            local init = parseExpr(p, 0)
+            if p.err != nil then return nil end
+            if not expectSym(p, ",") then return nil end
+            local limit = parseExpr(p, 0)
+            if p.err != nil then return nil end
+            local step = nil
+            if matchSym(p, ",") then
+                step = parseExpr(p, 0)
+                if p.err != nil then return nil end
+            end
+            if not expectKw(p, "do") then return nil end
+            local body = parseBlock(p, { ["end"] = true })
+            if p.err != nil then return nil end
+            if not expectKw(p, "end") then return nil end
+            return {
+                kind = "num_for",
+                var = firstVar,
+                init = init,
+                limit = limit,
+                step = step,
+                body = body,
+                line = line,
+            }
+        else
+            local vars = { firstVar }
+            while matchSym(p, ",") do
+                local v = expectIdent(p)
+                if p.err != nil then return nil end
+                vars[#vars + 1] = v
+            end
+            if not expectKw(p, "in") then return nil end
+            local iterExpr = parseExpr(p, 0)
+            if p.err != nil then return nil end
+            if not expectKw(p, "do") then return nil end
+            local body = parseBlock(p, { ["end"] = true })
+            if p.err != nil then return nil end
+            if not expectKw(p, "end") then return nil end
+            return {
+                kind = "gen_for",
+                vars = vars,
+                iter = iterExpr,
+                body = body,
+                line = line,
+            }
+        end
+    end
+
+    -- return
+    if matchKw(p, "return") then
+        local values = {}
+        local nt = peek(p)
+        if not isEof(p) and not checkSym(p, ";")
+            and not (nt.kind == "keyword" and (nt.value == "end" or nt.value == "else" or nt.value == "elseif" or nt.value == "until"))
+        then
+            values = parseExprList(p)
+            if p.err != nil then return nil end
+        end
+        return { kind = "return", values = values, line = line }
+    end
+
+    if matchKw(p, "break") then
+        return { kind = "break", line = line }
+    end
+    if matchKw(p, "continue") then
+        return { kind = "continue", line = line }
+    end
+
+    -- Expression, assignment, compound assignment, or ++/--
+    local first = parseExpr(p, 0)
+    if p.err != nil then return nil end
+
+    -- Increment / decrement
+    if checkSym(p, "++") or checkSym(p, "--") then
+        local op = "+"
+        if peek(p).value == "--" then
+            op = "-"
+        end
+        p.pos = p.pos + 1
+        if not isAssignable(first) then
+            return fail(p, "invalid increment target")
+        end
+        return {
+            kind = "assign",
+            targets = { first },
+            values = {
+                { kind = "binary", op = op, left = first, right = { kind = "int", value = 1, line = line }, line = line },
+            },
+            line = line,
+        }
+    end
+
+    -- Compound assignment
+    local nextTok = peek(p)
+    if nextTok.kind == "symbol" and COMPOUND_OPS[nextTok.value] != nil then
+        local binOp = COMPOUND_OPS[nextTok.value]
+        p.pos = p.pos + 1
+        if not isAssignable(first) then
+            return fail(p, "invalid compound assignment target")
+        end
+        local rhs = parseExpr(p, 0)
+        if p.err != nil then return nil end
+        return {
+            kind = "assign",
+            targets = { first },
+            values = { { kind = "binary", op = binOp, left = first, right = rhs, line = line } },
+            line = line,
+        }
+    end
+
+    -- Plain or multi-target assignment
+    if checkSym(p, "=") or checkSym(p, ",") then
+        local targets = { first }
+        if not isAssignable(first) then
+            return fail(p, "invalid assignment target")
+        end
+        while matchSym(p, ",") do
+            local tgt = parseExpr(p, 0)
+            if p.err != nil then return nil end
+            if not isAssignable(tgt) then
+                return fail(p, "invalid assignment target")
+            end
+            targets[#targets + 1] = tgt
+        end
+        if not expectSym(p, "=") then return nil end
+        local values = parseExprList(p)
+        if p.err != nil then return nil end
+        return { kind = "assign", targets = targets, values = values, line = line }
+    end
+
+    return { kind = "expr_stmt", expr = first, line = line }
+end
+
+parseBlock = function(p: any, terminators: any)
+    local stmts = {}
+    while not isEof(p) and p.err == nil do
+        while matchSym(p, ";") do
+        end
+        if isEof(p) then
+            break
+        end
+        local t = peek(p)
+        if t.kind == "keyword" and terminators != nil and terminators[t.value] then
+            break
+        end
+        local stmt = parseStatement(p)
+        if p.err != nil then return nil end
+        if stmt != nil and stmt.kind != "noop" then
+            stmts[#stmts + 1] = stmt
+        end
+    end
+    return stmts
+end
+
+function parser.parse(src: string)
+    local ok, tokensOrErr = lexer.tokenize(src)
+    if not ok then
+        return false, tokensOrErr
+    end
+    local p = { tokens = tokensOrErr, pos = 1, err = nil }
+    local body = parseBlock(p, nil)
+    if p.err != nil then
+        return false, p.err
+    end
+    if not isEof(p) then
+        return false, string.format("[line %d] unexpected token '%s'", peek(p).line, peek(p).value)
+    end
+    return true, { kind = "program", body = body }
+end
+
+return parser

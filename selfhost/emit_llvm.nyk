@@ -1,0 +1,2496 @@
+-- Self-hosted LLVM IR backend for Neyuki.
+-- Emits textual LLVM IR (.ll) matching the %NykVal ABI and libnyk_rt runtime
+-- in src/compiler/llvm/ and crates/nyk_rt/.
+
+local emit = {}
+
+local HEADER_DECLS = [[
+%NykVal = type { i8, i64 }
+
+declare i32 @printf(ptr, ...)
+declare i32 @dprintf(i32, ptr, ...)
+declare i32 @fflush(ptr)
+declare i32 @snprintf(ptr, i64, ptr, ...)
+declare i32 @strcmp(ptr, ptr)
+declare i64 @strlen(ptr)
+declare ptr @malloc(i64)
+declare ptr @realloc(ptr, i64)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)
+declare ptr @llvm.stacksave.p0()
+declare void @llvm.stackrestore.p0(ptr)
+declare void @exit(i32) noreturn
+declare double @llvm.fabs.f64(double)
+declare double @llvm.floor.f64(double)
+declare double @llvm.pow.f64(double, double)
+declare i64 @llvm.fptosi.sat.i64.f64(double)
+declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
+
+@.err_number = private unnamed_addr constant [16 x i8] c"expected number\00"
+@.err_integer = private unnamed_addr constant [17 x i8] c"expected integer\00"
+@.err_float_to_int = private unnamed_addr constant [32 x i8] c"cannot convert float to integer\00"
+@.err_div_zero = private unnamed_addr constant [17 x i8] c"division by zero\00"
+@.err_mod_zero = private unnamed_addr constant [15 x i8] c"modulo by zero\00"
+@.err_unary_minus = private unnamed_addr constant [29 x i8] c"unary minus expects a number\00"
+@.err_len = private unnamed_addr constant [36 x i8] c"len expects string, table or buffer\00"
+@.err_for_step_zero = private unnamed_addr constant [32 x i8] c"numeric for step cannot be zero\00"
+]]
+
+local EXTERN_DECLS = [[
+declare void @__nyk_error(ptr) noreturn cold
+declare void @__nyk_global_get(ptr, ptr)
+declare void @__nyk_global_set(ptr, i8 zeroext, i64)
+declare void @__nyk_upval_get(ptr, ptr, i32)
+declare void @__nyk_upval_set(ptr, i32, i8 zeroext, i64)
+declare ptr @__nyk_upval_cell(ptr, i32)
+declare ptr @__nyk_cell_new(i8 zeroext, i64)
+declare void @__nyk_import_get(ptr, ptr, ptr)
+declare void @__nyk_table_new(ptr, i32, i32)
+declare void @__nyk_table_get(ptr, i8 zeroext, i64, i8 zeroext, i64)
+declare void @__nyk_table_set(i8 zeroext, i64, i8 zeroext, i64, i8 zeroext, i64)
+declare void @__nyk_table_append(i8 zeroext, i64, i8 zeroext, i64)
+declare void @__nyk_concat(ptr, i8 zeroext, i64, i8 zeroext, i64)
+declare void @__nyk_len(ptr, i8 zeroext, i64)
+declare void @__nyk_closure(ptr, ptr, i32, ptr)
+declare ptr @__nyk_ret_buf(i32)
+declare i32 @__nyk_call_dyn(i8 zeroext, i64, i32, ptr)
+declare i32 @__nyk_tfor_step(ptr, ptr, ptr, i32)
+declare void @__nyk_module(ptr, ptr)
+declare void @__nyk_print_val(i8 zeroext, i64)
+declare void @__nyk_asset(ptr, ptr, i64)
+]]
+
+local BUILTIN_RUNTIME = [[
+@.fmt_error = private unnamed_addr constant [19 x i8] c"runtime error: %s\0A\00"
+
+define internal void @__nyk_error(ptr %msg) noreturn cold {
+  call i32 @fflush(ptr null)
+  call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @.fmt_error, ptr %msg)
+  call void @exit(i32 1)
+  unreachable
+}
+
+define internal void @__nyk_global_get(ptr %out, ptr %name) {
+  store %NykVal zeroinitializer, ptr %out
+  ret void
+}
+
+define internal void @__nyk_global_set(ptr %name, i8 zeroext %tag, i64 %raw) {
+  ret void
+}
+
+define internal ptr @__nyk_cell_new(i8 zeroext %tag, i64 %raw) {
+  %c = call ptr @malloc(i64 16)
+  %v0 = insertvalue %NykVal zeroinitializer, i8 %tag, 0
+  %v = insertvalue %NykVal %v0, i64 %raw, 1
+  store %NykVal %v, ptr %c
+  ret ptr %c
+}
+
+define internal ptr @__nyk_upval_cell(ptr %env, i32 %idx) {
+  %i = zext i32 %idx to i64
+  %word = add i64 %i, 1
+  %gep = getelementptr inbounds ptr, ptr %env, i64 %word
+  %c = load ptr, ptr %gep
+  ret ptr %c
+}
+
+define internal void @__nyk_upval_get(ptr %out, ptr %env, i32 %idx) {
+  %c = call ptr @__nyk_upval_cell(ptr %env, i32 %idx)
+  %v = load %NykVal, ptr %c
+  store %NykVal %v, ptr %out
+  ret void
+}
+
+define internal void @__nyk_upval_set(ptr %env, i32 %idx, i8 zeroext %tag, i64 %raw) {
+  %c = call ptr @__nyk_upval_cell(ptr %env, i32 %idx)
+  %v0 = insertvalue %NykVal zeroinitializer, i8 %tag, 0
+  %v = insertvalue %NykVal %v0, i64 %raw, 1
+  store %NykVal %v, ptr %c
+  ret void
+}
+
+define internal void @__nyk_import_get(ptr %out, ptr %mod, ptr %field) {
+  store %NykVal zeroinitializer, ptr %out
+  ret void
+}
+
+define internal void @__nyk_table_new(ptr %out, i32 %arr, i32 %map) {
+  %p = call ptr @malloc(i64 16)
+  %addr = ptrtoint ptr %p to i64
+  %s0 = insertvalue %NykVal { i8 5, i64 0 }, i64 %addr, 1
+  store %NykVal %s0, ptr %out
+  ret void
+}
+
+define internal void @__nyk_table_get(ptr %out, i8 zeroext %t_tag, i64 %t_raw, i8 zeroext %k_tag, i64 %k_raw) {
+  store %NykVal zeroinitializer, ptr %out
+  ret void
+}
+
+define internal void @__nyk_table_set(i8 zeroext %t_tag, i64 %t_raw, i8 zeroext %k_tag, i64 %k_raw, i8 zeroext %v_tag, i64 %v_raw) {
+  ret void
+}
+
+define internal void @__nyk_table_append(i8 zeroext %t_tag, i64 %t_raw, i8 zeroext %v_tag, i64 %v_raw) {
+  ret void
+}
+
+define internal ptr @__nyk_tostr(i8 %tag, i64 %raw) {
+  switch i8 %tag, label %s_fn [
+    i8 0, label %s_nil
+    i8 1, label %s_bool
+    i8 2, label %s_int
+    i8 3, label %s_float
+    i8 4, label %s_str
+    i8 5, label %s_table
+  ]
+s_nil:
+  ret ptr @.fmt_nil
+s_bool:
+  %b = icmp ne i64 %raw, 0
+  %bs = select i1 %b, ptr @.fmt_true, ptr @.fmt_false
+  ret ptr %bs
+s_int:
+  %ibuf = call ptr @malloc(i64 24)
+  call i32 (ptr, i64, ptr, ...) @snprintf(ptr %ibuf, i64 24, ptr @.fmt_int, i64 %raw)
+  ret ptr %ibuf
+s_float:
+  %f = bitcast i64 %raw to double
+  %fbuf = call ptr @malloc(i64 32)
+  call i32 (ptr, i64, ptr, ...) @snprintf(ptr %fbuf, i64 32, ptr @.fmt_float, double %f)
+  ret ptr %fbuf
+s_str:
+  %p = inttoptr i64 %raw to ptr
+  ret ptr %p
+s_table:
+  ret ptr @.str_table
+s_fn:
+  ret ptr @.str_function
+}
+
+define internal void @__nyk_concat(ptr %out, i8 zeroext %a_tag, i64 %a_raw, i8 zeroext %b_tag, i64 %b_raw) {
+  %sa = call ptr @__nyk_tostr(i8 %a_tag, i64 %a_raw)
+  %sb = call ptr @__nyk_tostr(i8 %b_tag, i64 %b_raw)
+  %la = call i64 @strlen(ptr %sa)
+  %lb = call i64 @strlen(ptr %sb)
+  %len = add i64 %la, %lb
+  %size = add i64 %len, 1
+  %buf = call ptr @malloc(i64 %size)
+  call void @llvm.memcpy.p0.p0.i64(ptr %buf, ptr %sa, i64 %la, i1 false)
+  %tail = getelementptr inbounds i8, ptr %buf, i64 %la
+  call void @llvm.memcpy.p0.p0.i64(ptr %tail, ptr %sb, i64 %lb, i1 false)
+  %end = getelementptr inbounds i8, ptr %buf, i64 %len
+  store i8 0, ptr %end
+  %r = call %NykVal @__nyk_mk_str(ptr %buf)
+  store %NykVal %r, ptr %out
+  ret void
+}
+
+define internal void @__nyk_len(ptr %out, i8 zeroext %tag, i64 %raw) {
+  switch i8 %tag, label %bad [
+    i8 4, label %str
+    i8 5, label %table
+  ]
+str:
+  %p = inttoptr i64 %raw to ptr
+  %n = call i64 @strlen(ptr %p)
+  %rs = call %NykVal @__nyk_mk_int(i64 %n)
+  store %NykVal %rs, ptr %out
+  ret void
+table:
+  store %NykVal { i8 2, i64 0 }, ptr %out
+  ret void
+bad:
+  call void @__nyk_error(ptr @.err_len)
+  unreachable
+}
+
+define internal void @__nyk_closure(ptr %out, ptr %fn_ptr, i32 %ncaps, ptr %caps) {
+  %n = zext i32 %ncaps to i64
+  %ptr_end = getelementptr ptr, ptr null, i64 1
+  %ptr_size = ptrtoint ptr %ptr_end to i64
+  %words = add i64 %n, 1
+  %size = mul i64 %words, %ptr_size
+  %obj = call ptr @malloc(i64 %size)
+  store ptr %fn_ptr, ptr %obj
+  %cells = getelementptr inbounds ptr, ptr %obj, i64 1
+  %cap_bytes = mul i64 %n, %ptr_size
+  call void @llvm.memcpy.p0.p0.i64(ptr %cells, ptr %caps, i64 %cap_bytes, i1 false)
+  %addr = ptrtoint ptr %obj to i64
+  %s0 = insertvalue %NykVal { i8 6, i64 0 }, i64 %addr, 1
+  store %NykVal %s0, ptr %out
+  ret void
+}
+
+define internal i32 @__nyk_call_dyn(i8 zeroext %tag, i64 %raw, i32 %argc, ptr %argv) {
+  ret i32 0
+}
+
+define internal i32 @__nyk_tfor_step(ptr %base, ptr %state, ptr %ctrl, i32 %retc) {
+  ret i32 0
+}
+
+define internal void @__nyk_module(ptr %name, ptr %closure) {
+  ret void
+}
+
+define internal void @__nyk_print_val(i8 zeroext %tag, i64 %raw) {
+  %v0 = insertvalue %NykVal undef, i8 %tag, 0
+  %v = insertvalue %NykVal %v0, i64 %raw, 1
+  call void @__nyk_print_one_inline(%NykVal %v)
+  ret void
+}
+
+define internal void @__nyk_asset(ptr %name, ptr %data, i64 %len) {
+  ret void
+}
+
+@__nyk_ret_area = internal global ptr null
+@__nyk_ret_cap = internal global i64 0
+
+define internal ptr @__nyk_ret_buf(i32 %n) {
+  %need = zext i32 %n to i64
+  %cap = load i64, ptr @__nyk_ret_cap
+  %grow = icmp ugt i64 %need, %cap
+  br i1 %grow, label %grow_bb, label %done
+grow_bb:
+  %big = icmp ugt i64 %need, 16
+  %newcap = select i1 %big, i64 %need, i64 16
+  %old = load ptr, ptr @__nyk_ret_area
+  %val_end = getelementptr %NykVal, ptr null, i64 1
+  %val_size = ptrtoint ptr %val_end to i64
+  %bytes = mul i64 %newcap, %val_size
+  %new = call ptr @realloc(ptr %old, i64 %bytes)
+  store ptr %new, ptr @__nyk_ret_area
+  store i64 %newcap, ptr @__nyk_ret_cap
+  br label %done
+done:
+  %p = load ptr, ptr @__nyk_ret_area
+  ret ptr %p
+}
+]]
+
+local SHARED_HELPERS = [[
+@.fmt_int = private unnamed_addr constant [5 x i8] c"%lld\00"
+@.fmt_float = private unnamed_addr constant [3 x i8] c"%g\00"
+@.fmt_str = private unnamed_addr constant [3 x i8] c"%s\00"
+@.fmt_true = private unnamed_addr constant [5 x i8] c"true\00"
+@.fmt_false = private unnamed_addr constant [6 x i8] c"false\00"
+@.fmt_nil = private unnamed_addr constant [4 x i8] c"nil\00"
+@.str_table = private unnamed_addr constant [6 x i8] c"table\00"
+@.str_function = private unnamed_addr constant [9 x i8] c"function\00"
+@.fmt_nl = private unnamed_addr constant [2 x i8] c"\0A\00"
+@.fmt_sp = private unnamed_addr constant [2 x i8] c"\09\00"
+
+define internal %NykVal @__nyk_mk_nil() alwaysinline {
+  ret %NykVal zeroinitializer
+}
+
+define internal %NykVal @__nyk_mk_bool(i1 %b) alwaysinline {
+  %ext = zext i1 %b to i64
+  %s0 = insertvalue %NykVal { i8 1, i64 0 }, i64 %ext, 1
+  ret %NykVal %s0
+}
+
+define internal %NykVal @__nyk_mk_int(i64 %v) alwaysinline {
+  %s0 = insertvalue %NykVal { i8 2, i64 0 }, i64 %v, 1
+  ret %NykVal %s0
+}
+
+define internal %NykVal @__nyk_mk_float(double %f) alwaysinline {
+  %bits = bitcast double %f to i64
+  %s0 = insertvalue %NykVal { i8 3, i64 0 }, i64 %bits, 1
+  ret %NykVal %s0
+}
+
+define internal %NykVal @__nyk_mk_str(ptr %p) alwaysinline {
+  %addr = ptrtoint ptr %p to i64
+  %s0 = insertvalue %NykVal { i8 4, i64 0 }, i64 %addr, 1
+  ret %NykVal %s0
+}
+
+define internal %NykVal @__nyk_mk_fn(ptr %p) alwaysinline {
+  %addr = ptrtoint ptr %p to i64
+  %s0 = insertvalue %NykVal { i8 6, i64 0 }, i64 %addr, 1
+  ret %NykVal %s0
+}
+
+define internal i1 @__nyk_truthy(%NykVal %v) alwaysinline {
+  %tag = extractvalue %NykVal %v, 0
+  %is_nil = icmp eq i8 %tag, 0
+  br i1 %is_nil, label %ret_false, label %check_bool
+check_bool:
+  %is_bool = icmp eq i8 %tag, 1
+  br i1 %is_bool, label %chk_val, label %ret_true
+chk_val:
+  %raw = extractvalue %NykVal %v, 1
+  %nz = icmp ne i64 %raw, 0
+  ret i1 %nz
+ret_false:
+  ret i1 false
+ret_true:
+  ret i1 true
+}
+
+define internal double @__nyk_as_f64(%NykVal %v) alwaysinline {
+  %tag = extractvalue %NykVal %v, 0
+  %raw = extractvalue %NykVal %v, 1
+  switch i8 %tag, label %bad [
+    i8 2, label %as_int
+    i8 3, label %as_flt
+  ]
+as_flt:
+  %f = bitcast i64 %raw to double
+  ret double %f
+as_int:
+  %fi = sitofp i64 %raw to double
+  ret double %fi
+bad:
+  call void @__nyk_error(ptr @.err_number)
+  unreachable
+}
+
+define internal i64 @__nyk_as_i64(%NykVal %v) alwaysinline {
+  %tag = extractvalue %NykVal %v, 0
+  %raw = extractvalue %NykVal %v, 1
+  switch i8 %tag, label %bad [
+    i8 2, label %as_int
+    i8 3, label %as_flt
+  ]
+as_int:
+  ret i64 %raw
+as_flt:
+  %f = bitcast i64 %raw to double
+  %fabs = call double @llvm.fabs.f64(double %f)
+  %finite = fcmp one double %fabs, 0x7FF0000000000000
+  br i1 %finite, label %conv, label %not_finite
+conv:
+  %i = call i64 @llvm.fptosi.sat.i64.f64(double %f)
+  ret i64 %i
+not_finite:
+  call void @__nyk_error(ptr @.err_float_to_int)
+  unreachable
+bad:
+  call void @__nyk_error(ptr @.err_integer)
+  unreachable
+}
+
+define internal %NykVal @__nyk_add(%NykVal %a, %NykVal %b) alwaysinline {
+  %ta = extractvalue %NykVal %a, 0
+  %tb = extractvalue %NykVal %b, 0
+  %ai = icmp eq i8 %ta, 2
+  %bi = icmp eq i8 %tb, 2
+  %both_int = and i1 %ai, %bi
+  br i1 %both_int, label %int_path, label %flt_path
+int_path:
+  %va = extractvalue %NykVal %a, 1
+  %vb = extractvalue %NykVal %b, 1
+  %sum = add i64 %va, %vb
+  %ri = call %NykVal @__nyk_mk_int(i64 %sum)
+  ret %NykVal %ri
+flt_path:
+  %fa = call double @__nyk_as_f64(%NykVal %a)
+  %fb = call double @__nyk_as_f64(%NykVal %b)
+  %fsum = fadd double %fa, %fb
+  %rf = call %NykVal @__nyk_mk_float(double %fsum)
+  ret %NykVal %rf
+}
+
+define internal %NykVal @__nyk_sub(%NykVal %a, %NykVal %b) alwaysinline {
+  %ta = extractvalue %NykVal %a, 0
+  %tb = extractvalue %NykVal %b, 0
+  %ai = icmp eq i8 %ta, 2
+  %bi = icmp eq i8 %tb, 2
+  %both_int = and i1 %ai, %bi
+  br i1 %both_int, label %int_path, label %flt_path
+int_path:
+  %va = extractvalue %NykVal %a, 1
+  %vb = extractvalue %NykVal %b, 1
+  %diff = sub i64 %va, %vb
+  %ri = call %NykVal @__nyk_mk_int(i64 %diff)
+  ret %NykVal %ri
+flt_path:
+  %fa = call double @__nyk_as_f64(%NykVal %a)
+  %fb = call double @__nyk_as_f64(%NykVal %b)
+  %fdiff = fsub double %fa, %fb
+  %rf = call %NykVal @__nyk_mk_float(double %fdiff)
+  ret %NykVal %rf
+}
+
+define internal %NykVal @__nyk_mul(%NykVal %a, %NykVal %b) alwaysinline {
+  %ta = extractvalue %NykVal %a, 0
+  %tb = extractvalue %NykVal %b, 0
+  %ai = icmp eq i8 %ta, 2
+  %bi = icmp eq i8 %tb, 2
+  %both_int = and i1 %ai, %bi
+  br i1 %both_int, label %int_path, label %flt_path
+int_path:
+  %va = extractvalue %NykVal %a, 1
+  %vb = extractvalue %NykVal %b, 1
+  %prod = mul i64 %va, %vb
+  %ri = call %NykVal @__nyk_mk_int(i64 %prod)
+  ret %NykVal %ri
+flt_path:
+  %fa = call double @__nyk_as_f64(%NykVal %a)
+  %fb = call double @__nyk_as_f64(%NykVal %b)
+  %fprod = fmul double %fa, %fb
+  %rf = call %NykVal @__nyk_mk_float(double %fprod)
+  ret %NykVal %rf
+}
+
+define internal %NykVal @__nyk_div(%NykVal %a, %NykVal %b) alwaysinline {
+  %fa = call double @__nyk_as_f64(%NykVal %a)
+  %fb = call double @__nyk_as_f64(%NykVal %b)
+  %q = fdiv double %fa, %fb
+  %rf = call %NykVal @__nyk_mk_float(double %q)
+  ret %NykVal %rf
+}
+
+define internal %NykVal @__nyk_idiv(%NykVal %a, %NykVal %b) alwaysinline {
+  %ta = extractvalue %NykVal %a, 0
+  %tb = extractvalue %NykVal %b, 0
+  %ai = icmp eq i8 %ta, 2
+  %bi = icmp eq i8 %tb, 2
+  %both_int = and i1 %ai, %bi
+  br i1 %both_int, label %int_path, label %flt_path
+int_path:
+  %va = extractvalue %NykVal %a, 1
+  %vb = extractvalue %NykVal %b, 1
+  %is_zero = icmp eq i64 %vb, 0
+  br i1 %is_zero, label %by_zero, label %nonzero
+nonzero:
+  %is_m1 = icmp eq i64 %vb, -1
+  br i1 %is_m1, label %by_m1, label %int_div
+by_m1:
+  %neg = sub i64 0, %va
+  %rn = call %NykVal @__nyk_mk_int(i64 %neg)
+  ret %NykVal %rn
+int_div:
+  %q = sdiv i64 %va, %vb
+  %r = srem i64 %va, %vb
+  %r_nz = icmp ne i64 %r, 0
+  %signs = xor i64 %r, %vb
+  %signs_differ = icmp slt i64 %signs, 0
+  %adjust = and i1 %r_nz, %signs_differ
+  %adjust64 = zext i1 %adjust to i64
+  %fq = sub i64 %q, %adjust64
+  %ri = call %NykVal @__nyk_mk_int(i64 %fq)
+  ret %NykVal %ri
+flt_path:
+  %fa = call double @__nyk_as_f64(%NykVal %a)
+  %fb = call double @__nyk_as_f64(%NykVal %b)
+  %f_zero = fcmp oeq double %fb, 0.0
+  br i1 %f_zero, label %by_zero, label %flt_div
+flt_div:
+  %fq0 = fdiv double %fa, %fb
+  %ffq = call double @llvm.floor.f64(double %fq0)
+  %rf = call %NykVal @__nyk_mk_float(double %ffq)
+  ret %NykVal %rf
+by_zero:
+  call void @__nyk_error(ptr @.err_div_zero)
+  unreachable
+}
+
+define internal %NykVal @__nyk_mod(%NykVal %a, %NykVal %b) alwaysinline {
+  %ta = extractvalue %NykVal %a, 0
+  %tb = extractvalue %NykVal %b, 0
+  %ai = icmp eq i8 %ta, 2
+  %bi = icmp eq i8 %tb, 2
+  %both_int = and i1 %ai, %bi
+  br i1 %both_int, label %int_path, label %flt_path
+int_path:
+  %va = extractvalue %NykVal %a, 1
+  %vb = extractvalue %NykVal %b, 1
+  %is_zero = icmp eq i64 %vb, 0
+  br i1 %is_zero, label %by_zero, label %nonzero
+nonzero:
+  %is_m1 = icmp eq i64 %vb, -1
+  br i1 %is_m1, label %by_m1, label %int_mod
+by_m1:
+  ret %NykVal { i8 2, i64 0 }
+int_mod:
+  %r = srem i64 %va, %vb
+  %r_nz = icmp ne i64 %r, 0
+  %signs = xor i64 %r, %vb
+  %signs_differ = icmp slt i64 %signs, 0
+  %adjust = and i1 %r_nz, %signs_differ
+  %rb = add i64 %r, %vb
+  %fr = select i1 %adjust, i64 %rb, i64 %r
+  %ri = call %NykVal @__nyk_mk_int(i64 %fr)
+  ret %NykVal %ri
+flt_path:
+  %fa = call double @__nyk_as_f64(%NykVal %a)
+  %fb = call double @__nyk_as_f64(%NykVal %b)
+  %f_zero = fcmp oeq double %fb, 0.0
+  br i1 %f_zero, label %by_zero, label %flt_mod
+flt_mod:
+  %fq0 = fdiv double %fa, %fb
+  %ffq = call double @llvm.floor.f64(double %fq0)
+  %prod = fmul double %ffq, %fb
+  %fr0 = fsub double %fa, %prod
+  %rf = call %NykVal @__nyk_mk_float(double %fr0)
+  ret %NykVal %rf
+by_zero:
+  call void @__nyk_error(ptr @.err_mod_zero)
+  unreachable
+}
+
+define internal i64 @__nyk_ipow(i64 %base, i64 %exp) {
+entry:
+  br label %loop
+loop:
+  %acc = phi i64 [ 1, %entry ], [ %acc2, %step ]
+  %b = phi i64 [ %base, %entry ], [ %b2, %step ]
+  %e = phi i64 [ %exp, %entry ], [ %e2, %step ]
+  %done = icmp eq i64 %e, 0
+  br i1 %done, label %exit, label %step
+step:
+  %bit = and i64 %e, 1
+  %odd = icmp ne i64 %bit, 0
+  %m = mul i64 %acc, %b
+  %acc2 = select i1 %odd, i64 %m, i64 %acc
+  %b2 = mul i64 %b, %b
+  %e2 = lshr i64 %e, 1
+  br label %loop
+exit:
+  ret i64 %acc
+}
+
+define internal %NykVal @__nyk_pow(%NykVal %a, %NykVal %b) alwaysinline {
+  %ta = extractvalue %NykVal %a, 0
+  %tb = extractvalue %NykVal %b, 0
+  %ai = icmp eq i8 %ta, 2
+  %bi = icmp eq i8 %tb, 2
+  %both_int = and i1 %ai, %bi
+  br i1 %both_int, label %int_path, label %flt_path
+int_path:
+  %va = extractvalue %NykVal %a, 1
+  %vb = extractvalue %NykVal %b, 1
+  %exp_ok = icmp sge i64 %vb, 0
+  br i1 %exp_ok, label %int_pow, label %flt_path
+int_pow:
+  %p = call i64 @__nyk_ipow(i64 %va, i64 %vb)
+  %ri = call %NykVal @__nyk_mk_int(i64 %p)
+  ret %NykVal %ri
+flt_path:
+  %fa = call double @__nyk_as_f64(%NykVal %a)
+  %fb = call double @__nyk_as_f64(%NykVal %b)
+  %fp = call double @llvm.pow.f64(double %fa, double %fb)
+  %rf = call %NykVal @__nyk_mk_float(double %fp)
+  ret %NykVal %rf
+}
+
+define internal %NykVal @__nyk_bitand(%NykVal %a, %NykVal %b) alwaysinline {
+  %va = call i64 @__nyk_as_i64(%NykVal %a)
+  %vb = call i64 @__nyk_as_i64(%NykVal %b)
+  %res = and i64 %va, %vb
+  %ri = call %NykVal @__nyk_mk_int(i64 %res)
+  ret %NykVal %ri
+}
+
+define internal %NykVal @__nyk_bitor(%NykVal %a, %NykVal %b) alwaysinline {
+  %va = call i64 @__nyk_as_i64(%NykVal %a)
+  %vb = call i64 @__nyk_as_i64(%NykVal %b)
+  %res = or i64 %va, %vb
+  %ri = call %NykVal @__nyk_mk_int(i64 %res)
+  ret %NykVal %ri
+}
+
+define internal %NykVal @__nyk_bitxor(%NykVal %a, %NykVal %b) alwaysinline {
+  %va = call i64 @__nyk_as_i64(%NykVal %a)
+  %vb = call i64 @__nyk_as_i64(%NykVal %b)
+  %res = xor i64 %va, %vb
+  %ri = call %NykVal @__nyk_mk_int(i64 %res)
+  ret %NykVal %ri
+}
+
+define internal i64 @__nyk_shl_i64(i64 %a, i64 %n) alwaysinline {
+  %big = icmp uge i64 %n, 64
+  %m = and i64 %n, 63
+  %s = shl i64 %a, %m
+  %r = select i1 %big, i64 0, i64 %s
+  ret i64 %r
+}
+
+define internal i64 @__nyk_ashr_i64(i64 %a, i64 %n) alwaysinline {
+  %big = icmp uge i64 %n, 64
+  %m = and i64 %n, 63
+  %s = ashr i64 %a, %m
+  %sign = ashr i64 %a, 63
+  %r = select i1 %big, i64 %sign, i64 %s
+  ret i64 %r
+}
+
+define internal i64 @__nyk_lshr_i64(i64 %a, i64 %n) alwaysinline {
+  %big = icmp uge i64 %n, 64
+  %m = and i64 %n, 63
+  %s = lshr i64 %a, %m
+  %r = select i1 %big, i64 0, i64 %s
+  ret i64 %r
+}
+
+define internal %NykVal @__nyk_shl(%NykVal %a, %NykVal %b) alwaysinline {
+  %va = call i64 @__nyk_as_i64(%NykVal %a)
+  %vb = call i64 @__nyk_as_i64(%NykVal %b)
+  %is_neg = icmp slt i64 %vb, 0
+  %nb = sub i64 0, %vb
+  %left = call i64 @__nyk_shl_i64(i64 %va, i64 %vb)
+  %right = call i64 @__nyk_ashr_i64(i64 %va, i64 %nb)
+  %res = select i1 %is_neg, i64 %right, i64 %left
+  %ri = call %NykVal @__nyk_mk_int(i64 %res)
+  ret %NykVal %ri
+}
+
+define internal %NykVal @__nyk_shr(%NykVal %a, %NykVal %b) alwaysinline {
+  %va = call i64 @__nyk_as_i64(%NykVal %a)
+  %vb = call i64 @__nyk_as_i64(%NykVal %b)
+  %is_neg = icmp slt i64 %vb, 0
+  %nb = sub i64 0, %vb
+  %right = call i64 @__nyk_ashr_i64(i64 %va, i64 %vb)
+  %left = call i64 @__nyk_shl_i64(i64 %va, i64 %nb)
+  %res = select i1 %is_neg, i64 %left, i64 %right
+  %ri = call %NykVal @__nyk_mk_int(i64 %res)
+  ret %NykVal %ri
+}
+
+define internal %NykVal @__nyk_lshl(%NykVal %a, %NykVal %b) alwaysinline {
+  %va = call i64 @__nyk_as_i64(%NykVal %a)
+  %vb = call i64 @__nyk_as_i64(%NykVal %b)
+  %res = call i64 @__nyk_shl_i64(i64 %va, i64 %vb)
+  %ri = call %NykVal @__nyk_mk_int(i64 %res)
+  ret %NykVal %ri
+}
+
+define internal %NykVal @__nyk_lshr(%NykVal %a, %NykVal %b) alwaysinline {
+  %va = call i64 @__nyk_as_i64(%NykVal %a)
+  %vb = call i64 @__nyk_as_i64(%NykVal %b)
+  %res = call i64 @__nyk_lshr_i64(i64 %va, i64 %vb)
+  %ri = call %NykVal @__nyk_mk_int(i64 %res)
+  ret %NykVal %ri
+}
+
+define internal %NykVal @__nyk_neg(%NykVal %a) alwaysinline {
+  %ta = extractvalue %NykVal %a, 0
+  %va = extractvalue %NykVal %a, 1
+  switch i8 %ta, label %bad [
+    i8 2, label %intp
+    i8 3, label %flt
+  ]
+flt:
+  %fa = bitcast i64 %va to double
+  %fneg = fneg double %fa
+  %rf = call %NykVal @__nyk_mk_float(double %fneg)
+  ret %NykVal %rf
+intp:
+  %ineg = sub i64 0, %va
+  %ri = call %NykVal @__nyk_mk_int(i64 %ineg)
+  ret %NykVal %ri
+bad:
+  call void @__nyk_error(ptr @.err_unary_minus)
+  unreachable
+}
+
+define internal %NykVal @__nyk_not(%NykVal %a) alwaysinline {
+  %t = call i1 @__nyk_truthy(%NykVal %a)
+  %n = xor i1 %t, true
+  %rb = call %NykVal @__nyk_mk_bool(i1 %n)
+  ret %NykVal %rb
+}
+
+define internal %NykVal @__nyk_bitnot(%NykVal %a) alwaysinline {
+  %va = call i64 @__nyk_as_i64(%NykVal %a)
+  %res = xor i64 %va, -1
+  %ri = call %NykVal @__nyk_mk_int(i64 %res)
+  ret %NykVal %ri
+}
+
+define internal i1 @__nyk_str_eq(ptr %a, ptr %b) alwaysinline {
+  %same = icmp eq ptr %a, %b
+  br i1 %same, label %yes, label %cmp
+cmp:
+  %c = call i32 @strcmp(ptr %a, ptr %b)
+  %eq = icmp eq i32 %c, 0
+  ret i1 %eq
+yes:
+  ret i1 true
+}
+
+define internal i1 @__nyk_int_eq_float(i64 %i, double %f) alwaysinline {
+  %ge_min = fcmp oge double %f, 0xC3E0000000000000
+  %lt_max = fcmp olt double %f, 0x43E0000000000000
+  %in_range = and i1 %ge_min, %lt_max
+  %fi = call i64 @llvm.fptosi.sat.i64.f64(double %f)
+  %back = sitofp i64 %fi to double
+  %integral = fcmp oeq double %back, %f
+  %same = icmp eq i64 %fi, %i
+  %r0 = and i1 %in_range, %integral
+  %r = and i1 %r0, %same
+  ret i1 %r
+}
+
+define internal i1 @__nyk_eq_i1(%NykVal %a, %NykVal %b) alwaysinline {
+  %ta = extractvalue %NykVal %a, 0
+  %tb = extractvalue %NykVal %b, 0
+  %va = extractvalue %NykVal %a, 1
+  %vb = extractvalue %NykVal %b, 1
+  %same_tag = icmp eq i8 %ta, %tb
+  br i1 %same_tag, label %same, label %diff
+same:
+  switch i8 %ta, label %bits [
+    i8 3, label %flt
+    i8 4, label %str
+  ]
+bits:
+  %eq = icmp eq i64 %va, %vb
+  ret i1 %eq
+flt:
+  %fa = bitcast i64 %va to double
+  %fb = bitcast i64 %vb to double
+  %feq = fcmp oeq double %fa, %fb
+  ret i1 %feq
+str:
+  %pa = inttoptr i64 %va to ptr
+  %pb = inttoptr i64 %vb to ptr
+  %seq = call i1 @__nyk_str_eq(ptr %pa, ptr %pb)
+  ret i1 %seq
+diff:
+  %a_int = icmp eq i8 %ta, 2
+  %b_flt = icmp eq i8 %tb, 3
+  %int_flt = and i1 %a_int, %b_flt
+  br i1 %int_flt, label %if, label %diff2
+if:
+  %fb2 = bitcast i64 %vb to double
+  %ifeq = call i1 @__nyk_int_eq_float(i64 %va, double %fb2)
+  ret i1 %ifeq
+diff2:
+  %a_flt = icmp eq i8 %ta, 3
+  %b_int = icmp eq i8 %tb, 2
+  %flt_int = and i1 %a_flt, %b_int
+  br i1 %flt_int, label %fi, label %ne
+fi:
+  %fa2 = bitcast i64 %va to double
+  %fieq = call i1 @__nyk_int_eq_float(i64 %vb, double %fa2)
+  ret i1 %fieq
+ne:
+  ret i1 false
+}
+
+define internal %NykVal @__nyk_eq(%NykVal %a, %NykVal %b) alwaysinline {
+  %eq = call i1 @__nyk_eq_i1(%NykVal %a, %NykVal %b)
+  %rb = call %NykVal @__nyk_mk_bool(i1 %eq)
+  ret %NykVal %rb
+}
+
+define internal %NykVal @__nyk_ne(%NykVal %a, %NykVal %b) alwaysinline {
+  %eq = call i1 @__nyk_eq_i1(%NykVal %a, %NykVal %b)
+  %ne = xor i1 %eq, true
+  %rb = call %NykVal @__nyk_mk_bool(i1 %ne)
+  ret %NykVal %rb
+}
+
+define internal i1 @__nyk_order(%NykVal %a, %NykVal %b, i1 %strict) alwaysinline {
+  %ta = extractvalue %NykVal %a, 0
+  %tb = extractvalue %NykVal %b, 0
+  %ai = icmp eq i8 %ta, 2
+  %bi = icmp eq i8 %tb, 2
+  %both_int = and i1 %ai, %bi
+  br i1 %both_int, label %int_path, label %not_int
+int_path:
+  %va = extractvalue %NykVal %a, 1
+  %vb = extractvalue %NykVal %b, 1
+  %ilt = icmp slt i64 %va, %vb
+  %ile = icmp sle i64 %va, %vb
+  %icmp = select i1 %strict, i1 %ilt, i1 %ile
+  ret i1 %icmp
+not_int:
+  %as = icmp eq i8 %ta, 4
+  %bs = icmp eq i8 %tb, 4
+  %both_str = and i1 %as, %bs
+  br i1 %both_str, label %str_path, label %num_path
+str_path:
+  %ra = extractvalue %NykVal %a, 1
+  %rb = extractvalue %NykVal %b, 1
+  %pa = inttoptr i64 %ra to ptr
+  %pb = inttoptr i64 %rb to ptr
+  %c = call i32 @strcmp(ptr %pa, ptr %pb)
+  %slt = icmp slt i32 %c, 0
+  %sle = icmp sle i32 %c, 0
+  %scmp = select i1 %strict, i1 %slt, i1 %sle
+  ret i1 %scmp
+num_path:
+  %fa = call double @__nyk_as_f64(%NykVal %a)
+  %fb = call double @__nyk_as_f64(%NykVal %b)
+  %flt = fcmp olt double %fa, %fb
+  %fle = fcmp ole double %fa, %fb
+  %fcmp = select i1 %strict, i1 %flt, i1 %fle
+  ret i1 %fcmp
+}
+
+define internal %NykVal @__nyk_lt(%NykVal %a, %NykVal %b) alwaysinline {
+  %r = call i1 @__nyk_order(%NykVal %a, %NykVal %b, i1 true)
+  %rb = call %NykVal @__nyk_mk_bool(i1 %r)
+  ret %NykVal %rb
+}
+
+define internal %NykVal @__nyk_le(%NykVal %a, %NykVal %b) alwaysinline {
+  %r = call i1 @__nyk_order(%NykVal %a, %NykVal %b, i1 false)
+  %rb = call %NykVal @__nyk_mk_bool(i1 %r)
+  ret %NykVal %rb
+}
+
+define internal %NykVal @__nyk_gt(%NykVal %a, %NykVal %b) alwaysinline {
+  %res = call %NykVal @__nyk_lt(%NykVal %b, %NykVal %a)
+  ret %NykVal %res
+}
+
+define internal %NykVal @__nyk_ge(%NykVal %a, %NykVal %b) alwaysinline {
+  %res = call %NykVal @__nyk_le(%NykVal %b, %NykVal %a)
+  ret %NykVal %res
+}
+
+define internal void @__nyk_for_check_step(%NykVal %step) alwaysinline {
+  %tag = extractvalue %NykVal %step, 0
+  %raw = extractvalue %NykVal %step, 1
+  switch i8 %tag, label %bad [
+    i8 2, label %chk_int
+    i8 3, label %chk_flt
+  ]
+chk_int:
+  %iz = icmp eq i64 %raw, 0
+  br i1 %iz, label %zero, label %ok
+chk_flt:
+  %f = bitcast i64 %raw to double
+  %fz = fcmp oeq double %f, 0.0
+  br i1 %fz, label %zero, label %ok
+zero:
+  call void @__nyk_error(ptr @.err_for_step_zero)
+  unreachable
+bad:
+  call void @__nyk_error(ptr @.err_number)
+  unreachable
+ok:
+  ret void
+}
+
+define internal void @__nyk_print_one_inline(%NykVal %v) {
+  %tag = extractvalue %NykVal %v, 0
+  %raw = extractvalue %NykVal %v, 1
+  switch i8 %tag, label %p_nil [
+    i8 1, label %p_bool
+    i8 2, label %p_int
+    i8 3, label %p_float
+    i8 4, label %p_str
+    i8 5, label %p_table
+    i8 6, label %p_fn
+    i8 7, label %p_fn
+    i8 8, label %p_fn
+  ]
+p_nil:
+  call i32 (ptr, ...) @printf(ptr @.fmt_nil)
+  ret void
+p_bool:
+  %b = icmp ne i64 %raw, 0
+  %s = select i1 %b, ptr @.fmt_true, ptr @.fmt_false
+  call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr %s)
+  ret void
+p_int:
+  call i32 (ptr, ...) @printf(ptr @.fmt_int, i64 %raw)
+  ret void
+p_float:
+  %f = bitcast i64 %raw to double
+  call i32 (ptr, ...) @printf(ptr @.fmt_float, double %f)
+  ret void
+p_str:
+  %p = inttoptr i64 %raw to ptr
+  call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr %p)
+  ret void
+p_table:
+  call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr @.str_table)
+  ret void
+p_fn:
+  call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr @.str_function)
+  ret void
+}
+
+define internal void @__nyk_print_list(ptr %argv, i32 %argc) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %show ]
+  %more = icmp ult i32 %i, %argc
+  br i1 %more, label %body, label %done
+body:
+  %first = icmp eq i32 %i, 0
+  br i1 %first, label %show, label %sep
+sep:
+  call void @__nyk_print_sp()
+  br label %show
+show:
+  %iz = zext i32 %i to i64
+  %slot = getelementptr %NykVal, ptr %argv, i64 %iz
+  %v = load %NykVal, ptr %slot
+  call void @__nyk_print_one(%NykVal %v)
+  %next = add i32 %i, 1
+  br label %loop
+done:
+  call void @__nyk_print_nl()
+  ret void
+}
+
+@__nyk_nilval = private constant %NykVal zeroinitializer
+
+define internal %NykVal @__nyk_list_get(ptr %p, i32 %n, i32 %i) alwaysinline {
+  %has = icmp ult i32 %i, %n
+  %iz = zext i32 %i to i64
+  %slot = getelementptr %NykVal, ptr %p, i64 %iz
+  %src = select i1 %has, ptr %slot, ptr @__nyk_nilval
+  %v = load %NykVal, ptr %src
+  ret %NykVal %v
+}
+
+define internal void @__nyk_append_list(%NykVal %t, ptr %p, i32 %n) {
+entry:
+  %tt = extractvalue %NykVal %t, 0
+  %tr = extractvalue %NykVal %t, 1
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %body ]
+  %more = icmp ult i32 %i, %n
+  br i1 %more, label %body, label %done
+body:
+  %iz = zext i32 %i to i64
+  %slot = getelementptr %NykVal, ptr %p, i64 %iz
+  %v = load %NykVal, ptr %slot
+  %vt = extractvalue %NykVal %v, 0
+  %vr = extractvalue %NykVal %v, 1
+  call void @__nyk_table_append(i8 zeroext %tt, i64 %tr, i8 zeroext %vt, i64 %vr)
+  %next = add i32 %i, 1
+  br label %loop
+done:
+  ret void
+}
+
+define internal void @__nyk_print_nl() alwaysinline {
+  call i32 (ptr, ...) @printf(ptr @.fmt_nl)
+  ret void
+}
+
+define internal void @__nyk_print_sp() alwaysinline {
+  call i32 (ptr, ...) @printf(ptr @.fmt_sp)
+  ret void
+}
+]]
+
+local BINOP_HELPERS = {
+    ["+"] = "__nyk_add",
+    ["-"] = "__nyk_sub",
+    ["*"] = "__nyk_mul",
+    ["/"] = "__nyk_div",
+    ["//"] = "__nyk_idiv",
+    ["%"] = "__nyk_mod",
+    ["^"] = "__nyk_pow",
+    ["&"] = "__nyk_bitand",
+    ["|"] = "__nyk_bitor",
+    ["~"] = "__nyk_bitxor",
+    ["<<"] = "__nyk_shl",
+    [">>"] = "__nyk_shr",
+    ["<<<"] = "__nyk_lshl",
+    [">>>"] = "__nyk_lshr",
+    ["=="] = "__nyk_eq",
+    ["!="] = "__nyk_ne",
+    ["<"] = "__nyk_lt",
+    ["<="] = "__nyk_le",
+    [">"] = "__nyk_gt",
+    [">="] = "__nyk_ge",
+}
+
+local function formatCString(s: string)
+    local out = { "c\"" }
+    local len = #s
+    for i = 1, len do
+        local b = string.byte(s, i)
+        if b == 92 then
+            out[#out + 1] = "\\5C"
+        elseif b == 34 then
+            out[#out + 1] = "\\22"
+        elseif b == 10 then
+            out[#out + 1] = "\\0A"
+        elseif b == 13 then
+            out[#out + 1] = "\\0D"
+        elseif b == 9 then
+            out[#out + 1] = "\\09"
+        elseif b >= 32 and b <= 126 then
+            out[#out + 1] = string.char(b)
+        else
+            out[#out + 1] = string.format("\\%02X", b)
+        end
+    end
+    out[#out + 1] = "\\00\""
+    return table.concat(out), len + 1
+end
+
+local function sanitizeIdent(raw: string): string
+    local out = {}
+    for i = 1, #raw do
+        local b = string.byte(raw, i)
+        if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 then
+            out[#out + 1] = string.char(b)
+        else
+            out[#out + 1] = string.format("_%x", b)
+        end
+    end
+    if #out == 0 then
+        return "anon"
+    end
+    return table.concat(out)
+end
+
+local function internString(mod: any, s: string)
+    local existing = mod.stringMap[s]
+    if existing != nil then
+        return existing.sym, existing.len
+    end
+    local idx = #mod.strings
+    local sym = "@.str." .. tostring(idx)
+    local escaped, byteLen = formatCString(s)
+    local entry = { sym = sym, escaped = escaped, len = byteLen }
+    mod.strings[#mod.strings + 1] = entry
+    mod.stringMap[s] = entry
+    return sym, byteLen
+end
+
+local function ensureUserGlobal(mod: any, name: string): string
+    if mod.userGlobalSet[name] == nil then
+        mod.userGlobalSet[name] = true
+        mod.userGlobals[#mod.userGlobals + 1] = name
+    end
+    return "@__nyk_glob_" .. sanitizeIdent(name)
+end
+
+local function newTmp(fn: any): string
+    local id = fn.nextTmp
+    fn.nextTmp = id + 1
+    return "%t" .. tostring(id)
+end
+
+local function newLabel(fn: any, prefix: string): string
+    local id = fn.nextLabel
+    fn.nextLabel = id + 1
+    return prefix .. "_" .. tostring(id)
+end
+
+local function emitLine(fn: any, line: string)
+    fn.lines[#fn.lines + 1] = line
+end
+
+local function startBlock(fn: any, label: string)
+    fn.lines[#fn.lines + 1] = label .. ":"
+    fn.curBlock = label
+    fn.terminated = false
+end
+
+local function entryAlloca(fn: any, ty: string): string
+    local p = newTmp(fn)
+    fn.entryAllocas[#fn.entryAllocas + 1] = "  " .. p .. " = alloca " .. ty
+    return p
+end
+
+local function emitStrPtr(fn: any, s: string): string
+    local sym, byteLen = internString(fn.mod, s)
+    local p = newTmp(fn)
+    emitLine(fn, string.format("  %s = getelementptr inbounds [%d x i8], ptr %s, i64 0, i64 0", p, byteLen, sym))
+    return p
+end
+
+local function rtParams(fn: any, args: any): string
+    local parts = {}
+    for i = 1, #args do
+        local a = args[i]
+        if a.kind == "val" then
+            local tag = newTmp(fn)
+            local raw = newTmp(fn)
+            emitLine(fn, "  " .. tag .. " = extractvalue %NykVal " .. a.reg .. ", 0")
+            emitLine(fn, "  " .. raw .. " = extractvalue %NykVal " .. a.reg .. ", 1")
+            parts[#parts + 1] = "i8 zeroext " .. tag .. ", i64 " .. raw
+        elseif a.kind == "ptr" then
+            parts[#parts + 1] = "ptr " .. a.reg
+        elseif a.kind == "i32" then
+            parts[#parts + 1] = "i32 " .. tostring(a.val)
+        end
+    end
+    return table.concat(parts, ", ")
+end
+
+local function rtCall(fn: any, name: string, args: any): string
+    local params = rtParams(fn, args)
+    local slot = entryAlloca(fn, "%NykVal")
+    local sep = ""
+    if #params > 0 then
+        sep = ", "
+    end
+    emitLine(fn, "  call void @" .. name .. "(ptr " .. slot .. sep .. params .. ")")
+    local res = newTmp(fn)
+    emitLine(fn, "  " .. res .. " = load %NykVal, ptr " .. slot)
+    return res
+end
+
+local function rtCallVoid(fn: any, name: string, args: any)
+    local params = rtParams(fn, args)
+    emitLine(fn, "  call void @" .. name .. "(" .. params .. ")")
+end
+
+local function rtCallPtr(fn: any, name: string, args: any): string
+    local params = rtParams(fn, args)
+    local res = newTmp(fn)
+    emitLine(fn, "  " .. res .. " = call ptr @" .. name .. "(" .. params .. ")")
+    return res
+end
+
+local function newCell(fn: any, valReg: string): string
+    local tag = newTmp(fn)
+    local raw = newTmp(fn)
+    emitLine(fn, "  " .. tag .. " = extractvalue %NykVal " .. valReg .. ", 0")
+    emitLine(fn, "  " .. raw .. " = extractvalue %NykVal " .. valReg .. ", 1")
+    local c = newTmp(fn)
+    emitLine(fn, "  " .. c .. " = call ptr @__nyk_cell_new(i8 zeroext " .. tag .. ", i64 " .. raw .. ")")
+    return c
+end
+
+local function listGet(fn: any, ptrReg: string, countReg: string, idx: number): string
+    local v = newTmp(fn)
+    emitLine(fn, string.format("  %s = call %%NykVal @__nyk_list_get(ptr %s, i32 %s, i32 %d)", v, ptrReg, countReg, idx))
+    return v
+end
+
+local function storeValues(fn: any, basePtr: string, vals: any)
+    for i = 1, #vals do
+        local slot = newTmp(fn)
+        emitLine(fn, string.format("  %s = getelementptr %%NykVal, ptr %s, i64 %d", slot, basePtr, i - 1))
+        emitLine(fn, "  store %NykVal " .. vals[i] .. ", ptr " .. slot)
+    end
+end
+
+local function emitArgv(fn: any, vals: any): string
+    if #vals == 0 then
+        return "null"
+    end
+    local ty = "[" .. tostring(#vals) .. " x %NykVal]"
+    local argv = entryAlloca(fn, ty)
+    storeValues(fn, argv, vals)
+    return argv
+end
+
+-- Resolves a variable in lexical scopes, promoting to a boxed cell / upvalue if captured.
+local function lookupLocal(fn: any, name: string): any
+    for i = #fn.scopes, 1, -1 do
+        local slot = fn.scopes[i][name]
+        if slot != nil then
+            return slot
+        end
+    end
+    return nil
+end
+
+local function resolveVar(fn: any, name: string): any
+    local loc = lookupLocal(fn, name)
+    if loc != nil then
+        return { kind = "local", slot = loc }
+    end
+    if fn.parent == nil then
+        return { kind = "global", name = name }
+    end
+    for i = 1, #fn.upvalues do
+        if fn.upvalues[i].name == name then
+            return { kind = "upval", index = i - 1 }
+        end
+    end
+    local parentRes = resolveVar(fn.parent, name)
+    if parentRes.kind == "global" then
+        return parentRes
+    end
+    local idx = #fn.upvalues
+    if parentRes.kind == "local" then
+        parentRes.slot.boxed = true
+        fn.upvalues[idx + 1] = {
+            name = name,
+            is_local = true,
+            parent_slot = parentRes.slot,
+        }
+    else
+        fn.upvalues[idx + 1] = {
+            name = name,
+            is_local = false,
+            parent_upval = parentRes.index,
+        }
+    end
+    return { kind = "upval", index = idx }
+end
+
+local function declareLocal(fn: any, name: string, boxed: boolean): any
+    local id = fn.nextLocal
+    fn.nextLocal = id + 1
+    local slot = {
+        id = id,
+        name = name,
+        boxed = boxed,
+        reg = "%loc_" .. tostring(id),
+        cell_reg = "%cell_" .. tostring(id),
+    }
+    fn.allLocals[#fn.allLocals + 1] = slot
+    fn.scopes[#fn.scopes][name] = slot
+    return slot
+end
+
+local function loadSlot(fn: any, slot: any): string
+    local ptrReg = slot.reg
+    if slot.boxed then
+        ptrReg = newTmp(fn)
+        emitLine(fn, "  " .. ptrReg .. " = load ptr, ptr " .. slot.cell_reg)
+    end
+    local v = newTmp(fn)
+    emitLine(fn, "  " .. v .. " = load %NykVal, ptr " .. ptrReg)
+    return v
+end
+
+local function storeSlot(fn: any, slot: any, valReg: string)
+    local ptrReg = slot.reg
+    if slot.boxed then
+        ptrReg = newTmp(fn)
+        emitLine(fn, "  " .. ptrReg .. " = load ptr, ptr " .. slot.cell_reg)
+    end
+    emitLine(fn, "  store %NykVal " .. valReg .. ", ptr " .. ptrReg)
+end
+
+local function loadGlobal(fn: any, name: string): string
+    if fn.mod.runtime == "extern" then
+        local sp = emitStrPtr(fn, name)
+        return rtCall(fn, "__nyk_global_get", { { kind = "ptr", reg = sp } })
+    end
+    if fn.mod.userGlobalSet[name] then
+        local gsym = "@__nyk_glob_" .. sanitizeIdent(name)
+        local r = newTmp(fn)
+        emitLine(fn, "  " .. r .. " = load %NykVal, ptr " .. gsym)
+        return r
+    elseif name == "print" then
+        local r = newTmp(fn)
+        emitLine(fn, "  " .. r .. " = insertvalue %NykVal { i8 7, i64 0 }, i64 0, 1")
+        return r
+    else
+        local sp = emitStrPtr(fn, name)
+        return rtCall(fn, "__nyk_global_get", { { kind = "ptr", reg = sp } })
+    end
+end
+
+local function storeGlobal(fn: any, name: string, valReg: string)
+    if fn.mod.runtime == "extern" then
+        local sp = emitStrPtr(fn, name)
+        rtCallVoid(fn, "__nyk_global_set", {
+            { kind = "ptr", reg = sp },
+            { kind = "val", reg = valReg },
+        })
+        return
+    end
+    local gsym = ensureUserGlobal(fn.mod, name)
+    emitLine(fn, "  store %NykVal " .. valReg .. ", ptr " .. gsym)
+end
+
+-- Pre-scan AST to mark locals captured by inner functions so they are boxed from declaration.
+local scanStmtsForCaptures
+local scanExprForCaptures
+
+local function scanAddDecl(scopeStack: any, name: string)
+    scopeStack[#scopeStack][name] = true
+end
+
+local function isDeclaredIn(scopeStack: any, name: string): boolean
+    for i = #scopeStack, 1, -1 do
+        if scopeStack[i][name] then
+            return true
+        end
+    end
+    return false
+end
+
+local function recordOuterCapture(outerScopes: any, innerScopes: any, captured: any, name: string)
+    if isDeclaredIn(innerScopes, name) then
+        return
+    end
+    if isDeclaredIn(outerScopes, name) then
+        captured[name] = true
+    end
+end
+
+scanExprForCaptures = function(expr: any, outerScopes: any, innerScopes: any, captured: any, inInner: boolean)
+    if expr == nil then return end
+    local k = expr.kind
+    if k == "var" then
+        if inInner then
+            recordOuterCapture(outerScopes, innerScopes, captured, expr.name)
+        end
+    elseif k == "unary" or k == "paren" then
+        scanExprForCaptures(expr.expr, outerScopes, innerScopes, captured, inInner)
+    elseif k == "binary" then
+        scanExprForCaptures(expr.left, outerScopes, innerScopes, captured, inInner)
+        scanExprForCaptures(expr.right, outerScopes, innerScopes, captured, inInner)
+    elseif k == "member" then
+        scanExprForCaptures(expr.object, outerScopes, innerScopes, captured, inInner)
+    elseif k == "index" then
+        scanExprForCaptures(expr.object, outerScopes, innerScopes, captured, inInner)
+        scanExprForCaptures(expr.index, outerScopes, innerScopes, captured, inInner)
+    elseif k == "call" then
+        scanExprForCaptures(expr.callee, outerScopes, innerScopes, captured, inInner)
+        for i = 1, #expr.args do
+            scanExprForCaptures(expr.args[i], outerScopes, innerScopes, captured, inInner)
+        end
+    elseif k == "method_call" then
+        scanExprForCaptures(expr.object, outerScopes, innerScopes, captured, inInner)
+        for i = 1, #expr.args do
+            scanExprForCaptures(expr.args[i], outerScopes, innerScopes, captured, inInner)
+        end
+    elseif k == "table" then
+        for i = 1, #expr.entries do
+            local e = expr.entries[i]
+            if e.computed != nil then
+                scanExprForCaptures(e.computed, outerScopes, innerScopes, captured, inInner)
+            end
+            scanExprForCaptures(e.value, outerScopes, innerScopes, captured, inInner)
+        end
+    elseif k == "function" then
+        local nextInner = innerScopes
+        if not inInner then
+            nextInner = {}
+        end
+        nextInner[#nextInner + 1] = {}
+        for i = 1, #expr.params do
+            scanAddDecl(nextInner, expr.params[i])
+        end
+        scanStmtsForCaptures(expr.body, outerScopes, nextInner, captured, true)
+        nextInner[#nextInner] = nil
+    end
+end
+
+scanStmtsForCaptures = function(stmts: any, outerScopes: any, innerScopes: any, captured: any, inInner: boolean)
+    local active = outerScopes
+    if inInner then
+        active = innerScopes
+    end
+    active[#active + 1] = {}
+    for i = 1, #stmts do
+        local s = stmts[i]
+        local k = s.kind
+        if k == "var_decl" then
+            for j = 1, #s.values do
+                scanExprForCaptures(s.values[j], outerScopes, innerScopes, captured, inInner)
+            end
+            if not s.is_global then
+                for j = 1, #s.names do
+                    scanAddDecl(active, s.names[j])
+                end
+            end
+        elseif k == "func_decl" then
+            if s.is_local or not s.is_global then
+                scanAddDecl(active, s.name)
+            end
+            scanExprForCaptures(s.func, outerScopes, innerScopes, captured, inInner)
+        elseif k == "assign" then
+            for j = 1, #s.targets do
+                scanExprForCaptures(s.targets[j], outerScopes, innerScopes, captured, inInner)
+            end
+            for j = 1, #s.values do
+                scanExprForCaptures(s.values[j], outerScopes, innerScopes, captured, inInner)
+            end
+        elseif k == "expr_stmt" then
+            scanExprForCaptures(s.expr, outerScopes, innerScopes, captured, inInner)
+        elseif k == "if" then
+            scanExprForCaptures(s.cond, outerScopes, innerScopes, captured, inInner)
+            scanStmtsForCaptures(s.then_body, outerScopes, innerScopes, captured, inInner)
+            for j = 1, #s.elseifs do
+                scanExprForCaptures(s.elseifs[j].cond, outerScopes, innerScopes, captured, inInner)
+                scanStmtsForCaptures(s.elseifs[j].body, outerScopes, innerScopes, captured, inInner)
+            end
+            if s.else_body != nil then
+                scanStmtsForCaptures(s.else_body, outerScopes, innerScopes, captured, inInner)
+            end
+        elseif k == "while" then
+            scanExprForCaptures(s.cond, outerScopes, innerScopes, captured, inInner)
+            scanStmtsForCaptures(s.body, outerScopes, innerScopes, captured, inInner)
+        elseif k == "repeat" then
+            scanStmtsForCaptures(s.body, outerScopes, innerScopes, captured, inInner)
+            scanExprForCaptures(s.cond, outerScopes, innerScopes, captured, inInner)
+        elseif k == "do_block" then
+            scanStmtsForCaptures(s.body, outerScopes, innerScopes, captured, inInner)
+        elseif k == "num_for" then
+            scanExprForCaptures(s.init, outerScopes, innerScopes, captured, inInner)
+            scanExprForCaptures(s.limit, outerScopes, innerScopes, captured, inInner)
+            if s.step != nil then
+                scanExprForCaptures(s.step, outerScopes, innerScopes, captured, inInner)
+            end
+            active[#active + 1] = {}
+            scanAddDecl(active, s.var)
+            scanStmtsForCaptures(s.body, outerScopes, innerScopes, captured, inInner)
+            active[#active] = nil
+        elseif k == "gen_for" then
+            scanExprForCaptures(s.iter, outerScopes, innerScopes, captured, inInner)
+            active[#active + 1] = {}
+            for j = 1, #s.vars do
+                scanAddDecl(active, s.vars[j])
+            end
+            scanStmtsForCaptures(s.body, outerScopes, innerScopes, captured, inInner)
+            active[#active] = nil
+        elseif k == "return" then
+            for j = 1, #s.values do
+                scanExprForCaptures(s.values[j], outerScopes, innerScopes, captured, inInner)
+            end
+        end
+    end
+    active[#active] = nil
+end
+
+local function findCapturedNames(params: any, body: any)
+    local outerScopes = { {} }
+    for i = 1, #params do
+        scanAddDecl(outerScopes, params[i])
+    end
+    local captured = {}
+    scanStmtsForCaptures(body, outerScopes, {}, captured, false)
+    return captured
+end
+
+local function emitCallRaw(fn: any, calleeReg: string, argvPtr: string, argcStr: string): string
+    local lblDir = newLabel(fn, "call_dir")
+    local lblDyn = newLabel(fn, "call_dyn")
+    local lblPrt = newLabel(fn, "call_prt")
+    local lblExt = newLabel(fn, "call_ext")
+    local lblJoin = newLabel(fn, "call_join")
+
+    local tag = newTmp(fn)
+    emitLine(fn, "  " .. tag .. " = extractvalue %NykVal " .. calleeReg .. ", 0")
+    local isFn = newTmp(fn)
+    emitLine(fn, "  " .. isFn .. " = icmp eq i8 " .. tag .. ", 6")
+    emitLine(fn, "  br i1 " .. isFn .. ", label %" .. lblDir .. ", label %" .. lblDyn)
+
+    startBlock(fn, lblDir)
+    local rawPtr = newTmp(fn)
+    emitLine(fn, "  " .. rawPtr .. " = extractvalue %NykVal " .. calleeReg .. ", 1")
+    local env = newTmp(fn)
+    emitLine(fn, "  " .. env .. " = inttoptr i64 " .. rawPtr .. " to ptr")
+    local fnPtr = newTmp(fn)
+    emitLine(fn, "  " .. fnPtr .. " = load ptr, ptr " .. env)
+    local dirN = newTmp(fn)
+    emitLine(fn, string.format("  %s = call i32 %s(ptr %s, ptr %s, i32 %s)", dirN, fnPtr, env, argvPtr, argcStr))
+    emitLine(fn, "  br label %" .. lblJoin)
+
+    startBlock(fn, lblDyn)
+    local isPrt = newTmp(fn)
+    emitLine(fn, "  " .. isPrt .. " = icmp eq i8 " .. tag .. ", 7")
+    emitLine(fn, "  br i1 " .. isPrt .. ", label %" .. lblPrt .. ", label %" .. lblExt)
+
+    startBlock(fn, lblPrt)
+    emitLine(fn, "  call void @__nyk_print_list(ptr " .. argvPtr .. ", i32 " .. argcStr .. ")")
+    emitLine(fn, "  br label %" .. lblJoin)
+
+    startBlock(fn, lblExt)
+    local params = rtParams(fn, { { kind = "val", reg = calleeReg } })
+    local dynN = newTmp(fn)
+    emitLine(fn, string.format("  %s = call i32 @__nyk_call_dyn(%s, i32 %s, ptr %s)", dynN, params, argcStr, argvPtr))
+    emitLine(fn, "  br label %" .. lblJoin)
+
+    startBlock(fn, lblJoin)
+    local merged = newTmp(fn)
+    emitLine(fn, string.format("  %s = phi i32 [ %s, %%%s ], [ 0, %%%s ], [ %s, %%%s ]", merged, dirN, lblDir, lblPrt, dynN, lblExt))
+    return merged
+end
+
+local emitExpr
+local emitMultiExpr
+local emitStmt
+local emitFunctionDef
+
+local function isSpreadExpr(e: any): boolean
+    return e.kind == "call" or e.kind == "method_call" or e.kind == "vararg"
+end
+
+local function emitCopyValues(fn: any, basePtr: string, atIdx: number, srcPtr: string, countReg: string)
+    local lblCopy = newLabel(fn, "copy_do")
+    local lblDone = newLabel(fn, "copy_done")
+    local nz = newTmp(fn)
+    emitLine(fn, "  " .. nz .. " = icmp ne i32 " .. countReg .. ", 0")
+    emitLine(fn, "  br i1 " .. nz .. ", label %" .. lblCopy .. ", label %" .. lblDone)
+
+    startBlock(fn, lblCopy)
+    local dst = newTmp(fn)
+    local endPtr = newTmp(fn)
+    local valSize = newTmp(fn)
+    local countZ = newTmp(fn)
+    local bytes = newTmp(fn)
+    emitLine(fn, string.format("  %s = getelementptr %%NykVal, ptr %s, i64 %d", dst, basePtr, atIdx))
+    emitLine(fn, "  " .. endPtr .. " = getelementptr %NykVal, ptr null, i64 1")
+    emitLine(fn, "  " .. valSize .. " = ptrtoint ptr " .. endPtr .. " to i64")
+    emitLine(fn, "  " .. countZ .. " = zext i32 " .. countReg .. " to i64")
+    emitLine(fn, "  " .. bytes .. " = mul i64 " .. countZ .. ", " .. valSize)
+    emitLine(fn, string.format("  call void @llvm.memmove.p0.p0.i64(ptr %s, ptr %s, i64 %s, i1 false)", dst, srcPtr, bytes))
+    emitLine(fn, "  br label %" .. lblDone)
+
+    startBlock(fn, lblDone)
+end
+
+local emitCallNode
+
+local function evalSpreadSource(fn: any, e: any)
+    if e.kind == "vararg" then
+        return { in_args = true, count = "%va_n" }
+    end
+    local count = emitCallNode(fn, e)
+    return { in_args = false, count = count }
+end
+
+local function spreadPtr(fn: any, sp: any): string
+    if sp.in_args then
+        return "%va_base"
+    end
+    return rtCallPtr(fn, "__nyk_ret_buf", { { kind = "i32", val = 0 } })
+end
+
+emitCallNode = function(fn: any, expr: any): string
+    local calleeReg = nil
+    local argRegs = {}
+    if expr.kind == "method_call" then
+        local objReg = emitExpr(fn, expr.object)
+        local mp = emitStrPtr(fn, expr.method)
+        local keyReg = newTmp(fn)
+        emitLine(fn, "  " .. keyReg .. " = call %NykVal @__nyk_mk_str(ptr " .. mp .. ")")
+        calleeReg = rtCall(fn, "__nyk_table_get", {
+            { kind = "val", reg = objReg },
+            { kind = "val", reg = keyReg },
+        })
+        argRegs[#argRegs + 1] = objReg
+    else
+        calleeReg = emitExpr(fn, expr.callee)
+    end
+    local nargs = #expr.args
+    if nargs > 0 and isSpreadExpr(expr.args[nargs]) then
+        for i = 1, nargs - 1 do
+            argRegs[#argRegs + 1] = emitExpr(fn, expr.args[i])
+        end
+        local sp = evalSpreadSource(fn, expr.args[nargs])
+        local srcPtr = spreadPtr(fn, sp)
+        local savedSp = newTmp(fn)
+        local total = newTmp(fn)
+        local totalZ = newTmp(fn)
+        local argv = newTmp(fn)
+        emitLine(fn, "  " .. savedSp .. " = call ptr @llvm.stacksave.p0()")
+        emitLine(fn, string.format("  %s = add i32 %d, %s", total, #argRegs, sp.count))
+        emitLine(fn, "  " .. totalZ .. " = zext i32 " .. total .. " to i64")
+        emitLine(fn, "  " .. argv .. " = alloca %NykVal, i64 " .. totalZ)
+        storeValues(fn, argv, argRegs)
+        emitCopyValues(fn, argv, #argRegs, srcPtr, sp.count)
+        local retN = emitCallRaw(fn, calleeReg, argv, total)
+        emitLine(fn, "  call void @llvm.stackrestore.p0(ptr " .. savedSp .. ")")
+        return retN
+    end
+    for i = 1, nargs do
+        argRegs[#argRegs + 1] = emitExpr(fn, expr.args[i])
+    end
+    local argv = emitArgv(fn, argRegs)
+    return emitCallRaw(fn, calleeReg, argv, tostring(#argRegs))
+end
+
+local function readResults(fn: any, countReg: string, want: number)
+    local out = {}
+    if want == 0 then
+        return out
+    end
+    local area = rtCallPtr(fn, "__nyk_ret_buf", { { kind = "i32", val = 0 } })
+    for i = 0, want - 1 do
+        out[#out + 1] = listGet(fn, area, countReg, i)
+    end
+    return out
+end
+
+emitMultiExpr = function(fn: any, exprs: any, want: number)
+    local out = {}
+    local n = #exprs
+    for i = 1, n do
+        local e = exprs[i]
+        if i == n and (e.kind == "call" or e.kind == "method_call") and #out < want then
+            local retN = emitCallNode(fn, e)
+            local got = readResults(fn, retN, want - #out)
+            for j = 1, #got do
+                out[#out + 1] = got[j]
+            end
+        elseif i == n and e.kind == "vararg" and #out < want then
+            local need = want - #out
+            for j = 0, need - 1 do
+                out[#out + 1] = listGet(fn, "%va_base", "%va_n", j)
+            end
+        else
+            local v = emitExpr(fn, e)
+            if #out < want then
+                out[#out + 1] = v
+            end
+        end
+    end
+    while #out < want do
+        local nilReg = newTmp(fn)
+        emitLine(fn, "  " .. nilReg .. " = call %NykVal @__nyk_mk_nil()")
+        out[#out + 1] = nilReg
+    end
+    return out
+end
+
+local function formatFloatIR(v: number): string
+    if v != v then
+        return "0x7FF8000000000000"
+    end
+    if v == 1 / 0 then
+        return "0x7FF0000000000000"
+    end
+    if v == -1 / 0 then
+        return "0xFFF0000000000000"
+    end
+    return string.format("%.17e", v)
+end
+
+emitExpr = function(fn: any, expr: any): string
+    local k = expr.kind
+    if k == "nil" then
+        local r = newTmp(fn)
+        emitLine(fn, "  " .. r .. " = call %NykVal @__nyk_mk_nil()")
+        return r
+    elseif k == "bool" then
+        local r = newTmp(fn)
+        local b = "false"
+        if expr.value then b = "true" end
+        emitLine(fn, "  " .. r .. " = call %NykVal @__nyk_mk_bool(i1 " .. b .. ")")
+        return r
+    elseif k == "int" then
+        local r = newTmp(fn)
+        emitLine(fn, "  " .. r .. " = call %NykVal @__nyk_mk_int(i64 " .. tostring(expr.value) .. ")")
+        return r
+    elseif k == "float" then
+        local r = newTmp(fn)
+        emitLine(fn, "  " .. r .. " = call %NykVal @__nyk_mk_float(double " .. formatFloatIR(expr.value) .. ")")
+        return r
+    elseif k == "string" then
+        local sp = emitStrPtr(fn, expr.value)
+        local r = newTmp(fn)
+        emitLine(fn, "  " .. r .. " = call %NykVal @__nyk_mk_str(ptr " .. sp .. ")")
+        return r
+    elseif k == "vararg" then
+        return listGet(fn, "%va_base", "%va_n", 0)
+    elseif k == "paren" then
+        return emitExpr(fn, expr.expr)
+    elseif k == "var" then
+        local res = resolveVar(fn, expr.name)
+        if res.kind == "local" then
+            return loadSlot(fn, res.slot)
+        elseif res.kind == "upval" then
+            return rtCall(fn, "__nyk_upval_get", {
+                { kind = "ptr", reg = "%env" },
+                { kind = "i32", val = res.index },
+            })
+        else
+            return loadGlobal(fn, res.name)
+        end
+    elseif k == "unary" then
+        local src = emitExpr(fn, expr.expr)
+        if expr.op == "#" then
+            return rtCall(fn, "__nyk_len", { { kind = "val", reg = src } })
+        end
+        local helper = "__nyk_neg"
+        if expr.op == "not" then
+            helper = "__nyk_not"
+        elseif expr.op == "~" then
+            helper = "__nyk_bitnot"
+        end
+        local r = newTmp(fn)
+        emitLine(fn, "  " .. r .. " = call %NykVal @" .. helper .. "(%NykVal " .. src .. ")")
+        return r
+    elseif k == "binary" then
+        local op = expr.op
+        if op == "and" or op == "or" or op == "??" then
+            local lhs = emitExpr(fn, expr.left)
+            local lhsBlock = fn.curBlock
+            local lblRhs = newLabel(fn, "sc_rhs")
+            local lblJoin = newLabel(fn, "sc_join")
+            local cond = newTmp(fn)
+            if op == "??" then
+                local tag = newTmp(fn)
+                emitLine(fn, "  " .. tag .. " = extractvalue %NykVal " .. lhs .. ", 0")
+                emitLine(fn, "  " .. cond .. " = icmp ne i8 " .. tag .. ", 0")
+                emitLine(fn, "  br i1 " .. cond .. ", label %" .. lblJoin .. ", label %" .. lblRhs)
+            elseif op == "and" then
+                emitLine(fn, "  " .. cond .. " = call i1 @__nyk_truthy(%NykVal " .. lhs .. ")")
+                emitLine(fn, "  br i1 " .. cond .. ", label %" .. lblRhs .. ", label %" .. lblJoin)
+            else
+                emitLine(fn, "  " .. cond .. " = call i1 @__nyk_truthy(%NykVal " .. lhs .. ")")
+                emitLine(fn, "  br i1 " .. cond .. ", label %" .. lblJoin .. ", label %" .. lblRhs)
+            end
+            startBlock(fn, lblRhs)
+            local rhs = emitExpr(fn, expr.right)
+            local rhsBlock = fn.curBlock
+            emitLine(fn, "  br label %" .. lblJoin)
+            startBlock(fn, lblJoin)
+            local res = newTmp(fn)
+            emitLine(fn, string.format("  %s = phi %%NykVal [ %s, %%%s ], [ %s, %%%s ]", res, lhs, lhsBlock, rhs, rhsBlock))
+            return res
+        end
+        local l = emitExpr(fn, expr.left)
+        local r = emitExpr(fn, expr.right)
+        if op == ".." then
+            return rtCall(fn, "__nyk_concat", {
+                { kind = "val", reg = l },
+                { kind = "val", reg = r },
+            })
+        end
+        local helper = BINOP_HELPERS[op]
+        local res = newTmp(fn)
+        emitLine(fn, string.format("  %s = call %%NykVal @%s(%%NykVal %s, %%NykVal %s)", res, helper, l, r))
+        return res
+    elseif k == "table" then
+        local arrCount = 0
+        local mapCount = 0
+        for i = 1, #expr.entries do
+            local e = expr.entries[i]
+            if e.key != nil or e.computed != nil then
+                mapCount = mapCount + 1
+            else
+                arrCount = arrCount + 1
+            end
+        end
+        local tbl = rtCall(fn, "__nyk_table_new", {
+            { kind = "i32", val = arrCount },
+            { kind = "i32", val = mapCount },
+        })
+        for i = 1, #expr.entries do
+            local e = expr.entries[i]
+            if e.key != nil then
+                local kp = emitStrPtr(fn, e.key)
+                local kReg = newTmp(fn)
+                emitLine(fn, "  " .. kReg .. " = call %NykVal @__nyk_mk_str(ptr " .. kp .. ")")
+                local vReg = emitExpr(fn, e.value)
+                rtCallVoid(fn, "__nyk_table_set", {
+                    { kind = "val", reg = tbl },
+                    { kind = "val", reg = kReg },
+                    { kind = "val", reg = vReg },
+                })
+            elseif e.computed != nil then
+                local kReg = emitExpr(fn, e.computed)
+                local vReg = emitExpr(fn, e.value)
+                rtCallVoid(fn, "__nyk_table_set", {
+                    { kind = "val", reg = tbl },
+                    { kind = "val", reg = kReg },
+                    { kind = "val", reg = vReg },
+                })
+            elseif i == #expr.entries and isSpreadExpr(e.value) then
+                local sp = evalSpreadSource(fn, e.value)
+                local srcPtr = spreadPtr(fn, sp)
+                emitLine(fn, string.format("  call void @__nyk_append_list(%%NykVal %s, ptr %s, i32 %s)", tbl, srcPtr, sp.count))
+            else
+                local vReg = emitExpr(fn, e.value)
+                rtCallVoid(fn, "__nyk_table_append", {
+                    { kind = "val", reg = tbl },
+                    { kind = "val", reg = vReg },
+                })
+            end
+        end
+        return tbl
+    elseif k == "member" then
+        local obj = emitExpr(fn, expr.object)
+        local fp = emitStrPtr(fn, expr.field)
+        local keyReg = newTmp(fn)
+        emitLine(fn, "  " .. keyReg .. " = call %NykVal @__nyk_mk_str(ptr " .. fp .. ")")
+        return rtCall(fn, "__nyk_table_get", {
+            { kind = "val", reg = obj },
+            { kind = "val", reg = keyReg },
+        })
+    elseif k == "index" then
+        local obj = emitExpr(fn, expr.object)
+        local idx = emitExpr(fn, expr.index)
+        return rtCall(fn, "__nyk_table_get", {
+            { kind = "val", reg = obj },
+            { kind = "val", reg = idx },
+        })
+    elseif k == "call" or k == "method_call" then
+        local retN = emitCallNode(fn, expr)
+        local got = readResults(fn, retN, 1)
+        return got[1]
+    elseif k == "function" then
+        local sym, upvalues = emitFunctionDef(fn.mod, fn, expr)
+        if #upvalues == 0 then
+            local r = newTmp(fn)
+            emitLine(fn, "  " .. r .. " = call %NykVal @__nyk_mk_fn(ptr @" .. sym .. ".closure)")
+            return r
+        end
+        local ty = "[" .. tostring(#upvalues) .. " x ptr]"
+        local caps = entryAlloca(fn, ty)
+        for i = 1, #upvalues do
+            local uv = upvalues[i]
+            local cell = newTmp(fn)
+            if uv.is_local then
+                emitLine(fn, "  " .. cell .. " = load ptr, ptr " .. uv.parent_slot.cell_reg)
+            else
+                emitLine(fn, string.format("  %s = call ptr @__nyk_upval_cell(ptr %%env, i32 %d)", cell, uv.parent_upval))
+            end
+            local at = newTmp(fn)
+            emitLine(fn, string.format("  %s = getelementptr inbounds %s, ptr %s, i64 0, i64 %d", at, ty, caps, i - 1))
+            emitLine(fn, "  store ptr " .. cell .. ", ptr " .. at)
+        end
+        return rtCall(fn, "__nyk_closure", {
+            { kind = "ptr", reg = "@" .. sym },
+            { kind = "i32", val = #upvalues },
+            { kind = "ptr", reg = caps },
+        })
+    end
+    local r = newTmp(fn)
+    emitLine(fn, "  " .. r .. " = call %NykVal @__nyk_mk_nil()")
+    return r
+end
+
+local function emitBlock(fn: any, stmts: any)
+    fn.scopes[#fn.scopes + 1] = {}
+    for i = 1, #stmts do
+        if fn.terminated then
+            break
+        end
+        emitStmt(fn, stmts[i])
+    end
+    fn.scopes[#fn.scopes] = nil
+end
+
+emitStmt = function(fn: any, stmt: any)
+    local k = stmt.kind
+    if k == "var_decl" then
+        local vals = emitMultiExpr(fn, stmt.values, #stmt.names)
+        for i = 1, #stmt.names do
+            local name = stmt.names[i]
+            if stmt.is_global then
+                storeGlobal(fn, name, vals[i])
+            else
+                local slot = declareLocal(fn, name, fn.captured[name] == true)
+                storeSlot(fn, slot, vals[i])
+            end
+        end
+    elseif k == "func_decl" then
+        if stmt.is_global then
+            local fVal = emitExpr(fn, stmt.func)
+            storeGlobal(fn, stmt.name, fVal)
+        else
+            local slot = declareLocal(fn, stmt.name, fn.captured[stmt.name] == true)
+            local fVal = emitExpr(fn, stmt.func)
+            storeSlot(fn, slot, fVal)
+        end
+    elseif k == "assign" then
+        -- Pre-evaluate target objects/indices left-to-right before RHS values.
+        local prep = {}
+        for i = 1, #stmt.targets do
+            local t = stmt.targets[i]
+            if t.kind == "var" then
+                prep[i] = { kind = "var", res = resolveVar(fn, t.name) }
+            elseif t.kind == "member" then
+                local obj = emitExpr(fn, t.object)
+                local fp = emitStrPtr(fn, t.field)
+                local keyReg = newTmp(fn)
+                emitLine(fn, "  " .. keyReg .. " = call %NykVal @__nyk_mk_str(ptr " .. fp .. ")")
+                prep[i] = { kind = "table", obj = obj, key = keyReg }
+            elseif t.kind == "index" then
+                local obj = emitExpr(fn, t.object)
+                local idx = emitExpr(fn, t.index)
+                prep[i] = { kind = "table", obj = obj, key = idx }
+            end
+        end
+        local vals = emitMultiExpr(fn, stmt.values, #stmt.targets)
+        for i = 1, #prep do
+            local p = prep[i]
+            local v = vals[i]
+            if p.kind == "var" then
+                if p.res.kind == "local" then
+                    storeSlot(fn, p.res.slot, v)
+                elseif p.res.kind == "upval" then
+                    rtCallVoid(fn, "__nyk_upval_set", {
+                        { kind = "ptr", reg = "%env" },
+                        { kind = "i32", val = p.res.index },
+                        { kind = "val", reg = v },
+                    })
+                else
+                    storeGlobal(fn, p.res.name, v)
+                end
+            else
+                rtCallVoid(fn, "__nyk_table_set", {
+                    { kind = "val", reg = p.obj },
+                    { kind = "val", reg = p.key },
+                    { kind = "val", reg = v },
+                })
+            end
+        end
+    elseif k == "expr_stmt" then
+        emitExpr(fn, stmt.expr)
+    elseif k == "do_block" then
+        emitBlock(fn, stmt.body)
+    elseif k == "if" then
+        local lblEnd = newLabel(fn, "if_end")
+        local hasElse = stmt.else_body != nil
+        local lblThen = newLabel(fn, "if_then")
+        local lblNext = lblEnd
+        if #stmt.elseifs > 0 or hasElse then
+            lblNext = newLabel(fn, "if_next")
+        end
+
+        local c = emitExpr(fn, stmt.cond)
+        local t = newTmp(fn)
+        emitLine(fn, "  " .. t .. " = call i1 @__nyk_truthy(%NykVal " .. c .. ")")
+        emitLine(fn, "  br i1 " .. t .. ", label %" .. lblThen .. ", label %" .. lblNext)
+
+        startBlock(fn, lblThen)
+        emitBlock(fn, stmt.then_body)
+        if not fn.terminated then
+            emitLine(fn, "  br label %" .. lblEnd)
+        end
+
+        local curNext = lblNext
+        for i = 1, #stmt.elseifs do
+            local ef = stmt.elseifs[i]
+            startBlock(fn, curNext)
+            local efThen = newLabel(fn, "elif_then")
+            local efNext = lblEnd
+            if i < #stmt.elseifs or hasElse then
+                efNext = newLabel(fn, "elif_next")
+            end
+            local ec = emitExpr(fn, ef.cond)
+            local et = newTmp(fn)
+            emitLine(fn, "  " .. et .. " = call i1 @__nyk_truthy(%NykVal " .. ec .. ")")
+            emitLine(fn, "  br i1 " .. et .. ", label %" .. efThen .. ", label %" .. efNext)
+            startBlock(fn, efThen)
+            emitBlock(fn, ef.body)
+            if not fn.terminated then
+                emitLine(fn, "  br label %" .. lblEnd)
+            end
+            curNext = efNext
+        end
+
+        if hasElse then
+            startBlock(fn, curNext)
+            emitBlock(fn, stmt.else_body)
+            if not fn.terminated then
+                emitLine(fn, "  br label %" .. lblEnd)
+            end
+        end
+
+        startBlock(fn, lblEnd)
+    elseif k == "while" then
+        local lblCond = newLabel(fn, "while_cond")
+        local lblBody = newLabel(fn, "while_body")
+        local lblExit = newLabel(fn, "while_exit")
+        emitLine(fn, "  br label %" .. lblCond)
+
+        startBlock(fn, lblCond)
+        local c = emitExpr(fn, stmt.cond)
+        local t = newTmp(fn)
+        emitLine(fn, "  " .. t .. " = call i1 @__nyk_truthy(%NykVal " .. c .. ")")
+        emitLine(fn, "  br i1 " .. t .. ", label %" .. lblBody .. ", label %" .. lblExit)
+
+        startBlock(fn, lblBody)
+        fn.loops[#fn.loops + 1] = { break_lbl = lblExit, cont_lbl = lblCond }
+        emitBlock(fn, stmt.body)
+        fn.loops[#fn.loops] = nil
+        if not fn.terminated then
+            emitLine(fn, "  br label %" .. lblCond)
+        end
+
+        startBlock(fn, lblExit)
+    elseif k == "repeat" then
+        local lblBody = newLabel(fn, "rep_body")
+        local lblCond = newLabel(fn, "rep_cond")
+        local lblExit = newLabel(fn, "rep_exit")
+        emitLine(fn, "  br label %" .. lblBody)
+
+        startBlock(fn, lblBody)
+        fn.loops[#fn.loops + 1] = { break_lbl = lblExit, cont_lbl = lblCond }
+        fn.scopes[#fn.scopes + 1] = {}
+        for i = 1, #stmt.body do
+            if fn.terminated then break end
+            emitStmt(fn, stmt.body[i])
+        end
+        fn.loops[#fn.loops] = nil
+        if not fn.terminated then
+            emitLine(fn, "  br label %" .. lblCond)
+        end
+
+        startBlock(fn, lblCond)
+        local c = emitExpr(fn, stmt.cond)
+        fn.scopes[#fn.scopes] = nil
+        local t = newTmp(fn)
+        emitLine(fn, "  " .. t .. " = call i1 @__nyk_truthy(%NykVal " .. c .. ")")
+        emitLine(fn, "  br i1 " .. t .. ", label %" .. lblExit .. ", label %" .. lblBody)
+
+        startBlock(fn, lblExit)
+    elseif k == "num_for" then
+        local initVal = emitExpr(fn, stmt.init)
+        local limVal = emitExpr(fn, stmt.limit)
+        local stepVal = nil
+        if stmt.step != nil then
+            stepVal = emitExpr(fn, stmt.step)
+        else
+            stepVal = newTmp(fn)
+            emitLine(fn, "  " .. stepVal .. " = call %NykVal @__nyk_mk_int(i64 1)")
+        end
+        emitLine(fn, "  call void @__nyk_for_check_step(%NykVal " .. stepVal .. ")")
+
+        local baseSlot = entryAlloca(fn, "%NykVal")
+        local limSlot = entryAlloca(fn, "%NykVal")
+        local stepSlot = entryAlloca(fn, "%NykVal")
+        local firstSlot = entryAlloca(fn, "i1")
+        emitLine(fn, "  store %NykVal " .. initVal .. ", ptr " .. baseSlot)
+        emitLine(fn, "  store %NykVal " .. limVal .. ", ptr " .. limSlot)
+        emitLine(fn, "  store %NykVal " .. stepVal .. ", ptr " .. stepSlot)
+        emitLine(fn, "  store i1 true, ptr " .. firstSlot)
+
+        local lblTest = newLabel(fn, "for_test")
+        local lblFirst = newLabel(fn, "for_first")
+        local lblFirstInt = newLabel(fn, "for_fint")
+        local lblFirstFlt = newLabel(fn, "for_fflt")
+        local lblStep = newLabel(fn, "for_step")
+        local lblStepInt = newLabel(fn, "for_sint")
+        local lblStepFlt = newLabel(fn, "for_sflt")
+        local lblCmp = newLabel(fn, "for_cmp")
+        local lblBody = newLabel(fn, "for_body")
+        local lblExit = newLabel(fn, "for_exit")
+
+        fn.scopes[#fn.scopes + 1] = {}
+        local loopVar = declareLocal(fn, stmt.var, fn.captured[stmt.var] == true)
+        emitLine(fn, "  br label %" .. lblTest)
+
+        startBlock(fn, lblTest)
+        local b = newTmp(fn)
+        local lim = newTmp(fn)
+        local stp = newTmp(fn)
+        local isFirst = newTmp(fn)
+        emitLine(fn, "  " .. b .. " = load %NykVal, ptr " .. baseSlot)
+        emitLine(fn, "  " .. lim .. " = load %NykVal, ptr " .. limSlot)
+        emitLine(fn, "  " .. stp .. " = load %NykVal, ptr " .. stepSlot)
+        emitLine(fn, "  " .. isFirst .. " = load i1, ptr " .. firstSlot)
+        emitLine(fn, "  store i1 false, ptr " .. firstSlot)
+
+        local bTag = newTmp(fn)
+        local sTag = newTmp(fn)
+        local bInt = newTmp(fn)
+        local sInt = newTmp(fn)
+        local bothInt = newTmp(fn)
+        emitLine(fn, "  " .. bTag .. " = extractvalue %NykVal " .. b .. ", 0")
+        emitLine(fn, "  " .. sTag .. " = extractvalue %NykVal " .. stp .. ", 0")
+        emitLine(fn, "  " .. bInt .. " = icmp eq i8 " .. bTag .. ", 2")
+        emitLine(fn, "  " .. sInt .. " = icmp eq i8 " .. sTag .. ", 2")
+        emitLine(fn, "  " .. bothInt .. " = and i1 " .. bInt .. ", " .. sInt)
+        emitLine(fn, "  br i1 " .. isFirst .. ", label %" .. lblFirst .. ", label %" .. lblStep)
+
+        startBlock(fn, lblFirst)
+        emitLine(fn, "  br i1 " .. bothInt .. ", label %" .. lblFirstInt .. ", label %" .. lblFirstFlt)
+
+        startBlock(fn, lblFirstInt)
+        emitLine(fn, "  br label %" .. lblCmp)
+
+        startBlock(fn, lblFirstFlt)
+        local fb = newTmp(fn)
+        local fs = newTmp(fn)
+        local sNan = newTmp(fn)
+        local ffirstRaw = newTmp(fn)
+        local ffirst = newTmp(fn)
+        emitLine(fn, "  " .. fb .. " = call double @__nyk_as_f64(%NykVal " .. b .. ")")
+        emitLine(fn, "  " .. fs .. " = call double @__nyk_as_f64(%NykVal " .. stp .. ")")
+        emitLine(fn, "  " .. sNan .. " = fcmp uno double " .. fs .. ", 0.0")
+        emitLine(fn, "  " .. ffirstRaw .. " = select i1 " .. sNan .. ", double " .. fs .. ", double " .. fb)
+        emitLine(fn, "  " .. ffirst .. " = call %NykVal @__nyk_mk_float(double " .. ffirstRaw .. ")")
+        emitLine(fn, "  br label %" .. lblCmp)
+
+        startBlock(fn, lblStep)
+        emitLine(fn, "  br i1 " .. bothInt .. ", label %" .. lblStepInt .. ", label %" .. lblStepFlt)
+
+        startBlock(fn, lblStepInt)
+        local bRaw = newTmp(fn)
+        local sRaw = newTmp(fn)
+        local sadd = newTmp(fn)
+        local sum = newTmp(fn)
+        local ov = newTmp(fn)
+        local sintNext = newTmp(fn)
+        emitLine(fn, "  " .. bRaw .. " = extractvalue %NykVal " .. b .. ", 1")
+        emitLine(fn, "  " .. sRaw .. " = extractvalue %NykVal " .. stp .. ", 1")
+        emitLine(fn, "  " .. sadd .. " = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 " .. bRaw .. ", i64 " .. sRaw .. ")")
+        emitLine(fn, "  " .. sum .. " = extractvalue { i64, i1 } " .. sadd .. ", 0")
+        emitLine(fn, "  " .. ov .. " = extractvalue { i64, i1 } " .. sadd .. ", 1")
+        emitLine(fn, "  " .. sintNext .. " = call %NykVal @__nyk_mk_int(i64 " .. sum .. ")")
+        emitLine(fn, "  br i1 " .. ov .. ", label %" .. lblExit .. ", label %" .. lblCmp)
+
+        startBlock(fn, lblStepFlt)
+        local sfltNext = newTmp(fn)
+        emitLine(fn, "  " .. sfltNext .. " = call %NykVal @__nyk_add(%NykVal " .. b .. ", %NykVal " .. stp .. ")")
+        emitLine(fn, "  br label %" .. lblCmp)
+
+        startBlock(fn, lblCmp)
+        local nextVal = newTmp(fn)
+        emitLine(fn, string.format(
+            "  %s = phi %%NykVal [ %s, %%%s ], [ %s, %%%s ], [ %s, %%%s ], [ %s, %%%s ]",
+            nextVal, b, lblFirstInt, ffirst, lblFirstFlt, sintNext, lblStepInt, sfltNext, lblStepFlt
+        ))
+        emitLine(fn, "  store %NykVal " .. nextVal .. ", ptr " .. baseSlot)
+        storeSlot(fn, loopVar, nextVal)
+
+        local zero = newTmp(fn)
+        local isNegV = newTmp(fn)
+        local isNeg = newTmp(fn)
+        local posCmp = newTmp(fn)
+        local negCmp = newTmp(fn)
+        local condV = newTmp(fn)
+        local cond = newTmp(fn)
+        emitLine(fn, "  " .. zero .. " = call %NykVal @__nyk_mk_int(i64 0)")
+        emitLine(fn, "  " .. isNegV .. " = call %NykVal @__nyk_lt(%NykVal " .. stp .. ", %NykVal " .. zero .. ")")
+        emitLine(fn, "  " .. isNeg .. " = call i1 @__nyk_truthy(%NykVal " .. isNegV .. ")")
+        emitLine(fn, "  " .. posCmp .. " = call %NykVal @__nyk_le(%NykVal " .. nextVal .. ", %NykVal " .. lim .. ")")
+        emitLine(fn, "  " .. negCmp .. " = call %NykVal @__nyk_ge(%NykVal " .. nextVal .. ", %NykVal " .. lim .. ")")
+        emitLine(fn, "  " .. condV .. " = select i1 " .. isNeg .. ", %NykVal " .. negCmp .. ", %NykVal " .. posCmp)
+        emitLine(fn, "  " .. cond .. " = call i1 @__nyk_truthy(%NykVal " .. condV .. ")")
+        emitLine(fn, "  br i1 " .. cond .. ", label %" .. lblBody .. ", label %" .. lblExit)
+
+        startBlock(fn, lblBody)
+        fn.loops[#fn.loops + 1] = { break_lbl = lblExit, cont_lbl = lblTest }
+        emitBlock(fn, stmt.body)
+        fn.loops[#fn.loops] = nil
+        if not fn.terminated then
+            if loopVar.boxed then
+                local curV = loadSlot(fn, loopVar)
+                local fresh = newCell(fn, curV)
+                emitLine(fn, "  store ptr " .. fresh .. ", ptr " .. loopVar.cell_reg)
+            end
+            emitLine(fn, "  br label %" .. lblTest)
+        end
+        fn.scopes[#fn.scopes] = nil
+
+        startBlock(fn, lblExit)
+    elseif k == "gen_for" then
+        local triple = emitMultiExpr(fn, { stmt.iter }, 3)
+        local baseSlot = entryAlloca(fn, "%NykVal")
+        local stateSlot = entryAlloca(fn, "%NykVal")
+        local ctrlSlot = entryAlloca(fn, "%NykVal")
+        emitLine(fn, "  store %NykVal " .. triple[1] .. ", ptr " .. baseSlot)
+        emitLine(fn, "  store %NykVal " .. triple[2] .. ", ptr " .. stateSlot)
+        emitLine(fn, "  store %NykVal " .. triple[3] .. ", ptr " .. ctrlSlot)
+
+        local lblStep = newLabel(fn, "tfor_step")
+        local lblFn = newLabel(fn, "tfor_fn")
+        local lblRt = newLabel(fn, "tfor_rt")
+        local lblJoin = newLabel(fn, "tfor_join")
+        local lblBody = newLabel(fn, "tfor_body")
+        local lblExit = newLabel(fn, "tfor_exit")
+
+        fn.scopes[#fn.scopes + 1] = {}
+        local varSlots = {}
+        for i = 1, #stmt.vars do
+            varSlots[i] = declareLocal(fn, stmt.vars[i], fn.captured[stmt.vars[i]] == true)
+        end
+        emitLine(fn, "  br label %" .. lblStep)
+
+        startBlock(fn, lblStep)
+        local iterFn = newTmp(fn)
+        local tag = newTmp(fn)
+        local isFn = newTmp(fn)
+        emitLine(fn, "  " .. iterFn .. " = load %NykVal, ptr " .. baseSlot)
+        emitLine(fn, "  " .. tag .. " = extractvalue %NykVal " .. iterFn .. ", 0")
+        emitLine(fn, "  " .. isFn .. " = icmp eq i8 " .. tag .. ", 6")
+        emitLine(fn, "  br i1 " .. isFn .. ", label %" .. lblFn .. ", label %" .. lblRt)
+
+        startBlock(fn, lblFn)
+        local st = newTmp(fn)
+        local ct = newTmp(fn)
+        emitLine(fn, "  " .. st .. " = load %NykVal, ptr " .. stateSlot)
+        emitLine(fn, "  " .. ct .. " = load %NykVal, ptr " .. ctrlSlot)
+        local argv = emitArgv(fn, { st, ct })
+        local rawPtr = newTmp(fn)
+        local env = newTmp(fn)
+        local fnPtr = newTmp(fn)
+        local fnN = newTmp(fn)
+        emitLine(fn, "  " .. rawPtr .. " = extractvalue %NykVal " .. iterFn .. ", 1")
+        emitLine(fn, "  " .. env .. " = inttoptr i64 " .. rawPtr .. " to ptr")
+        emitLine(fn, "  " .. fnPtr .. " = load ptr, ptr " .. env)
+        emitLine(fn, string.format("  %s = call i32 %s(ptr %s, ptr %s, i32 2)", fnN, fnPtr, env, argv))
+        emitLine(fn, "  br label %" .. lblJoin)
+
+        startBlock(fn, lblRt)
+        local rtN = newTmp(fn)
+        emitLine(fn, string.format("  %s = call i32 @__nyk_tfor_step(ptr %s, ptr %s, ptr %s, i32 %d)", rtN, baseSlot, stateSlot, ctrlSlot, #stmt.vars))
+        emitLine(fn, "  br label %" .. lblJoin)
+
+        startBlock(fn, lblJoin)
+        local n = newTmp(fn)
+        emitLine(fn, string.format("  %s = phi i32 [ %s, %%%s ], [ %s, %%%s ]", n, fnN, lblFn, rtN, lblRt))
+        local want = #stmt.vars
+        if want < 1 then want = 1 end
+        local vals = readResults(fn, n, want)
+        for i = 1, #varSlots do
+            storeSlot(fn, varSlots[i], vals[i])
+        end
+        emitLine(fn, "  store %NykVal " .. vals[1] .. ", ptr " .. ctrlSlot)
+        local ftag = newTmp(fn)
+        local isNil = newTmp(fn)
+        emitLine(fn, "  " .. ftag .. " = extractvalue %NykVal " .. vals[1] .. ", 0")
+        emitLine(fn, "  " .. isNil .. " = icmp eq i8 " .. ftag .. ", 0")
+        emitLine(fn, "  br i1 " .. isNil .. ", label %" .. lblExit .. ", label %" .. lblBody)
+
+        startBlock(fn, lblBody)
+        fn.loops[#fn.loops + 1] = { break_lbl = lblExit, cont_lbl = lblStep }
+        emitBlock(fn, stmt.body)
+        fn.loops[#fn.loops] = nil
+        if not fn.terminated then
+            emitLine(fn, "  br label %" .. lblStep)
+        end
+        fn.scopes[#fn.scopes] = nil
+
+        startBlock(fn, lblExit)
+    elseif k == "return" then
+        local nvals = #stmt.values
+        if nvals == 0 then
+            local area = rtCallPtr(fn, "__nyk_ret_buf", { { kind = "i32", val = 1 } })
+            storeValues(fn, area, { "zeroinitializer" })
+            emitLine(fn, "  ret i32 1")
+            fn.terminated = true
+            return
+        end
+        if isSpreadExpr(stmt.values[nvals]) then
+            local fixed = {}
+            for i = 1, nvals - 1 do
+                fixed[i] = emitExpr(fn, stmt.values[i])
+            end
+            local sp = evalSpreadSource(fn, stmt.values[nvals])
+            local total = newTmp(fn)
+            local area = newTmp(fn)
+            emitLine(fn, string.format("  %s = add i32 %d, %s", total, #fixed, sp.count))
+            emitLine(fn, "  " .. area .. " = call ptr @__nyk_ret_buf(i32 " .. total .. ")")
+            local srcPtr = area
+            if sp.in_args then
+                srcPtr = "%va_base"
+            end
+            emitCopyValues(fn, area, #fixed, srcPtr, sp.count)
+            storeValues(fn, area, fixed)
+            emitLine(fn, "  ret i32 " .. total)
+            fn.terminated = true
+            return
+        end
+        local vals = {}
+        for i = 1, nvals do
+            vals[i] = emitExpr(fn, stmt.values[i])
+        end
+        local area = rtCallPtr(fn, "__nyk_ret_buf", { { kind = "i32", val = #vals } })
+        storeValues(fn, area, vals)
+        emitLine(fn, "  ret i32 " .. tostring(#vals))
+        fn.terminated = true
+    elseif k == "break" then
+        if #fn.loops > 0 then
+            emitLine(fn, "  br label %" .. fn.loops[#fn.loops].break_lbl)
+            fn.terminated = true
+        end
+    elseif k == "continue" then
+        if #fn.loops > 0 then
+            emitLine(fn, "  br label %" .. fn.loops[#fn.loops].cont_lbl)
+            fn.terminated = true
+        end
+    end
+end
+
+emitFunctionDef = function(mod: any, parent: any, fnNode: any, forcedSym: string?)
+    local sym = forcedSym
+    if sym == nil then
+        local id = mod.nextFnId
+        mod.nextFnId = id + 1
+        local base = fnNode.name ?? "anon"
+        local prefix = "nyk_fn"
+        if mod.curModuleIdx > 0 then
+            prefix = "nyk_m" .. tostring(mod.curModuleIdx) .. "_fn"
+        end
+        sym = prefix .. "_" .. tostring(id) .. "_" .. sanitizeIdent(base)
+    end
+
+    local fn = {
+        mod = mod,
+        parent = parent,
+        sym = sym,
+        nextTmp = 0,
+        nextLabel = 0,
+        nextLocal = 0,
+        entryAllocas = {},
+        lines = {},
+        curBlock = "entry",
+        terminated = false,
+        scopes = { {} },
+        allLocals = {},
+        upvalues = {},
+        loops = {},
+        captured = findCapturedNames(fnNode.params, fnNode.body),
+    }
+
+    if fnNode.is_vararg then
+        local np = #fnNode.params
+        emitLine(fn, string.format(
+            "  %%va_more = icmp ugt i32 %%argc, %d\n  %%va_diff = sub i32 %%argc, %d\n  %%va_n = select i1 %%va_more, i32 %%va_diff, i32 0\n  %%va_base = getelementptr %%NykVal, ptr %%args, i64 %d",
+            np, np, np
+        ))
+    end
+
+    -- Bind parameters
+    local paramSlots = {}
+    for i = 1, #fnNode.params do
+        local pname = fnNode.params[i]
+        local slot = declareLocal(fn, pname, fn.captured[pname] == true)
+        paramSlots[i] = slot
+    end
+    for i = 1, #paramSlots do
+        local argVal = listGet(fn, "%args", "%argc", i - 1)
+        storeSlot(fn, paramSlots[i], argVal)
+    end
+
+    -- Emit body
+    for i = 1, #fnNode.body do
+        if fn.terminated then
+            break
+        end
+        emitStmt(fn, fnNode.body[i])
+    end
+
+    if not fn.terminated then
+        local area = rtCallPtr(fn, "__nyk_ret_buf", { { kind = "i32", val = 1 } })
+        storeValues(fn, area, { "zeroinitializer" })
+        emitLine(fn, "  ret i32 1")
+    end
+
+    -- Build local allocas & nil/cell initialization at the top of `entry:`
+    local localInit = {}
+    for i = 1, #fn.allLocals do
+        local slot = fn.allLocals[i]
+        if slot.boxed then
+            localInit[#localInit + 1] = "  " .. slot.cell_reg .. " = alloca ptr"
+            local c = newTmp(fn)
+            localInit[#localInit + 1] = "  " .. c .. " = call ptr @__nyk_cell_new(i8 zeroext 0, i64 0)"
+            localInit[#localInit + 1] = "  store ptr " .. c .. ", ptr " .. slot.cell_reg
+        else
+            localInit[#localInit + 1] = "  " .. slot.reg .. " = alloca %NykVal"
+            localInit[#localInit + 1] = "  store %NykVal zeroinitializer, ptr " .. slot.reg
+        end
+    end
+
+    local out = {}
+    out[#out + 1] = "@" .. sym .. ".closure = internal constant [1 x ptr] [ptr @" .. sym .. "]\n"
+    out[#out + 1] = "define i32 @" .. sym .. "(ptr %env, ptr %args, i32 %argc) {"
+    out[#out + 1] = "entry:"
+    for i = 1, #fn.entryAllocas do
+        out[#out + 1] = fn.entryAllocas[i]
+    end
+    for i = 1, #localInit do
+        out[#out + 1] = localInit[i]
+    end
+    for i = 1, #fn.lines do
+        out[#out + 1] = fn.lines[i]
+    end
+    out[#out + 1] = "}\n"
+
+    mod.fnDefs[#mod.fnDefs + 1] = table.concat(out, "\n")
+    return sym, fn.upvalues
+end
+
+function emit.compileModules(units: any, runtimeMode: string?)
+    local rt = runtimeMode ?? "builtin"
+    if rt != "builtin" and rt != "extern" then
+        return false, "unknown runtime mode: " .. tostring(rt)
+    end
+
+    local mod = {
+        runtime = rt,
+        strings = {},
+        stringMap = {},
+        userGlobals = {},
+        userGlobalSet = {},
+        fnDefs = {},
+        nextFnId = 0,
+        curModuleIdx = 0,
+    }
+
+    for i = 1, #units do
+        mod.curModuleIdx = i - 1
+        local mainSym = "nyk_main"
+        if i > 1 then
+            mainSym = "nyk_m" .. tostring(i - 1) .. "_main"
+        end
+        local rootFn = {
+            kind = "function",
+            name = "main",
+            params = {},
+            is_vararg = false,
+            body = units[i].ast.body,
+        }
+        emitFunctionDef(mod, nil, rootFn, mainSym)
+    end
+
+    local regLines = {}
+    for i = 2, #units do
+        local mainSym = "nyk_m" .. tostring(i - 1) .. "_main"
+        local names = units[i].names ?? {}
+        for j = 1, #names do
+            local sym = internString(mod, names[j])
+            regLines[#regLines + 1] = string.format("  call void @__nyk_module(ptr %s, ptr @%s.closure)", sym, mainSym)
+        end
+    end
+
+    local out = {}
+    out[#out + 1] = "; Generated by self-hosted Neyuki LLVM backend (" .. rt .. " runtime)\n"
+    out[#out + 1] = HEADER_DECLS
+    if rt == "extern" then
+        out[#out + 1] = EXTERN_DECLS
+        out[#out + 1] = "define internal void @__nyk_print_one(%NykVal %v) alwaysinline {\n  %tag = extractvalue %NykVal %v, 0\n  %raw = extractvalue %NykVal %v, 1\n  call void @__nyk_print_val(i8 zeroext %tag, i64 %raw)\n  ret void\n}\n"
+    else
+        out[#out + 1] = BUILTIN_RUNTIME
+        out[#out + 1] = "define internal void @__nyk_print_one(%NykVal %v) alwaysinline {\n  call void @__nyk_print_one_inline(%NykVal %v)\n  ret void\n}\n"
+    end
+    out[#out + 1] = SHARED_HELPERS
+
+    for i = 1, #mod.strings do
+        local s = mod.strings[i]
+        out[#out + 1] = string.format("%s = private unnamed_addr constant [%d x i8] %s", s.sym, s.len, s.escaped)
+    end
+    if #mod.strings > 0 then
+        out[#out + 1] = ""
+    end
+
+    if rt == "builtin" then
+        for i = 1, #mod.userGlobals do
+            local g = mod.userGlobals[i]
+            local init = "zeroinitializer"
+            if g == "print" then
+                init = "{ i8 7, i64 0 }"
+            end
+            out[#out + 1] = "@__nyk_glob_" .. sanitizeIdent(g) .. " = internal global %NykVal " .. init
+        end
+        if #mod.userGlobals > 0 then
+            out[#out + 1] = ""
+        end
+    end
+
+    for i = 1, #mod.fnDefs do
+        out[#out + 1] = mod.fnDefs[i]
+    end
+
+    local entryBody = {}
+    entryBody[#entryBody + 1] = "define i32 @main() {"
+    entryBody[#entryBody + 1] = "entry:"
+    for i = 1, #regLines do
+        entryBody[#entryBody + 1] = regLines[i]
+    end
+    entryBody[#entryBody + 1] = "  %res = call i32 @nyk_main(ptr @nyk_main.closure, ptr null, i32 0)"
+    entryBody[#entryBody + 1] = "  ret i32 0"
+    entryBody[#entryBody + 1] = "}\n"
+    out[#out + 1] = table.concat(entryBody, "\n")
+
+    return true, table.concat(out, "\n")
+end
+
+function emit.compile(ast: any, runtimeMode: string?)
+    return emit.compileModules({ { ast = ast, names = {} } }, runtimeMode)
+end
+
+return emit
