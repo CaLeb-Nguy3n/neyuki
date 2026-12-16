@@ -12,9 +12,11 @@ publish = false
 [lib]
 crate-type = ["staticlib"]
 
-# No dependencies: the C ABI in src/lib.rs is all it shares with the
-# generated code.
+# The C ABI in src/lib.rs is all it shares with the generated code.
 [dependencies]
+# `os.date` and `os.time` format times and read the local time zone through
+# the operating system, as the VM does with the same crate.
+jiff = "0.2"
 
 # A workspace of its own, because `panic` can only be set for a whole
 # workspace: the runtime must abort rather than unwind into generated code

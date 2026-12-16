@@ -2196,6 +2196,42 @@ print(buffer.tostring(big), b.len)
 }
 
 #[test]
+fn the_os_library_matches_the_vm() {
+    check_extern_case(
+        "stdlib_os",
+        "\
+local osmod = require(\"@neyuki/os\")
+print(osmod == os, type(os.clock()), os.clock() > 1e9)
+print(os.date(\"!%Y-%m-%d %H:%M:%S\", 86400 * 365), os.date(\"!%j %a %b\", 0))
+local t = os.date(\"!*t\", 1000000000)
+print(t.year, t.month, t.day, t.hour, t.min, t.sec, t.wday, t.yday)
+local here = os.date(\"*t\", 1700000000)
+print(os.time(here) == 1700000000, os.time({ year = 2024, month = 13, day = 1 }) == os.time({ year = 2025, month = 1, day = 1 }))
+print(os.difftime(10, 2.5), type(os.time()))
+print(os.getenv(\"NEYUKI_SURELY_UNSET_VARIABLE\"), type(os.getenv(\"PATH\")))
+local r = os.run(\"echo hello\")
+print(r.ok, r.code, (r.stdout:gsub(\"%s+$\", \"\")), r.stderr)
+print(os.run({ \"definitely-not-a-program-xyz\" }, { capture = true }) == nil)
+",
+        Expect::Error("cannot run command"),
+    );
+    check_extern_case(
+        "stdlib_os_more",
+        "\
+print(#os.args(), os.app().bundled)
+os.sleep(0)
+os.exit(3)
+",
+        Expect::SameAsVm,
+    );
+    check_extern_case(
+        "stdlib_os_errors",
+        "print(os.date(\"!%Y\", 0))\nos.sleep(-1)\n",
+        Expect::Error("seconds must be a non-negative number"),
+    );
+}
+
+#[test]
 fn neyuki_io_and_fs_are_compiled_in() {
     // `@neyuki/io` and `@neyuki/fs` are written in Neyuki on runtime natives;
     // the build compiles their bundled source in like any other module.

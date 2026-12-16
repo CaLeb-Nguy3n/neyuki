@@ -8,8 +8,8 @@
 //! resolution follows the VM's (`builtin_require`): the same order, the same
 //! base directory (the entry script's), the same files.
 //!
-//! The standard library comes from two places: `math`, `string`, `table`
-//! and `buffer` are part of the runtime (`libnyk_rt`), so requiring them
+//! The standard library comes from two places: `math`, `string`, `table`,
+//! `buffer` and `os` are part of the runtime (`libnyk_rt`), so requiring them
 //! needs nothing here, and the bundled modules written in Neyuki on top of
 //! runtime natives (`@neyuki/io`, `@neyuki/fs`, see [`BUNDLED_IN_NATIVE`])
 //! are compiled in from their bundled source like any other module.
@@ -30,7 +30,7 @@ use crate::compiler::{self, OptLevel};
 use crate::module_loader::{Located, ModuleLoader, packages};
 
 /// The standard library modules that are part of `libnyk_rt` itself.
-pub const RUNTIME_LIBRARIES: &[&str] = &["math", "string", "table", "buffer"];
+pub const RUNTIME_LIBRARIES: &[&str] = &["math", "string", "table", "buffer", "os"];
 
 /// The bundled `lib/*.nyk` modules a native build compiles in: those whose
 /// natives `libnyk_rt` has.
@@ -305,7 +305,7 @@ fn resolve(spec: &str, base_dir: &Path, stdlib: &HashSet<String>) -> Result<Reso
     if stdlib.contains(bare) {
         return Ok(Resolved::Unsupported(format!(
             "require(\"{}\"): this standard library module is not available in native builds yet \
-             (math, string, table, buffer, @neyuki/io and @neyuki/fs are)",
+             (math, string, table, buffer, os, @neyuki/io and @neyuki/fs are)",
             spec
         )));
     }

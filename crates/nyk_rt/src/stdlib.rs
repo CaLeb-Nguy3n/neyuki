@@ -1,5 +1,5 @@
-//! The standard library of native builds: the `math`, `string`, `table`
-//! and `buffer` libraries, which are globals and what `require("math")`
+//! The standard library of native builds: the `math`, `string`, `table`,
+//! `buffer` and `os` libraries, which are globals and what `require("math")`
 //! or `require("@neyuki/math")` return, as in the VM; and the natives
 //! (`__io_*`, `__fs_*`) that the bundled `lib/io.nyk` and `lib/fs.nyk`
 //! modules are written on, which the compiler builds in like any other
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use crate::args::{set_field, table_of};
 use crate::{Func, NATIVES, NativeEntry, NykVal, Table};
-use crate::{bufferlib, fslib, iolib, mathlib, strlib, tablelib};
+use crate::{bufferlib, fslib, iolib, mathlib, oslib, strlib, tablelib};
 
 /// A library function: `"<lib>.<name>"` goes into that library's table.
 macro_rules! lib {
@@ -156,6 +156,23 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     lib!("buffer.writeu32", bufferlib::writeu32),
     lib!("buffer.writeu64", bufferlib::writeu64),
     lib!("buffer.writeu8", bufferlib::writeu8),
+    // os
+    lib!("os.app", oslib::app),
+    lib!("os.args", oslib::args),
+    lib!("os.cacheDir", oslib::cache_dir),
+    lib!("os.clock", oslib::clock),
+    lib!("os.configDir", oslib::config_dir),
+    lib!("os.dataDir", oslib::data_dir),
+    lib!("os.date", oslib::date),
+    lib!("os.difftime", oslib::difftime),
+    lib!("os.exit", oslib::exit),
+    lib!("os.getenv", oslib::getenv),
+    lib!("os.protect", oslib::protect),
+    lib!("os.run", oslib::run),
+    lib!("os.sleep", oslib::sleep),
+    lib!("os.spawn", oslib::spawn),
+    lib!("os.time", oslib::time),
+    lib!("os.unprotect", oslib::unprotect),
     // @neyuki/fs
     intrinsic!("__fs_open", fslib::open),
     intrinsic!("__fs_read", fslib::read),
@@ -182,7 +199,7 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
 ];
 
 /// The libraries this runtime has, as `require` and the globals name them.
-pub(crate) const LIBRARIES: &[&str] = &["math", "string", "table", "buffer"];
+pub(crate) const LIBRARIES: &[&str] = &["math", "string", "table", "buffer", "os"];
 
 /// The native index of the library function or intrinsic `name`.
 pub(crate) fn native_index(name: &str) -> Option<usize> {
@@ -196,7 +213,7 @@ thread_local! {
     static TABLES: RefCell<HashMap<&'static str, NykVal>> = RefCell::new(HashMap::new());
 }
 
-/// The library `name` (`math`, `string`, `table`, `buffer`) as a table,
+/// The library `name` (`math`, `string`, `table`, `buffer`, `os`) as a table,
 /// the same one every time, or `None` for any other name.
 pub(crate) fn library(name: &[u8]) -> Option<NykVal> {
     let name = *LIBRARIES.iter().find(|lib| lib.as_bytes() == name)?;

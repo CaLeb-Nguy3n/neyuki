@@ -9,7 +9,7 @@
 //! multiple return values, core builtins (`type`, `typeof`, `tostring`,
 //! `tonumber`, `int`, `float`, `assert`, `error`, `warn`, `select`,
 //! `rawequal`, `rawget`, `rawset`, `rawlen`), the `math`, `string`,
-//! `table` and `buffer` libraries (see `stdlib.rs`), the natives that the
+//! `table`, `buffer` and `os` libraries (see `stdlib.rs`), the natives that the
 //! bundled `@neyuki/io` and `@neyuki/fs` modules are written on, assets
 //! embedded in the executable (see `fslib.rs`) and `require` of the modules
 //! the program was built with work.
@@ -78,6 +78,7 @@ mod bufferlib;
 mod fslib;
 mod iolib;
 mod mathlib;
+mod oslib;
 mod stdlib;
 mod strlib;
 mod tablelib;
@@ -218,11 +219,19 @@ pub unsafe extern "C" fn __nyk_error(msg: *const c_char) -> ! {
     fail(&text)
 }
 
-fn fail(msg: &str) -> ! {
-    // `print` in the generated code writes through C stdio; flush it so the
-    // output comes before the error, as it would on the VM.
+/// Flushes everything the program wrote: C stdio, where the generated
+/// `print` writes, and Rust's standard streams.
+fn flush_all() {
+    use std::io::Write;
     // SAFETY: `fflush(NULL)` flushes every open output stream.
     unsafe { fflush(std::ptr::null_mut()) };
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+}
+
+fn fail(msg: &str) -> ! {
+    // Flushed so the output comes before the error, as it would on the VM.
+    flush_all();
     eprintln!("runtime error: {}", msg);
     std::process::exit(1)
 }
@@ -444,7 +453,7 @@ fn native_require(args: &[NykVal]) -> Cow<'_, [NykVal]> {
         fail(&format!(
             "cannot find module '{}': it is not compiled into this executable (a native build \
              has the modules that require() names with a constant string, the math, string, \
-             table and buffer libraries, @neyuki/io and @neyuki/fs, but no other standard \
+             table, buffer and os libraries, @neyuki/io and @neyuki/fs, but no other standard \
              library modules or native packages yet)",
             String::from_utf8_lossy(name_bytes)
         ));
