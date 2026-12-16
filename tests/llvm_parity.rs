@@ -2396,6 +2396,13 @@ print(buffer.tostring(s), buffer.readbits(s, 0, 8), buffer.tohex(buffer.fromhex(
 local big = buffer.resize(buffer.fromstring(\"ab\"), 4)
 buffer.copy(big, 2, buffer.fromstring(\"cd\"))
 print(buffer.tostring(big), b.len)
+for _, text in { \"\", \"f\", \"fo\", \"foo\", \"héllo wörld\" } do
+    local encoded = buffer.tobase64(buffer.fromstring(text))
+    print(encoded, buffer.tostring(buffer.frombase64(encoded)) == text)
+end
+print(buffer.tostring(buffer.frombase64(\"  aGk=\\n\")), buffer.tohex(buffer.frombase64(\"-_8\")))
+print(pcall(buffer.frombase64, \"not base64!\"))
+print(pcall(buffer.tobase64, \"text\"))
 ",
         Expect::SameAsVm,
     );

@@ -1,13 +1,15 @@
 //! The `buffer` library, ported from the VM's `src/vm/libs/buffer.rs`:
 //! blocks of bytes for binary data such as the contents of a `.wav` file
 //! (`fs.readBuffer`). Offsets are 0-based; numbers are little-endian unless
-//! the optional last argument `bigEndian` is true. `tobase64` and
-//! `frombase64` are not in native builds yet.
+//! the optional last argument `bigEndian` is true.
 //!
 //! A buffer value (tag [`TAG_BUFFER`]) points to a leaked `Vec<u8>`, which
 //! like tables is never freed yet; its address is its identity.
 
 use std::ops::Range;
+
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 
 use crate::args::{arg, bool_arg, number_arg, str_arg, text};
 use crate::{NykVal, TAG_BUFFER, TAG_FLOAT, TAG_INT, TAG_NIL};
@@ -388,5 +390,23 @@ pub(crate) fn fromhex(args: &[NykVal]) -> Res {
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16))
         .collect::<Result<Vec<u8>, _>>()
         .map_err(|_| "invalid hex text".to_string())?;
+    Ok(vec![new_buffer(data)])
+}
+
+/// `buffer.tobase64(b)`: the bytes as standard, padded base64 text.
+pub(crate) fn tobase64(args: &[NykVal]) -> Res {
+    let b = buffer_arg(args, 0, "b")?;
+    Ok(vec![NykVal::string(STANDARD.encode(&b[..]).as_bytes())])
+}
+
+/// `buffer.frombase64(s)`: the bytes of standard base64 text, or of
+/// unpadded URL-safe base64, ignoring surrounding whitespace.
+pub(crate) fn frombase64(args: &[NykVal]) -> Res {
+    let invalid = || "invalid base64 text".to_string();
+    let s = std::str::from_utf8(str_arg(args, 0, "s")?).map_err(|_| invalid())?;
+    let data = STANDARD
+        .decode(s.trim())
+        .or_else(|_| URL_SAFE_NO_PAD.decode(s.trim()))
+        .map_err(|_| invalid())?;
     Ok(vec![new_buffer(data)])
 }

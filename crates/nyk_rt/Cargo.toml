@@ -20,6 +20,8 @@ jiff = "0.2"
 # Coroutines run on stacks of their own, since the generated code keeps its
 # frames on the machine stack (see src/corolib.rs).
 corosensei = "0.3"
+# `buffer.tobase64` and `buffer.frombase64`, with the VM's crate.
+base64 = "0.22"
 
 # A workspace of its own, so its profiles and lock file stay apart from the
 # `neyuki` crate's: it is a static library for generated code, built on its
