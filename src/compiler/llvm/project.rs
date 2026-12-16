@@ -53,6 +53,7 @@ pub const RUNTIME_LIBRARIES: &[&str] = &[
     "bit",
     "bit32",
     "utf8",
+    "json",
 ];
 
 /// The bundled `lib/*.nyk` modules a native build compiles in: those whose
