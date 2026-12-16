@@ -22,6 +22,13 @@ jiff = "0.2"
 corosensei = "0.3"
 # `buffer.tobase64` and `buffer.frombase64`, with the VM's crate.
 base64 = "0.22"
+# `@neyuki/net` WebSocket handshakes and `wss://` TLS, with the VM's crates.
+native-tls = "0.2"
+rand = "0.10"
+sha1 = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+schannel = ">=0.1.23, <0.1.28"
 
 # A workspace of its own, so its profiles and lock file stay apart from the
 # `neyuki` crate's: it is a static library for generated code, built on its
