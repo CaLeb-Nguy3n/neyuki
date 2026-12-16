@@ -140,6 +140,12 @@ impl ReadLineEngine {
         // Brace depths of `function`s still waiting for a body: a block `{`
         // there replaces the `end` the keyword was counted for.
         let mut fn_bodies: Vec<isize> = Vec::new();
+        // Brace depth of an `elseif` waiting for its `then` or `{`: a `then`
+        // there continues the open `if` instead of starting a new block.
+        let mut elseif_depth: Option<isize> = None;
+        let mut prev_char: Option<char> = None;
+        let mut prev_non_ws: Option<char> = None;
+        let mut word_after_member = false;
 
         while let Some(ch) = chars.next() {
             if in_single_quote {
@@ -148,6 +154,10 @@ impl ReadLineEngine {
                 } else if ch == '\'' {
                     in_single_quote = false;
                     prev = "'".to_string();
+                }
+                prev_char = Some(ch);
+                if !ch.is_whitespace() {
+                    prev_non_ws = Some(ch);
                 }
                 continue;
             }
@@ -158,6 +168,10 @@ impl ReadLineEngine {
                     in_double_quote = false;
                     prev = "\"".to_string();
                 }
+                prev_char = Some(ch);
+                if !ch.is_whitespace() {
+                    prev_non_ws = Some(ch);
+                }
                 continue;
             }
             if in_backtick {
@@ -167,18 +181,28 @@ impl ReadLineEngine {
                     in_backtick = false;
                     prev = "`".to_string();
                 }
+                prev_char = Some(ch);
+                if !ch.is_whitespace() {
+                    prev_non_ws = Some(ch);
+                }
                 continue;
             }
 
-            // Line comment --
-            if ch == '-' && chars.peek() == Some(&'-') {
+            // Line comment `--` (only when preceded by start-of-input or whitespace,
+            // matching CommentEngine so postfix `x--` is not mistaken for a comment).
+            if ch == '-'
+                && chars.peek() == Some(&'-')
+                && prev_char.is_none_or(|p| p.is_whitespace())
+            {
                 chars.next();
                 // skip till newline
                 for c in chars.by_ref() {
                     if c == '\n' {
+                        prev_char = Some('\n');
                         break;
                     }
                 }
+                word.clear();
                 continue;
             }
 
@@ -192,6 +216,9 @@ impl ReadLineEngine {
                 ']' => bracket_depth = (bracket_depth - 1).max(0),
                 '{' => {
                     if opens_block(&prev) {
+                        if elseif_depth == Some(brace_depth) {
+                            elseif_depth = None;
+                        }
                         if fn_bodies.last() == Some(&brace_depth) {
                             fn_bodies.pop();
                             block_depth = (block_depth - 1).max(0);
@@ -203,38 +230,59 @@ impl ReadLineEngine {
                 }
                 '}' => brace_depth = (brace_depth - 1).max(0),
                 c if c.is_ascii_alphanumeric() || c == '_' => {
+                    if word.is_empty() {
+                        word_after_member = matches!(prev_non_ws, Some('.' | ':'));
+                    }
                     word.push(c);
                     // check next char
                     if chars
                         .peek()
                         .is_none_or(|next| !next.is_ascii_alphanumeric() && *next != '_')
                     {
-                        match word.as_str() {
-                            "function" => {
-                                block_depth += 1;
-                                fn_bodies.push(brace_depth);
+                        if !word_after_member {
+                            match word.as_str() {
+                                "function" => {
+                                    block_depth += 1;
+                                    fn_bodies.push(brace_depth);
+                                }
+                                "then" => {
+                                    if elseif_depth == Some(brace_depth) {
+                                        elseif_depth = None;
+                                    } else {
+                                        block_depth += 1;
+                                    }
+                                }
+                                "do" | "repeat" => {
+                                    block_depth += 1;
+                                }
+                                "elseif" => {
+                                    elseif_depth = Some(brace_depth);
+                                }
+                                "end" | "until" => {
+                                    block_depth = (block_depth - 1).max(0);
+                                }
+                                _ => {}
                             }
-                            "do" | "then" | "repeat" => {
-                                block_depth += 1;
+                            // A statement keyword means the function header is over.
+                            if is_statement_keyword(&word) {
+                                fn_bodies.clear();
                             }
-                            "end" | "until" => {
-                                block_depth = (block_depth - 1).max(0);
-                            }
-                            _ => {}
-                        }
-                        // A statement keyword means the function header is over.
-                        if is_statement_keyword(&word) {
-                            fn_bodies.clear();
                         }
                         prev = std::mem::take(&mut word);
+                        word_after_member = false;
                     }
                 }
                 _ => {
                     word.clear();
+                    word_after_member = false;
                 }
             }
             if !ch.is_whitespace() && !ch.is_ascii_alphanumeric() && ch != '_' {
                 prev = joined_symbol(&prev, ch);
+            }
+            prev_char = Some(ch);
+            if !ch.is_whitespace() {
+                prev_non_ws = Some(ch);
             }
         }
 
@@ -396,5 +444,32 @@ mod tests {
         assert_eq!(engine.history().len(), 2);
         assert_eq!(engine.history().entries()[0], "print(1)");
         assert_eq!(engine.history().entries()[1], "print(2)");
+    }
+
+    #[test]
+    fn test_readline_elseif_member_and_decrement() {
+        let mut engine = ReadLineEngine::new();
+        assert!(matches!(
+            engine.feed_line("if a then\n"),
+            ChunkStatus::Incomplete { .. }
+        ));
+        assert!(matches!(
+            engine.feed_line("elseif b then\n"),
+            ChunkStatus::Incomplete { .. }
+        ));
+        assert_eq!(engine.feed_line("end\n"), ChunkStatus::Complete);
+        let _ = engine.take_chunk();
+
+        assert_eq!(
+            engine.feed_line("local v = t.then\n"),
+            ChunkStatus::Complete
+        );
+        let _ = engine.take_chunk();
+
+        assert!(matches!(
+            engine.feed_line("x--; if y then\n"),
+            ChunkStatus::Incomplete { .. }
+        ));
+        assert_eq!(engine.feed_line("end\n"), ChunkStatus::Complete);
     }
 }

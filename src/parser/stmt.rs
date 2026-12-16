@@ -745,7 +745,13 @@ fn parse_numeric_for(parser: &mut Parser, var: String, start: Expr) -> Result<St
 #[inline(never)]
 fn parse_generic_for(parser: &mut Parser, first_name: String) -> Result<Stmt, String> {
     let mut vars = vec![first_name];
-    if parser.match_symbol(",") {
+    while parser.match_symbol(",") {
+        if vars.len() >= 200 {
+            return Err(format!(
+                "[line {}] too many loop variables in generic 'for'",
+                parser.peek().line
+            ));
+        }
         vars.push(parser.expect_name()?);
     }
     parser.expect_keyword("in")?;
@@ -778,7 +784,11 @@ pub fn parse_repeat(parser: &mut Parser) -> Result<Stmt, String> {
         parse_block_until(parser, "until")?
     };
     let condition = if parser.recovering && !parser.check_keyword("until") {
-        let msg = format!("[line {}] expected keyword \"until\"", parser.peek().line);
+        let tok = parser.peek();
+        let msg = format!(
+            "[line {}] expected keyword \"until\", got {:?}",
+            tok.line, tok.value
+        );
         parser.record_error_msg(&msg);
         Expr::bool(true)
     } else {
@@ -1035,9 +1045,19 @@ pub fn parse_enum(parser: &mut Parser) -> Result<Stmt, String> {
     })
 }
 
+fn is_case_guard_continuation(tok: &crate::lexer::Token) -> bool {
+    match tok.kind {
+        "symbol" => {
+            matches!(tok.value.as_str(), ":" | "." | "[" | "(")
+                || ActionHelper::infix_binding_power(&tok.value).is_some()
+        }
+        "keyword" => ActionHelper::infix_binding_power(&tok.value).is_some(),
+        _ => false,
+    }
+}
+
 fn find_case_colon(parser: &Parser) -> Option<usize> {
     let mut depth: usize = 0;
-    let mut last_colon = None;
     let mut i = parser.pos;
     while i < parser.tokens.len() {
         let tok = &parser.tokens[i];
@@ -1049,20 +1069,45 @@ fn find_case_colon(parser: &Parser) -> Option<usize> {
                 ")" | "]" | "}" if depth == 0 => break,
                 ")" | "]" | "}" => depth -= 1,
                 ":" if depth == 0 => {
-                    last_colon = Some(i);
+                    let next1 = parser.tokens.get(i + 1);
+                    let next2 = parser.tokens.get(i + 2);
+                    let is_method_like = next1.is_some_and(|t| t.kind == "name")
+                        && next2.is_some_and(|t| t.kind == "symbol" && t.value == "(");
+                    if !is_method_like {
+                        return Some(i);
+                    }
+                    let mut j = i + 3;
+                    let mut call_depth: usize = 1;
+                    while j < parser.tokens.len() && call_depth > 0 {
+                        let t = &parser.tokens[j];
+                        if t.kind == "symbol" {
+                            if t.value == "(" {
+                                call_depth += 1;
+                            } else if t.value == ")" {
+                                call_depth -= 1;
+                            }
+                        }
+                        j += 1;
+                    }
+                    let next_tok = parser.tokens.get(j);
+                    if !next_tok.is_some_and(is_case_guard_continuation) {
+                        return Some(i);
+                    }
+                    i = j;
+                    continue;
                 }
                 _ => {}
             }
         }
         if depth == 0
             && (tok.kind == "name" || tok.kind == "keyword")
-            && (tok.value == "case" || tok.value == "default" || tok.value == "end")
+            && matches!(tok.value.as_str(), "case" | "default" | "end")
         {
             break;
         }
         i += 1;
     }
-    last_colon
+    None
 }
 
 pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
@@ -1091,7 +1136,7 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
             }
             default_body = Some(stmts);
         } else if parser.match_word("case") {
-            if parser.match_symbol("_") {
+            if parser.match_word("_") {
                 parser.expect_symbol(":")?;
                 let mut stmts = Vec::new();
                 while !parser.check_word("case")
@@ -1404,7 +1449,7 @@ fn parse_variant_pattern_args(
 
     if !parser.check_symbol(")") {
         loop {
-            if parser.match_symbol("_") {
+            if parser.match_word("_") {
                 // Wildcard
             } else if parser.peek().kind == "number"
                 || parser.peek().kind == "string"
@@ -1465,7 +1510,16 @@ fn substitute_expr(expr: &mut Expr, from: &str, to: &Expr) {
         return;
     }
     match expr {
-        Expr::Unary { expr: inner, .. } => substitute_expr(inner, from, to),
+        Expr::Paren { expr: inner, .. } | Expr::Unary { expr: inner, .. } => {
+            substitute_expr(inner, from, to)
+        }
+        Expr::Interp { parts, .. } => {
+            for part in parts {
+                if let InterpPart::Expr(e) = part {
+                    substitute_expr(e, from, to);
+                }
+            }
+        }
         Expr::Binary { left, right, .. } => {
             substitute_expr(left, from, to);
             substitute_expr(right, from, to);

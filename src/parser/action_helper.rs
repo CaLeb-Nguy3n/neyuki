@@ -69,9 +69,10 @@ impl ActionHelper {
     }
 
     /// Maps a prefix unary operator to its binding power.
+    /// Sits above `*`/`/`/`//`/`%` (21, 22) and below `^` (24, 23) per docs/spec.md.
     pub fn prefix_binding_power(op: &str) -> Option<u8> {
         let power = match op {
-            "not" | "-" | "~" | "#" => 25,
+            "not" | "-" | "~" | "#" => 23,
             _ => return None,
         };
         Some(power)

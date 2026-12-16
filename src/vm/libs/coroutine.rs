@@ -265,7 +265,7 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
                         Ok(out)
                     }
                     Err(e) => {
-                        if vm.limits.is_tripped() {
+                        if vm.must_unwind() {
                             Err(vm.limits.tripped_error().unwrap_or(e))
                         } else {
                             Ok(vec![Value::FALSE, Value::string(e)])
@@ -369,7 +369,7 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
             vm.current_co = caller_co;
             vm.unpark_upvalues(caller_open_upvalues);
             restore_caller();
-            if vm.limits.is_tripped() {
+            if vm.must_unwind() {
                 return Err(err);
             }
             vm.error_trace = None;

@@ -139,14 +139,21 @@ fn tokenize(input: &str) -> Vec<Token<'_>> {
     tokens
 }
 
+const MAX_TYPE_DEPTH: usize = 64;
+
 struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(tokens: Vec<Token<'a>>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     fn peek(&self) -> &Token<'a> {
@@ -181,7 +188,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> TypeExpr {
-        self.parse_union()
+        if self.depth >= MAX_TYPE_DEPTH {
+            self.pos = self.tokens.len();
+            return TypeExpr::Any;
+        }
+        self.depth += 1;
+        let ty = self.parse_union();
+        self.depth -= 1;
+        ty
     }
 
     fn parse_union(&mut self) -> TypeExpr {
@@ -226,8 +240,12 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix(&mut self) -> TypeExpr {
         let mut ty = self.parse_primary();
+        let mut opt_depth = 0;
         while self.eat(&Token::Question) {
-            ty = TypeExpr::Optional(Box::new(ty));
+            if self.depth + opt_depth < MAX_TYPE_DEPTH {
+                ty = TypeExpr::Optional(Box::new(ty));
+                opt_depth += 1;
+            }
         }
         ty
     }
@@ -632,5 +650,17 @@ mod tests {
         assert_eq!(TypeExpr::parse("void"), TypeExpr::Never);
         assert_eq!(TypeExpr::parse(""), TypeExpr::Any);
         assert_eq!(TypeExpr::parse("   "), TypeExpr::Any);
+    }
+
+    #[test]
+    fn test_parse_deep_nesting_is_bounded() {
+        let deep_parens = format!("{}{}{}", "(".repeat(200), "int", ")".repeat(200));
+        let _ = TypeExpr::parse(&deep_parens);
+        let deep_arrays = format!("{}{}{}", "[".repeat(200), "int", "]".repeat(200));
+        let _ = TypeExpr::parse(&deep_arrays);
+        let deep_funcs = "int -> ".repeat(200) + "int";
+        let _ = TypeExpr::parse(&deep_funcs);
+        let deep_opts = format!("int{}", "?".repeat(500));
+        let _ = TypeExpr::parse(&deep_opts);
     }
 }
