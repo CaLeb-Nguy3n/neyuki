@@ -3414,3 +3414,96 @@ print(crypto.randomInt(10, 10))
         Expect::SameAsVm,
     );
 }
+
+#[test]
+fn http_matches_the_vm() {
+    check_extern_case(
+        "http",
+        "\
+local http = require(\"@neyuki/http\")
+
+-- Pure helpers: URL encoding/decoding, query, cookies, signed cookies, multipart
+print(http.encode(\"hello world+1/2\"), http.decode(\"hello+world%2B1%2F2\"))
+local p, q = http.parseQuery(\"/items?b=2&a=hello+world\")
+print(p, q.a, q.b, http.query({ a = 1, b = \"hi there\" }))
+print(http.formatCookie(\"sid\", \"abc\", { path = \"/\", httpOnly = true, expires = 0 }))
+local cookies = http.parseCookies(\"a=1; b=two\")
+print(cookies.a, cookies.b)
+local signed = http.signCookie(\"user42\", \"s3cr3t\")
+print(http.unsignCookie(signed, \"s3cr3t\"), http.unsignCookie(signed, \"wrong\"))
+local mp = http.parseMultipart(
+    \"--b1\\r\\nContent-Disposition: form-data; name=\\\"k\\\"\\r\\n\\r\\nv1\\r\\n\" ..
+    \"--b1\\r\\nContent-Disposition: form-data; name=\\\"f\\\"; filename=\\\"a.txt\\\"\\r\\n\" ..
+    \"Content-Type: text/plain\\r\\n\\r\\nDATA\\r\\n--b1--\\r\\n\",
+    \"multipart/form-data; boundary=b1\"
+)
+print(mp.fields.k, mp.files.f.filename, mp.files.f.size, buffer.tostring(mp.files.f.data))
+
+-- Cooperative HTTP server (router + JSON + multi-cookies) and client on task.spawn
+local router = http.router()
+router:get(\"/hello/:name\", function(ctx)
+    ctx:setCookie(\"c1\", \"v1\", { path = \"/\" })
+    ctx:setCookie(\"c2\", \"v2\", { httpOnly = true })
+    return http.json({ greeting = \"hi \" .. ctx.params.name, tag = ctx.query.tag })
+end)
+router:post(\"/echo\", function(ctx)
+    local payload = ctx:json()
+    return http.json({ n = payload.n * 2, tok = ctx:header(\"x-token\") }, 201)
+end)
+
+local srv = http.listen({ host = \"127.0.0.1\", port = 0 })
+local log = {}
+local done = false
+task.spawn(function()
+    for _ = 1, 3 do
+        local req = srv:accept(5)
+        if req != nil then
+            router:handle(req)
+        end
+    end
+end)
+task.spawn(function()
+    local base = \"http://127.0.0.1:\" .. tostring(srv.port)
+    local r1 = http.get(base .. \"/hello/neyuki?tag=ok\")
+    log.s1 = r1.status
+    log.ok1 = r1.ok
+    log.b1 = r1.body
+    local sc = r1:headerValues(\"set-cookie\")
+    log.scn = #sc
+    log.sc1 = sc[1]
+    log.sc2 = sc[2]
+
+    local r2 = http.post(base .. \"/echo\", json.encode({ n = 21 }), {
+        headers = { [\"Content-Type\"] = \"application/json\", [\"X-Token\"] = \"abc\" },
+    })
+    log.s2 = r2.status
+    log.b2 = r2.body
+
+    local raw = __http_request(\"GET\", base .. \"/hello/stream?tag=s\", nil, nil, 5, true, nil, true)
+    local chunks = {}
+    while true do
+        local chunk = __http_read(raw.stream, 8)
+        if chunk == nil then break end
+        chunks[#chunks + 1] = buffer.tostring(chunk)
+    end
+    __http_end(raw.stream)
+    log.s3 = raw.status
+    log.b3 = table.concat(chunks)
+    done = true
+end)
+while not done do
+    task.wait(0.01)
+end
+srv:close()
+print(log.s1, log.ok1, log.b1, log.scn, log.sc1, log.sc2)
+print(log.s2, log.b2)
+print(log.s3, log.b3)
+
+-- Error cases
+local function err(...) print(select(2, pcall(...))) end
+err(http.decode, \"%ZZ\")
+err(http.listen, { host = \"127.0.0.1\", port = 70000 })
+",
+        Expect::SameAsVm,
+    );
+}

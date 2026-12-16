@@ -2,9 +2,10 @@
 //! `buffer`, `os`, `coroutine`, `task`, `bit` (also `bit32`), `utf8` and `json`
 //! libraries, which are globals and what `require("math")`
 //! or `require("@neyuki/math")` return, as in the VM; and the natives
-//! (`__io_*`, `__fs_*`, `__net_*`) that the bundled `lib/io.nyk`,
-//! `lib/fs.nyk` and `lib/net.nyk` modules are written on, which the compiler
-//! builds in like any other module when a script requires them.
+//! (`__io_*`, `__fs_*`, `__net_*`, `__crypto_*`, `__http_*`) that the bundled
+//! `lib/io.nyk`, `lib/fs.nyk`, `lib/net.nyk`, `lib/crypto.nyk` and
+//! `lib/http.nyk` modules are written on, which the compiler builds in like any
+//! other module when a script requires them.
 //!
 //! Every function here is a native (tag `TAG_NATIVE`) whose index follows
 //! the core builtins (see `native_entry`). A library is a frozen table of
@@ -17,8 +18,8 @@ use std::collections::HashMap;
 use crate::args::{set_field, table_of};
 use crate::{Func, NATIVES, NativeEntry, NykVal, Table};
 use crate::{
-    bitlib, bufferlib, corolib, cryptolib, fslib, iolib, jsonlib, mathlib, netlib, oslib, strlib,
-    tablelib, tasklib, utf8lib,
+    bitlib, bufferlib, corolib, cryptolib, fslib, httplib, iolib, jsonlib, mathlib, netlib, oslib,
+    strlib, tablelib, tasklib, utf8lib,
 };
 
 /// A library function: `"<lib>.<name>"` goes into that library's table.
@@ -299,6 +300,25 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     intrinsic!("__crypto_uuid", cryptolib::uuid),
     intrinsic!("__crypto_encode", cryptolib::encode),
     intrinsic!("__crypto_decode", cryptolib::decode),
+    // @neyuki/http
+    intrinsic!("__http_request", httplib::request),
+    intrinsic!("__http_read", httplib::read),
+    intrinsic!("__http_end", httplib::end),
+    intrinsic!("__http_listen", httplib::listen),
+    intrinsic!("__http_accept", httplib::accept),
+    intrinsic!("__http_respond", httplib::respond),
+    intrinsic!("__http_close", httplib::close),
+    intrinsic!("__http_proxy", httplib::proxy),
+    intrinsic!("__http_forward", httplib::forward),
+    intrinsic!("__http_forward_wait", httplib::forward_wait),
+    intrinsic!("__http_unforward", httplib::unforward),
+    intrinsic!("__http_url_encode", httplib::url_encode),
+    intrinsic!("__http_url_decode", httplib::url_decode),
+    intrinsic!("__http_path_decode", httplib::path_decode),
+    intrinsic!("__http_date", httplib::date),
+    intrinsic!("__http_respond_file", httplib::respond_file),
+    intrinsic!("__http_resolve_static", httplib::resolve_static),
+    intrinsic!("__http_parse_multipart", httplib::parse_multipart),
 ];
 
 /// The libraries this runtime has, as `require` and the globals name them.

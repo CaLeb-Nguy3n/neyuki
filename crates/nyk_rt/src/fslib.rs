@@ -90,13 +90,13 @@ pub unsafe extern "C-unwind" fn __nyk_asset(name: *const c_char, data: *const u8
     assets.files.insert(path, bytes);
 }
 
-enum Entry {
+pub(crate) enum Entry {
     File(&'static [u8]),
     Dir,
 }
 
 /// What `path` names among the assets.
-fn entry(path: &str) -> Option<Entry> {
+pub(crate) fn entry(path: &str) -> Option<Entry> {
     let path = normalize(path)?;
     with_assets(|a| {
         a.files
@@ -106,7 +106,7 @@ fn entry(path: &str) -> Option<Entry> {
     })
 }
 
-fn embedded(path: &str) -> Option<&'static [u8]> {
+pub(crate) fn embedded(path: &str) -> Option<&'static [u8]> {
     match entry(path)? {
         Entry::File(bytes) => Some(bytes),
         Entry::Dir => None,
