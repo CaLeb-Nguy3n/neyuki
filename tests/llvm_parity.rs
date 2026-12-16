@@ -1740,6 +1740,7 @@ print(#doubled, doubled[1], doubled[2], doubled[3])
 local b = buffer.fromstring(\"abc\")
 print(buffer.tostring(demo.reverse(b)), buffer.tostring(b))
 print(demo.readable(\"main.nyk\"))
+print(pcall(demo.map, { 1, 2 }, function(x) if x == 2 then error(\"script failed\") end return x end))
 print(demo:close())
 print(demo.greet(1))
 ",
@@ -2833,5 +2834,46 @@ local function wrap(...) return id(...) end
 print(wrap(), select(\"#\", wrap()))
 ",
         Expect::SameAsVm,
+    );
+}
+
+#[test]
+fn pcall_and_xpcall_catch_errors_like_the_vm() {
+    check_extern_case(
+        "pcall_catches",
+        "\
+print(pcall(function(a, b) return a + b, a * b end, 3, 4))
+print(pcall(error, \"boom\"))
+print(pcall(error, 42))
+print(pcall(error))
+print(try(function() assert(false, \"nope\") end))
+print(pcall(function() assert(nil) end))
+local function deep(n)
+    if n == 0 then error(\"bottom\") end
+    return deep(n - 1)
+end
+print(pcall(deep, 50))
+print(pcall(function()
+    local ok, msg = pcall(error, \"inner\")
+    error(\"outer after \" .. msg)
+end))
+print(xpcall(function() error(\"x\") end, function(m) return \"handled: \" .. m end))
+print(xpcall(function(a) return a, \"fine\" end, print, 7))
+print(xpcall(function() error(\"x\") end, function(m) error(\"again\") end))
+local t = { 3, 1, 2 }
+print(pcall(table.sort, t, function(a, b) error(\"no compare\") end))
+print(pcall(string.rep))
+print(select(\"#\", pcall(function() end)))
+local count = 0
+for i = 1, 100 do
+    if not pcall(function() if i % 2 == 0 then error(\"even\") end end) then count += 1 end
+end
+print(count)
+-- errors raised by the generated code itself; their wording differs
+print((pcall(function() return nil + 1 end)), (pcall(function() local f = nil; f() end)))
+print((pcall(function() local t = nil; return t.x end)), (pcall(function() return {} < {} end)))
+error(\"uncaught after all that\")
+",
+        Expect::Error("uncaught after all that"),
     );
 }

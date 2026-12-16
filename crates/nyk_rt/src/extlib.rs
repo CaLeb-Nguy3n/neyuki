@@ -16,8 +16,8 @@
 //! so `check_permission` allows everything; there is no task scheduler, so
 //! `task_park` never parks (the extension pumps its events in place, as the
 //! ABI asks when it cannot park), `next_due` reports no task and
-//! `run_tasks` does nothing; and an error in a script function that an
-//! extension calls ends the program, as every runtime error does here.
+//! `run_tasks` does nothing. An error in a script function that an
+//! extension calls comes back to it as an error result, as on the VM.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -183,7 +183,7 @@ thread_local! {
 /// `name`, `package` and `file` must be NUL-terminated strings, and `data`
 /// must point to `len` bytes that live for the rest of the program.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_native_module(
+pub unsafe extern "C-unwind" fn __nyk_native_module(
     name: *const c_char,
     package: *const c_char,
     file: *const c_char,
@@ -428,7 +428,7 @@ fn run_init(index: usize, init: InitFn) -> Result<NykVal, String> {
 /// `id`, as the generated code lays closures out (word 0 the code, then the
 /// cells).
 fn function(
-    code: unsafe extern "C" fn(*const *mut NykVal, *const NykVal, u32) -> u32,
+    code: unsafe extern "C-unwind" fn(*const *mut NykVal, *const NykVal, u32) -> u32,
     id: usize,
 ) -> NykVal {
     let cell: *mut NykVal = Box::leak(Box::new(NykVal::int(id as i64)));
@@ -463,7 +463,7 @@ unsafe fn call_args<'a>(args: *const NykVal, argc: u32) -> &'a [NykVal] {
 
 /// The code of every extension function: calls it with the arguments
 /// converted and leaves its results in the return area.
-unsafe extern "C" fn ext_trampoline(
+unsafe extern "C-unwind" fn ext_trampoline(
     env: *const *mut NykVal,
     args: *const NykVal,
     argc: u32,
@@ -476,7 +476,7 @@ unsafe extern "C" fn ext_trampoline(
 
 /// `lib.close(self)`: later calls into the library fail. Its code stays
 /// loaded, as on the VM. Returns whether it was open.
-unsafe extern "C" fn close_trampoline(
+unsafe extern "C-unwind" fn close_trampoline(
     env: *const *mut NykVal,
     _args: *const NykVal,
     _argc: u32,
@@ -867,9 +867,13 @@ unsafe extern "C" fn api_call(func: ExtValue, argc: usize, argv: *const ExtValue
         Ok(p) => p,
         Err(msg) => return api_value(|_| Err(msg)),
     };
-    // A runtime error in the callee ends the program, so there is no error
-    // result to hand back.
-    let mut results = call_value(f, &args);
+    // An error in the callee comes back as an error result, which the
+    // extension usually returns to raise it again in the script; it must not
+    // unwind through the extension's own frames.
+    let mut results = match crate::protect(|| call_value(f, &args)) {
+        Ok(results) => results,
+        Err(msg) => return api_value(move |_| Err(String::from_utf8_lossy(&msg).into_owned())),
+    };
     api_value(move |s| match results.len() {
         0 => Ok(ExtValue::NIL),
         1 => Ok(s.export(results.remove(0))),

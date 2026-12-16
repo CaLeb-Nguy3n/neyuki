@@ -69,7 +69,7 @@ fn normalize(path: &str) -> Option<String> {
 /// `name` must be a NUL-terminated string and `data` point to `len` bytes
 /// that live for the rest of the program.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_asset(name: *const c_char, data: *const u8, len: u64) {
+pub unsafe extern "C-unwind" fn __nyk_asset(name: *const c_char, data: *const u8, len: u64) {
     // SAFETY: guaranteed by the caller.
     let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
     let bytes: &'static [u8] = if len == 0 {

@@ -7,8 +7,9 @@
 //! state. Globals, closures, tables, table iteration (`next`, `pairs`,
 //! `ipairs` and `for k, v in t`), strings built by `..`, `#`, varargs,
 //! multiple return values, core builtins (`type`, `typeof`, `tostring`,
-//! `tonumber`, `int`, `float`, `assert`, `error`, `warn`, `select`,
-//! `rawequal`, `rawget`, `rawset`, `rawlen`), the `math`, `string`,
+//! `tonumber`, `int`, `float`, `assert`, `error`, `pcall`, `xpcall`, `try`,
+//! `warn`, `select`, `rawequal`, `rawget`, `rawset`, `rawlen`), the `math`,
+//! `string`,
 //! `table`, `buffer` and `os` libraries (see `stdlib.rs`), the natives that the
 //! bundled `@neyuki/io` and `@neyuki/fs` modules are written on, assets
 //! embedded in the executable (see `fslib.rs`), `require` of the modules
@@ -208,14 +209,13 @@ unsafe extern "C" {
     fn fflush(stream: *mut c_void) -> c_int;
 }
 
-/// Raises a runtime error: prints `runtime error: <msg>` to stderr and exits
-/// with status 1, as the VM does.
+/// Raises a runtime error (see [`raise`]).
 ///
 /// # Safety
 ///
 /// `msg` must point to a NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_error(msg: *const c_char) -> ! {
+pub unsafe extern "C-unwind" fn __nyk_error(msg: *const c_char) -> ! {
     // SAFETY: guaranteed by the caller.
     let text = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
     fail(&text)
@@ -232,10 +232,62 @@ fn flush_all() {
 }
 
 fn fail(msg: &str) -> ! {
+    raise(msg.as_bytes().to_vec())
+}
+
+// ---- errors ----------------------------------------------------------------
+//
+// A runtime error that something will catch (`pcall`, `xpcall`, `try`, or an
+// extension's `api->call`) unwinds to it as a Rust panic carrying a
+// [`Raised`]: through this runtime's functions, which are `extern
+// "C-unwind"`, and through the generated code, which LLVM gives unwind
+// tables because nothing in it is `nounwind`. Nothing needs cleaning up on
+// the way, since values are never freed. An error that nothing catches
+// prints and exits right where it is raised, as it did before `pcall`
+// existed, so the generated `main` never sees an unwind.
+
+thread_local! {
+    /// How many [`protect`] calls are running on this thread.
+    static CATCHERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The payload of an unwinding runtime error: its message.
+struct Raised(Vec<u8>);
+
+/// Raises a runtime error with message `msg`. Inside [`protect`] it unwinds
+/// to it; otherwise it prints `runtime error: <msg>` to stderr and exits
+/// with status 1, as the VM does.
+fn raise(msg: Vec<u8>) -> ! {
+    if CATCHERS.get() > 0 {
+        // `resume_unwind` skips the panic hook, so nothing is printed.
+        std::panic::resume_unwind(Box::new(Raised(msg)));
+    }
     // Flushed so the output comes before the error, as it would on the VM.
     flush_all();
-    eprintln!("runtime error: {}", msg);
+    eprintln!("runtime error: {}", String::from_utf8_lossy(&msg));
     std::process::exit(1)
+}
+
+/// Runs `f`, returning the message of a runtime error it raises instead of
+/// letting the error end the program. A Rust panic that is not a runtime
+/// error (a bug in this runtime) keeps unwinding.
+fn protect<T>(f: impl FnOnce() -> T) -> Result<T, Vec<u8>> {
+    /// Leaves the catcher count as it was, however `f` ends.
+    struct Catching;
+    impl Drop for Catching {
+        fn drop(&mut self) {
+            CATCHERS.set(CATCHERS.get() - 1);
+        }
+    }
+    CATCHERS.set(CATCHERS.get() + 1);
+    let caught = {
+        let _catching = Catching;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+    };
+    caught.map_err(|payload| match payload.downcast::<Raised>() {
+        Ok(raised) => raised.0,
+        Err(other) => std::panic::resume_unwind(other),
+    })
 }
 
 /// Writes `val` to the out-pointer of a function that returns a value.
@@ -275,7 +327,7 @@ fn globals() -> &'static Mutex<HashMap<Vec<u8>, NykVal>> {
 ///
 /// `out` must be valid for writing and `name` a NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_global_get(out: *mut NykVal, name: *const c_char) {
+pub unsafe extern "C-unwind" fn __nyk_global_get(out: *mut NykVal, name: *const c_char) {
     // SAFETY: guaranteed by the caller.
     let name = unsafe { CStr::from_ptr(name) }.to_bytes();
     let assigned = globals()
@@ -298,7 +350,7 @@ pub unsafe extern "C" fn __nyk_global_get(out: *mut NykVal, name: *const c_char)
 ///
 /// `name` must be a NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_global_set(name: *const c_char, tag: u8, raw: i64) {
+pub unsafe extern "C-unwind" fn __nyk_global_set(name: *const c_char, tag: u8, raw: i64) {
     // SAFETY: guaranteed by the caller.
     let name = unsafe { CStr::from_ptr(name) }.to_bytes().to_vec();
     globals()
@@ -311,7 +363,7 @@ pub unsafe extern "C" fn __nyk_global_set(name: *const c_char, tag: u8, raw: i64
 
 /// A new cell holding `(tag, raw)`.
 #[unsafe(no_mangle)]
-pub extern "C" fn __nyk_cell_new(tag: u8, raw: i64) -> *mut NykVal {
+pub extern "C-unwind" fn __nyk_cell_new(tag: u8, raw: i64) -> *mut NykVal {
     Box::into_raw(Box::new(NykVal::new(tag, raw)))
 }
 
@@ -321,7 +373,7 @@ pub extern "C" fn __nyk_cell_new(tag: u8, raw: i64) -> *mut NykVal {
 ///
 /// `env` must be a closure object with more than `idx` cells.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_upval_cell(env: *const *mut NykVal, idx: u32) -> *mut NykVal {
+pub unsafe extern "C-unwind" fn __nyk_upval_cell(env: *const *mut NykVal, idx: u32) -> *mut NykVal {
     // SAFETY: word 0 is the code, and the caller guarantees cell `idx`.
     unsafe { *env.add(idx as usize + 1) }
 }
@@ -333,7 +385,11 @@ pub unsafe extern "C" fn __nyk_upval_cell(env: *const *mut NykVal, idx: u32) -> 
 /// `out` must be valid for writing, and `env` a closure object with more
 /// than `idx` cells.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_upval_get(out: *mut NykVal, env: *const *mut NykVal, idx: u32) {
+pub unsafe extern "C-unwind" fn __nyk_upval_get(
+    out: *mut NykVal,
+    env: *const *mut NykVal,
+    idx: u32,
+) {
     // SAFETY: guaranteed by the caller; cells stay valid forever.
     unsafe { put(out, *__nyk_upval_cell(env, idx)) }
 }
@@ -344,7 +400,12 @@ pub unsafe extern "C" fn __nyk_upval_get(out: *mut NykVal, env: *const *mut NykV
 ///
 /// `env` must be a closure object with more than `idx` cells.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_upval_set(env: *const *mut NykVal, idx: u32, tag: u8, raw: i64) {
+pub unsafe extern "C-unwind" fn __nyk_upval_set(
+    env: *const *mut NykVal,
+    idx: u32,
+    tag: u8,
+    raw: i64,
+) {
     // SAFETY: guaranteed by the caller; cells stay valid forever.
     unsafe { *__nyk_upval_cell(env, idx) = NykVal::new(tag, raw) }
 }
@@ -360,7 +421,7 @@ pub unsafe extern "C" fn __nyk_upval_set(env: *const *mut NykVal, idx: u32, tag:
 /// `out` must be valid for writing, and `module` and `field` must be
 /// NUL-terminated static strings.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_import_get(
+pub unsafe extern "C-unwind" fn __nyk_import_get(
     out: *mut NykVal,
     module: *const c_char,
     field: *const c_char,
@@ -378,7 +439,7 @@ pub unsafe extern "C" fn __nyk_import_get(
 
 /// The code of a module's chunk: a generated function (see "Calls and
 /// multiple values"), called with the module's closure object as `env`.
-type ModuleChunk = unsafe extern "C" fn(*const c_void, *const NykVal, u32) -> u32;
+type ModuleChunk = unsafe extern "C-unwind" fn(*const c_void, *const NykVal, u32) -> u32;
 
 /// Where a module is in its life, like the VM's `modules` map: absent until
 /// `require` runs it.
@@ -419,7 +480,7 @@ thread_local! {
 /// that lives for the rest of the program, whose code is a generated
 /// function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_module(name: *const c_char, closure: *const c_void) {
+pub unsafe extern "C-unwind" fn __nyk_module(name: *const c_char, closure: *const c_void) {
     // SAFETY: guaranteed by the caller.
     let name = unsafe { CStr::from_ptr(name) }.to_bytes().to_vec();
     MODULES.with_borrow_mut(|modules| {
@@ -438,7 +499,11 @@ pub unsafe extern "C" fn __nyk_module(name: *const c_char, closure: *const c_voi
 ///
 /// As for [`__nyk_module`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_module_path(path: *const c_char, root: u32, closure: *const c_void) {
+pub unsafe extern "C-unwind" fn __nyk_module_path(
+    path: *const c_char,
+    root: u32,
+    closure: *const c_void,
+) {
     // SAFETY: guaranteed by the caller.
     let path = unsafe { CStr::from_ptr(path) }.to_bytes().to_vec();
     MODULES.with_borrow_mut(|modules| {
@@ -915,7 +980,7 @@ unsafe fn table_mut<'a>(val: NykVal, write: bool) -> Result<&'a mut Table, Strin
 ///
 /// `out` must be valid for writing.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_table_new(out: *mut NykVal, array_cap: u32, fields_cap: u32) {
+pub unsafe extern "C-unwind" fn __nyk_table_new(out: *mut NykVal, array_cap: u32, fields_cap: u32) {
     let table = Box::new(Table {
         array: Vec::with_capacity(array_cap as usize),
         hash: HashMap::with_capacity(fields_cap as usize),
@@ -936,7 +1001,7 @@ pub unsafe extern "C" fn __nyk_table_new(out: *mut NykVal, array_cap: u32, field
 /// `out` must be valid for writing, and a table operand a table of this
 /// runtime.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_table_get(
+pub unsafe extern "C-unwind" fn __nyk_table_get(
     out: *mut NykVal,
     t_tag: u8,
     t_raw: i64,
@@ -971,7 +1036,7 @@ pub unsafe extern "C" fn __nyk_table_get(
 ///
 /// A table operand must be a table of this runtime.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_table_set(
+pub unsafe extern "C-unwind" fn __nyk_table_set(
     t_tag: u8,
     t_raw: i64,
     k_tag: u8,
@@ -997,7 +1062,7 @@ pub unsafe extern "C" fn __nyk_table_set(
 ///
 /// A table operand must be a table of this runtime.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_table_append(t_tag: u8, t_raw: i64, v_tag: u8, v_raw: i64) {
+pub unsafe extern "C-unwind" fn __nyk_table_append(t_tag: u8, t_raw: i64, v_tag: u8, v_raw: i64) {
     if t_tag != TAG_TABLE {
         fail("cannot append to non-table");
     }
@@ -1049,7 +1114,7 @@ fn to_text(val: NykVal) -> Vec<u8> {
 /// `out` must be valid for writing, and string operands must be strings of
 /// the program.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_concat(
+pub unsafe extern "C-unwind" fn __nyk_concat(
     out: *mut NykVal,
     a_tag: u8,
     a_raw: i64,
@@ -1070,7 +1135,7 @@ pub unsafe extern "C" fn __nyk_concat(
 /// `out` must be valid for writing, and a string operand a string of the
 /// program.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_len(out: *mut NykVal, tag: u8, raw: i64) {
+pub unsafe extern "C-unwind" fn __nyk_len(out: *mut NykVal, tag: u8, raw: i64) {
     let val = NykVal::new(tag, raw);
     let len = match tag {
         // SAFETY: guaranteed by the caller.
@@ -1094,7 +1159,7 @@ pub unsafe extern "C" fn __nyk_len(out: *mut NykVal, tag: u8, raw: i64) {
 ///
 /// `out` must be valid for writing and `caps` must point to `ncaps` cells.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_closure(
+pub unsafe extern "C-unwind" fn __nyk_closure(
     out: *mut NykVal,
     fn_ptr: *mut c_void,
     ncaps: u32,
@@ -1257,6 +1322,21 @@ static NATIVES: &[NativeEntry] = &[
         name: "ipairs",
         global: true,
         func: Func::Core(native_ipairs),
+    },
+    NativeEntry {
+        name: "pcall",
+        global: true,
+        func: Func::Core(native_pcall),
+    },
+    NativeEntry {
+        name: "try",
+        global: true,
+        func: Func::Core(native_pcall),
+    },
+    NativeEntry {
+        name: "xpcall",
+        global: true,
+        func: Func::Core(native_xpcall),
     },
 ];
 
@@ -1472,7 +1552,7 @@ fn native_assert(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     let cond = args.first().copied().unwrap_or(NykVal::NIL);
     if !cond.is_truthy() {
         match args.get(1) {
-            Some(&msg) => fail(&String::from_utf8_lossy(&to_text(msg))),
+            Some(&msg) => raise(to_text(msg)),
             None => fail("assertion failed"),
         }
     }
@@ -1482,9 +1562,51 @@ fn native_assert(args: &[NykVal]) -> Cow<'_, [NykVal]> {
 /// `error(msg?)`: raises `msg` (default `"error"`).
 fn native_error(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     match args.first() {
-        Some(&msg) => fail(&String::from_utf8_lossy(&to_text(msg))),
+        Some(&msg) => raise(to_text(msg)),
         None => fail("error"),
     }
+}
+
+/// `pcall(f, ...)` (and `try`, its name in the bundled libraries): calls `f`
+/// with the remaining arguments and returns `true` and its results, or
+/// `false` and the message of the error it raised.
+fn native_pcall(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    let Some((&func, rest)) = args.split_first() else {
+        fail("pcall expects at least 1 argument");
+    };
+    Cow::Owned(match protect(|| call_value(func, rest)) {
+        Ok(mut results) => {
+            results.insert(0, NykVal::bool(true));
+            results
+        }
+        Err(msg) => vec![NykVal::bool(false), NykVal::string(&msg)],
+    })
+}
+
+/// `xpcall(f, handler, ...)`: like `pcall`, but the message of an error goes
+/// through `handler`, whose first result comes back after `false`.
+fn native_xpcall(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    if args.len() < 2 {
+        fail("xpcall expects at least 2 arguments");
+    }
+    let (func, handler) = (args[0], args[1]);
+    Cow::Owned(match protect(|| call_value(func, &args[2..])) {
+        Ok(mut results) => {
+            results.insert(0, NykVal::bool(true));
+            results
+        }
+        Err(msg) => {
+            let err = NykVal::string(&msg);
+            match protect(|| call_value(handler, &[err])) {
+                Ok(results) => vec![NykVal::bool(false), results.first().copied().unwrap_or(err)],
+                Err(inner) => {
+                    let mut text = b"error in error handling: ".to_vec();
+                    text.extend_from_slice(&inner);
+                    vec![NykVal::bool(false), NykVal::string(&text)]
+                }
+            }
+        }
+    })
 }
 
 /// `warn(...)`: writes `warning: ` and its arguments to stderr.
@@ -1671,7 +1793,7 @@ thread_local! {
 /// move it, but what it holds stays. `__nyk_ret_buf(0)` is where the results
 /// of the call that just returned are.
 #[unsafe(no_mangle)]
-pub extern "C" fn __nyk_ret_buf(n: u32) -> *mut NykVal {
+pub extern "C-unwind" fn __nyk_ret_buf(n: u32) -> *mut NykVal {
     RETURN_AREA.with_borrow_mut(|area| {
         if area.len() < n as usize {
             area.resize(n as usize, NykVal::NIL);
@@ -1705,7 +1827,12 @@ fn set_results(vals: &[NykVal]) -> u32 {
 ///
 /// `argv` must point to `argc` values, or `argc` must be 0.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_call_dyn(tag: u8, raw: i64, argc: u32, argv: *const NykVal) -> u32 {
+pub unsafe extern "C-unwind" fn __nyk_call_dyn(
+    tag: u8,
+    raw: i64,
+    argc: u32,
+    argv: *const NykVal,
+) -> u32 {
     let callee = NykVal::new(tag, raw);
     // SAFETY: guaranteed by the caller.
     let call_args = unsafe { args(argc, argv) };
@@ -1824,7 +1951,7 @@ fn print_values(vals: &[NykVal]) {
 /// Prints one value without a separator or newline, as the VM formats it;
 /// the generated `print` calls it for each argument.
 #[unsafe(no_mangle)]
-pub extern "C" fn __nyk_print_val(tag: u8, raw: i64) {
+pub extern "C-unwind" fn __nyk_print_val(tag: u8, raw: i64) {
     write_stdout(&to_text(NykVal::new(tag, raw)));
 }
 
@@ -1915,7 +2042,7 @@ unsafe fn table_for_step(table_val: NykVal, state: *mut NykVal, retc: u32) -> u3
 ///
 /// `base`, `state` and `ctrl` must be valid for reads and writes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __nyk_tfor_step(
+pub unsafe extern "C-unwind" fn __nyk_tfor_step(
     base: *mut NykVal,
     state: *mut NykVal,
     ctrl: *mut NykVal,
@@ -1959,6 +2086,24 @@ pub unsafe extern "C" fn __nyk_tfor_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protect_catches_runtime_errors_and_nests() {
+        assert_eq!(protect(|| 7), Ok(7));
+        assert_eq!(protect(|| -> () { fail("outer") }), Err(b"outer".to_vec()));
+        let nested = protect(|| {
+            let inner = protect(|| -> () { raise(b"inner".to_vec()) });
+            assert_eq!(inner, Err(b"inner".to_vec()));
+            assert_eq!(CATCHERS.get(), 1);
+            fail("after")
+        });
+        assert_eq!(nested, Err::<(), _>(b"after".to_vec()));
+        assert_eq!(CATCHERS.get(), 0);
+        // A panic that is not a runtime error is a bug and keeps unwinding.
+        let bug = std::panic::catch_unwind(|| protect(|| panic!("bug")));
+        assert!(bug.is_err());
+        assert_eq!(CATCHERS.get(), 0);
+    }
 
     /// Calls the builtin `name` and returns all its results.
     fn call_all(name: &str, args: &[NykVal]) -> Vec<NykVal> {
@@ -2007,7 +2152,11 @@ mod tests {
     static CHUNK_RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
     /// A module chunk like the generated ones: returns the number of runs.
-    unsafe extern "C" fn counting_chunk(_env: *const c_void, _args: *const NykVal, _n: u32) -> u32 {
+    unsafe extern "C-unwind" fn counting_chunk(
+        _env: *const c_void,
+        _args: *const NykVal,
+        _n: u32,
+    ) -> u32 {
         let runs = CHUNK_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         set_results(&[NykVal::int(i64::from(runs))])
     }
@@ -2032,7 +2181,11 @@ mod tests {
     #[test]
     fn require_finds_a_built_name_by_its_files_path() {
         // A new table each run: getting the same one back means it ran once.
-        unsafe extern "C" fn table_chunk(_env: *const c_void, _a: *const NykVal, _n: u32) -> u32 {
+        unsafe extern "C-unwind" fn table_chunk(
+            _env: *const c_void,
+            _a: *const NykVal,
+            _n: u32,
+        ) -> u32 {
             let mut t = NykVal::NIL;
             // SAFETY: a valid out-pointer.
             unsafe { __nyk_table_new(&mut t, 0, 0) };

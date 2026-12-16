@@ -18,13 +18,8 @@ crate-type = ["staticlib"]
 # the operating system, as the VM does with the same crate.
 jiff = "0.2"
 
-# A workspace of its own, because `panic` can only be set for a whole
-# workspace: the runtime must abort rather than unwind into generated code
-# (and then needs no unwinder), while the `neyuki` binary keeps unwinding.
+# A workspace of its own, so its profiles and lock file stay apart from the
+# `neyuki` crate's: it is a static library for generated code, built on its
+# own. Runtime errors unwind through the generated code to the `pcall` that
+# catches them (see `protect` in src/lib.rs), so panics must unwind.
 [workspace]
-
-[profile.dev]
-panic = "abort"
-
-[profile.release]
-panic = "abort"
