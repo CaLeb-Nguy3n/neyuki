@@ -2877,3 +2877,95 @@ error(\"uncaught after all that\")
         Expect::Error("uncaught after all that"),
     );
 }
+
+#[test]
+fn metatables_match_the_vm() {
+    check_extern_case(
+        "metatables",
+        "\
+local Vec = {}
+Vec.__index = Vec
+function Vec.new(x, y) return setmetatable({ x = x, y = y }, Vec) end
+function Vec:len2() return self.x * self.x + self.y * self.y end
+Vec.__add = function(a, b) return Vec.new(a.x + b.x, a.y + b.y) end
+Vec.__sub = function(a, b) return Vec.new(a.x - b.x, a.y - b.y) end
+Vec.__mul = function(a, b)
+    if type(a) == \"number\" then return Vec.new(a * b.x, a * b.y) end
+    if type(b) == \"number\" then return Vec.new(a.x * b, a.y * b) end
+    return a.x * b.x + a.y * b.y
+end
+Vec.__div = function(a, b) return Vec.new(a.x / b, a.y / b) end
+Vec.__pow = function(a, n) return \"pow \" .. n end
+Vec.__unm = function(a) return Vec.new(-a.x, -a.y) end
+Vec.__eq = function(a, b) return a.x == b.x and a.y == b.y end
+Vec.__lt = function(a, b) return a:len2() < b:len2() end
+Vec.__le = function(a, b) return a:len2() <= b:len2() end
+Vec.__len = function(a) return 2 end
+Vec.__concat = function(a, b)
+    local function s(v) return type(v) == \"table\" and `({v.x},{v.y})` or tostring(v) end
+    return s(a) .. s(b)
+end
+Vec.__tostring = function(a) return `Vec({a.x}, {a.y})` end
+local a, b = Vec.new(1, 2), Vec.new(3, 4)
+print(a + b, a - b, a * b, 2 * a, a * 3, b / 2, a ^ 3, -a)
+print(a == Vec.new(1, 2), a ~= Vec.new(1, 2), a == b, rawequal(a, Vec.new(1, 2)))
+print(a < b, a <= b, a > b, a >= b, #a, a .. \"!\", \"<\" .. b, a .. b)
+print(tostring(a), string.format(\"%s|%5s\", b, \"x\"), a:len2(), getmetatable(a) == Vec)
+
+-- inheritance through an __index chain, and __index functions
+local Base = { kind = \"base\" }
+Base.__index = Base
+function Base.hello(self) return \"hello from \" .. self.kind end
+local Derived = setmetatable({ kind = \"derived\" }, Base)
+Derived.__index = Derived
+local obj = setmetatable({}, Derived)
+print(obj.kind, obj:hello(), obj.missing, rawget(obj, \"kind\"))
+local defaults = setmetatable({}, { __index = function(t, k) return k .. \"?\" end })
+print(defaults.color, defaults[1], rawget(defaults, \"color\"))
+
+-- __newindex tables and functions; existing keys are set directly
+local log = {}
+local store = {}
+local proxy = setmetatable({ known = 1 }, {
+    __newindex = function(t, k, v) log[#log + 1] = k; rawset(t, k, v * 10) end,
+})
+proxy.known = 2
+proxy.fresh = 3
+print(proxy.known, proxy.fresh, #log, log[1])
+local redirect = setmetatable({}, { __newindex = store, __index = store })
+redirect.a = 5
+print(rawget(redirect, \"a\"), store.a, redirect.a)
+
+-- __call, also through a callable table
+local counter = setmetatable({ n = 0 }, { __call = function(self, by) self.n += by or 1; return self.n end })
+print(counter(), counter(5), counter.n)
+local outer = setmetatable({}, { __call = counter })
+print(outer(), pcall(setmetatable({}, {})))
+
+-- __pairs, __metatable, clearing, table.clone
+local ordered = setmetatable({}, { __pairs = function(t)
+    local i = 0
+    return function() i += 1; if i <= 3 then return i, i * i end end, t, nil
+end })
+local seen = {}
+for k, v in pairs(ordered) do seen[#seen + 1] = `{k}={v}` end
+print(table.concat(seen, \" \"))
+local locked = setmetatable({}, { __metatable = \"locked\" })
+print(getmetatable(locked), pcall(setmetatable, locked, {}))
+local plain = setmetatable({}, Vec)
+print(getmetatable(setmetatable(plain, nil)), getmetatable(\"s\"), getmetatable(1))
+local copy = table.clone(a)
+print(getmetatable(copy) == Vec, copy + b)
+print(pcall(setmetatable, 1, {}), pcall(setmetatable, {}, 2))
+
+-- errors without a metamethod, and a frozen table
+print(pcall(function() return {} + 1 end))
+local frozen = table.freeze(setmetatable({}, { __newindex = function() end }))
+print(pcall(function() frozen.x = 1 end))
+local loop = {}
+setmetatable(loop, { __index = loop })
+print(loop.anything)
+",
+        Expect::SameAsVm,
+    );
+}

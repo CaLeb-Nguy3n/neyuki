@@ -235,7 +235,7 @@ pub(crate) fn clear(args: &[NykVal]) -> Res {
     Ok(Vec::new())
 }
 
-/// A shallow copy, never frozen.
+/// A shallow copy with the same metatable, never frozen.
 pub(crate) fn clone(args: &[NykVal]) -> Res {
     let t = table_arg(args, 0, "t")?;
     Ok(vec![table_of(Table {
@@ -244,6 +244,7 @@ pub(crate) fn clone(args: &[NykVal]) -> Res {
         array_peak: t.array_peak,
         frozen: false,
         call: t.call,
+        meta: t.meta,
     })])
 }
 

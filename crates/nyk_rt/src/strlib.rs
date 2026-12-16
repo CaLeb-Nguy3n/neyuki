@@ -1212,7 +1212,7 @@ pub(crate) fn format(args: &[NykVal]) -> Res {
             }
             b's' => {
                 let value = next_arg()?;
-                let text = lossy(&to_text(value)).into_owned();
+                let text = lossy(&crate::display(value)).into_owned();
                 let text = match spec.precision {
                     Some(precision) => text.chars().take(precision).collect(),
                     None => text,

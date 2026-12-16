@@ -116,6 +116,8 @@ declare void @__nyk_module_path(ptr, i32, ptr)
 declare void @__nyk_native_module(ptr, ptr, ptr, ptr, i64)
 declare void @__nyk_print_val(i8 zeroext, i64)
 declare void @__nyk_asset(ptr, ptr, i64)
+declare void @__nyk_arith_mm(ptr, i32, i8 zeroext, i64, i8 zeroext, i64)
+declare i32 @__nyk_compare_mm(i32, i8 zeroext, i64, i8 zeroext, i64)
 
 "#;
 
@@ -340,6 +342,30 @@ define internal void @__nyk_asset(ptr %name, ptr %data, i64 %len) {
   ret void
 }
 
+; Metatables exist in libnyk_rt only, so an operator on a table is the error
+; the numeric path raises, and two tables are equal only when they are the
+; same table.
+define internal void @__nyk_arith_mm(ptr %out, i32 %op, i8 zeroext %a_tag, i64 %a_raw, i8 zeroext %b_tag, i64 %b_raw) {
+  %unm = icmp eq i32 %op, 5
+  br i1 %unm, label %neg, label %num
+neg:
+  call void @__nyk_error(ptr @.err_unary_minus)
+  unreachable
+num:
+  call void @__nyk_error(ptr @.err_number)
+  unreachable
+}
+
+define internal i32 @__nyk_compare_mm(i32 %op, i8 zeroext %a_tag, i64 %a_raw, i8 zeroext %b_tag, i64 %b_raw) {
+  %eq = icmp eq i32 %op, 0
+  br i1 %eq, label %unequal, label %order
+unequal:
+  ret i32 0
+order:
+  call void @__nyk_error(ptr @.err_number)
+  unreachable
+}
+
 ; The return area (see "Calls and multiple values"): room for at least `n`
 ; values, growing and keeping what it holds.
 @__nyk_ret_area = internal global ptr null
@@ -534,6 +560,41 @@ bad:
   unreachable
 }
 
+; Operators on tables go to their metamethods (see "metatables" in
+; crates/nyk_rt/src/lib.rs). The inline helpers test for a table only on
+; their slow paths and call these, which stay out of line.
+define internal i1 @__nyk_either_table(%NykVal %a, %NykVal %b) alwaysinline {
+  %ta = extractvalue %NykVal %a, 0
+  %tb = extractvalue %NykVal %b, 0
+  %at = icmp eq i8 %ta, 5
+  %bt = icmp eq i8 %tb, 5
+  %any = or i1 %at, %bt
+  ret i1 %any
+}
+
+; `op`: 0 `+`, 1 `-`, 2 `*`, 3 `/`, 4 `^`, 5 unary minus.
+define internal %NykVal @__nyk_arith_slow(i32 %op, %NykVal %a, %NykVal %b) noinline cold {
+  %out = alloca %NykVal
+  %ta = extractvalue %NykVal %a, 0
+  %ra = extractvalue %NykVal %a, 1
+  %tb = extractvalue %NykVal %b, 0
+  %rb = extractvalue %NykVal %b, 1
+  call void @__nyk_arith_mm(ptr %out, i32 %op, i8 zeroext %ta, i64 %ra, i8 zeroext %tb, i64 %rb)
+  %res = load %NykVal, ptr %out
+  ret %NykVal %res
+}
+
+; `op`: 0 `==`, 1 `<`, 2 `<=`.
+define internal i1 @__nyk_compare_slow(i32 %op, %NykVal %a, %NykVal %b) noinline cold {
+  %ta = extractvalue %NykVal %a, 0
+  %ra = extractvalue %NykVal %a, 1
+  %tb = extractvalue %NykVal %b, 0
+  %rb = extractvalue %NykVal %b, 1
+  %r = call i32 @__nyk_compare_mm(i32 %op, i8 zeroext %ta, i64 %ra, i8 zeroext %tb, i64 %rb)
+  %holds = icmp ne i32 %r, 0
+  ret i1 %holds
+}
+
 define internal %NykVal @__nyk_add(%NykVal %a, %NykVal %b) alwaysinline {
   %ta = extractvalue %NykVal %a, 0
   %tb = extractvalue %NykVal %b, 0
@@ -548,6 +609,12 @@ int_path:
   %ri = call %NykVal @__nyk_mk_int(i64 %sum)
   ret %NykVal %ri
 flt_path:
+  %meta = call i1 @__nyk_either_table(%NykVal %a, %NykVal %b)
+  br i1 %meta, label %meta_path, label %num_path
+meta_path:
+  %mr = call %NykVal @__nyk_arith_slow(i32 0, %NykVal %a, %NykVal %b)
+  ret %NykVal %mr
+num_path:
   %fa = call double @__nyk_as_f64(%NykVal %a)
   %fb = call double @__nyk_as_f64(%NykVal %b)
   %fsum = fadd double %fa, %fb
@@ -569,6 +636,12 @@ int_path:
   %ri = call %NykVal @__nyk_mk_int(i64 %diff)
   ret %NykVal %ri
 flt_path:
+  %meta = call i1 @__nyk_either_table(%NykVal %a, %NykVal %b)
+  br i1 %meta, label %meta_path, label %num_path
+meta_path:
+  %mr = call %NykVal @__nyk_arith_slow(i32 1, %NykVal %a, %NykVal %b)
+  ret %NykVal %mr
+num_path:
   %fa = call double @__nyk_as_f64(%NykVal %a)
   %fb = call double @__nyk_as_f64(%NykVal %b)
   %fdiff = fsub double %fa, %fb
@@ -590,6 +663,12 @@ int_path:
   %ri = call %NykVal @__nyk_mk_int(i64 %prod)
   ret %NykVal %ri
 flt_path:
+  %meta = call i1 @__nyk_either_table(%NykVal %a, %NykVal %b)
+  br i1 %meta, label %meta_path, label %num_path
+meta_path:
+  %mr = call %NykVal @__nyk_arith_slow(i32 2, %NykVal %a, %NykVal %b)
+  ret %NykVal %mr
+num_path:
   %fa = call double @__nyk_as_f64(%NykVal %a)
   %fb = call double @__nyk_as_f64(%NykVal %b)
   %fprod = fmul double %fa, %fb
@@ -600,6 +679,12 @@ flt_path:
 ; `/` is always floating point and follows IEEE 754: dividing by zero gives
 ; an infinity or NaN, not an error.
 define internal %NykVal @__nyk_div(%NykVal %a, %NykVal %b) alwaysinline {
+  %meta = call i1 @__nyk_either_table(%NykVal %a, %NykVal %b)
+  br i1 %meta, label %meta_path, label %num_path
+meta_path:
+  %mr = call %NykVal @__nyk_arith_slow(i32 3, %NykVal %a, %NykVal %b)
+  ret %NykVal %mr
+num_path:
   %fa = call double @__nyk_as_f64(%NykVal %a)
   %fb = call double @__nyk_as_f64(%NykVal %b)
   %q = fdiv double %fa, %fb
@@ -743,6 +828,12 @@ int_pow:
   %ri = call %NykVal @__nyk_mk_int(i64 %p)
   ret %NykVal %ri
 flt_path:
+  %meta = call i1 @__nyk_either_table(%NykVal %a, %NykVal %b)
+  br i1 %meta, label %meta_path, label %num_path
+meta_path:
+  %mr = call %NykVal @__nyk_arith_slow(i32 4, %NykVal %a, %NykVal %b)
+  ret %NykVal %mr
+num_path:
   %fa = call double @__nyk_as_f64(%NykVal %a)
   %fb = call double @__nyk_as_f64(%NykVal %b)
   %fp = call double @llvm.pow.f64(double %fa, double %fb)
@@ -862,8 +953,8 @@ intp:
   %ri = call %NykVal @__nyk_mk_int(i64 %ineg)
   ret %NykVal %ri
 bad:
-  call void @__nyk_error(ptr @.err_unary_minus)
-  unreachable
+  %mr = call %NykVal @__nyk_arith_slow(i32 5, %NykVal %a, %NykVal %a)
+  ret %NykVal %mr
 }
 
 define internal %NykVal @__nyk_not(%NykVal %a) alwaysinline {
@@ -923,7 +1014,16 @@ same:
   ]
 bits:
   %eq = icmp eq i64 %va, %vb
+  %is_tbl = icmp eq i8 %ta, 5
+  %differ = xor i1 %eq, true
+  %meta = and i1 %is_tbl, %differ
+  br i1 %meta, label %meta_path, label %bits_done
+bits_done:
   ret i1 %eq
+meta_path:
+  ; Two different tables: `__eq` decides.
+  %mr = call i1 @__nyk_compare_slow(i32 0, %NykVal %a, %NykVal %b)
+  ret i1 %mr
 flt:
   ; fcmp oeq: NaN ~= NaN and 0.0 == -0.0.
   %fa = bitcast i64 %va to double
@@ -1003,6 +1103,13 @@ str_path:
   %scmp = select i1 %strict, i1 %slt, i1 %sle
   ret i1 %scmp
 num_path:
+  %meta = call i1 @__nyk_either_table(%NykVal %a, %NykVal %b)
+  br i1 %meta, label %meta_path, label %flt_path
+meta_path:
+  %op = select i1 %strict, i32 1, i32 2
+  %mr = call i1 @__nyk_compare_slow(i32 %op, %NykVal %a, %NykVal %b)
+  ret i1 %mr
+flt_path:
   ; __nyk_as_f64 raises "expected number" for anything but a number.
   %fa = call double @__nyk_as_f64(%NykVal %a)
   %fb = call double @__nyk_as_f64(%NykVal %b)

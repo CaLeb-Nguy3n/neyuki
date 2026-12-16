@@ -8,7 +8,8 @@
 //! `ipairs` and `for k, v in t`), strings built by `..`, `#`, varargs,
 //! multiple return values, core builtins (`type`, `typeof`, `tostring`,
 //! `tonumber`, `int`, `float`, `assert`, `error`, `pcall`, `xpcall`, `try`,
-//! `warn`, `select`, `rawequal`, `rawget`, `rawset`, `rawlen`), the `math`,
+//! `warn`, `select`, `setmetatable`, `getmetatable`, `rawequal`, `rawget`,
+//! `rawset`, `rawlen`), metatables, the `math`,
 //! `string`,
 //! `table`, `buffer` and `os` libraries (see `stdlib.rs`), the natives that the
 //! bundled `@neyuki/io` and `@neyuki/fs` modules are written on, assets
@@ -62,8 +63,8 @@
 //! iteration order behave the same. Its address is its identity, so `==`
 //! stays pointer equality, and its elements are plain [`NykVal`]s, so it
 //! holds strings, functions and other tables alike. Tables are never freed
-//! yet, like strings and closures. Tables can be frozen (`table.freeze`);
-//! metatables are not supported.
+//! yet, like strings and closures. Tables can be frozen (`table.freeze`)
+//! and have metatables (see "metatables" below).
 //!
 //! `src/compiler/llvm/runtime.rs` in the `neyuki` crate declares the same
 //! signatures.
@@ -751,6 +752,8 @@ struct Table {
     /// runs, with the table as its first argument. Scripts cannot set it;
     /// the runtime uses it for iterators such as `string.gmatch`'s.
     call: Option<usize>,
+    /// The metatable `setmetatable` gave it (see "Metatables" below).
+    meta: Option<*mut Table>,
 }
 
 impl Table {
@@ -991,10 +994,7 @@ pub unsafe extern "C-unwind" fn __nyk_table_new(out: *mut NykVal, array_cap: u32
     unsafe { put(out, NykVal::new(TAG_TABLE, ptr as usize as i64)) }
 }
 
-/// `t[k]`. A missing key, a nil key and a NaN key read as nil; indexing
-/// anything but a table is an error, except a string, which looks the key
-/// up in the string library (so `s:upper()` works), and a buffer, which
-/// reads nil, both as in the VM.
+/// `t[k]`, through `__index` (see [`index`]).
 ///
 /// # Safety
 ///
@@ -1008,29 +1008,12 @@ pub unsafe extern "C-unwind" fn __nyk_table_get(
     k_tag: u8,
     k_raw: i64,
 ) {
-    let base = NykVal::new(t_tag, t_raw);
-    let val = if base.tag == TAG_STRING {
-        // `s:upper()` and friends: strings index the string library.
-        stdlib::library(b"string").map_or(NykVal::NIL, |lib| {
-            // SAFETY: library tables are tables of this runtime.
-            unsafe { table_mut(lib, false) }
-                .map_or(NykVal::NIL, |t| t.get(NykVal::new(k_tag, k_raw)))
-        })
-    } else if base.tag == TAG_BUFFER {
-        // Buffers have no fields; the VM reads nil too.
-        NykVal::NIL
-    } else {
-        // SAFETY: guaranteed by the caller.
-        match unsafe { table_mut(base, false) } {
-            Ok(table) => table.get(NykVal::new(k_tag, k_raw)),
-            Err(msg) => fail(&msg),
-        }
-    };
+    let val = index(NykVal::new(t_tag, t_raw), NykVal::new(k_tag, k_raw));
     // SAFETY: guaranteed by the caller.
     unsafe { put(out, val) }
 }
 
-/// `t[k] = v`; nil removes the entry. A nil or NaN key is an error.
+/// `t[k] = v`, through `__newindex` (see [`new_index`]).
 ///
 /// # Safety
 ///
@@ -1044,15 +1027,11 @@ pub unsafe extern "C-unwind" fn __nyk_table_set(
     v_tag: u8,
     v_raw: i64,
 ) {
-    // SAFETY: guaranteed by the caller.
-    let result = unsafe { table_mut(NykVal::new(t_tag, t_raw), true) }.and_then(|table| {
-        table
-            .set(NykVal::new(k_tag, k_raw), NykVal::new(v_tag, v_raw))
-            .map_err(String::from)
-    });
-    if let Err(msg) = result {
-        fail(&msg);
-    }
+    new_index(
+        NykVal::new(t_tag, t_raw),
+        NykVal::new(k_tag, k_raw),
+        NykVal::new(v_tag, v_raw),
+    );
 }
 
 /// Pushes `v` on the array part of `t`, as table constructors do for their
@@ -1071,6 +1050,273 @@ pub unsafe extern "C-unwind" fn __nyk_table_append(t_tag: u8, t_raw: i64, v_tag:
         Ok(table) => table.array.push(NykVal::new(v_tag, v_raw)),
         Err(msg) => fail(&msg),
     }
+}
+
+// ---- metatables ----------------------------------------------------------------
+//
+// As in the VM: a table's metatable customizes indexing (`__index`,
+// `__newindex`), `+ - * / ^` and unary minus (`__add`, `__sub`, `__mul`,
+// `__div`, `__pow`, `__unm`), `..` (`__concat`), `==` between two tables
+// (`__eq`), `< <= > >=` (`__lt`, `__le`, with the operands swapped for `>`
+// and `>=`), calls (`__call`), `#` (`__len`), `tostring` and `print`
+// (`__tostring`) and `pairs` (`__pairs`); `__metatable` protects it. A
+// binary operator takes the left operand's metamethod, else the right's.
+// `__mode` and `__gc` do nothing, since nothing is ever collected. The
+// arithmetic and comparison operators are inline in the generated code,
+// which calls `__nyk_arith_mm` and `__nyk_compare_mm` only when an operand
+// is a table.
+
+/// How deep `__index` and `__newindex` chains and `__call` chains may go.
+const MAX_META_CHAIN: usize = 100;
+
+/// The metamethod `event` of `val`'s metatable, if it is a table with a
+/// metatable that has one.
+fn metamethod(val: NykVal, event: &'static CStr) -> Option<NykVal> {
+    if val.tag != TAG_TABLE {
+        return None;
+    }
+    // SAFETY: table values point to tables of this runtime, and so does a
+    // metatable.
+    let meta = unsafe { (*(val.raw as usize as *const Table)).meta? };
+    let handler = unsafe { &*meta }.get(NykVal::static_str(event));
+    (handler.tag != TAG_NIL).then_some(handler)
+}
+
+/// The metamethod `event` of `a`, else of `b`.
+fn binary_metamethod(a: NykVal, b: NykVal, event: &'static CStr) -> Option<NykVal> {
+    metamethod(a, event).or_else(|| metamethod(b, event))
+}
+
+/// The first of `results`, or nil.
+fn first(results: Vec<NykVal>) -> NykVal {
+    results.first().copied().unwrap_or(NykVal::NIL)
+}
+
+/// Whether `val` can be called: a function, a builtin or a table that has
+/// `__call` (or an iterator table of this runtime).
+fn is_callable(val: NykVal) -> bool {
+    match val.tag {
+        TAG_FN | TAG_NATIVE | TAG_BUILTIN_PRINT => true,
+        // SAFETY: table values point to tables of this runtime.
+        TAG_TABLE => {
+            unsafe { &*(val.raw as usize as *const Table) }
+                .call
+                .is_some()
+                || metamethod(val, c"__call").is_some()
+        }
+        _ => false,
+    }
+}
+
+/// `base[key]`. A missing key, a nil key and a NaN key read as nil, unless
+/// the table's `__index` is a table to look in instead or a function to
+/// call with the table and the key. Indexing anything but a table is an
+/// error, except a string, which looks the key up in the string library (so
+/// `s:upper()` works), and a buffer, which reads nil, both as in the VM.
+fn index(base: NykVal, key: NykVal) -> NykVal {
+    let mut table = base;
+    for _ in 0..=MAX_META_CHAIN {
+        match table.tag {
+            TAG_STRING => {
+                return stdlib::library(b"string").map_or(NykVal::NIL, |lib| {
+                    // SAFETY: library tables are tables of this runtime.
+                    unsafe { table_mut(lib, false) }.map_or(NykVal::NIL, |t| t.get(key))
+                });
+            }
+            // Buffers have no fields; the VM reads nil too.
+            TAG_BUFFER => return NykVal::NIL,
+            _ => {}
+        }
+        // SAFETY: table values point to tables of this runtime.
+        let found = match unsafe { table_mut(table, false) } {
+            Ok(t) => t.get(key),
+            Err(msg) => fail(&msg),
+        };
+        if found.tag != TAG_NIL {
+            return found;
+        }
+        match metamethod(table, c"__index") {
+            Some(handler) if handler.tag == TAG_TABLE => table = handler,
+            Some(handler) if is_callable(handler) => {
+                return first(call_value(handler, &[table, key]));
+            }
+            _ => return NykVal::NIL,
+        }
+    }
+    fail("loop in gettable / __index chain")
+}
+
+/// `base[key] = val`; nil removes the entry. A key the table does not have
+/// goes to its `__newindex` instead, when it has one: a table to assign in
+/// or a function to call with the table, the key and the value. A frozen
+/// table, a nil or NaN key and anything but a table are errors.
+fn new_index(base: NykVal, key: NykVal, val: NykVal) {
+    let mut table = base;
+    for _ in 0..=MAX_META_CHAIN {
+        // A frozen table is an error before `__newindex` is consulted.
+        // SAFETY: table values point to tables of this runtime.
+        let absent = match unsafe { table_mut(table, true) } {
+            Ok(t) => t.meta.is_some() && t.get(key).tag == TAG_NIL,
+            Err(msg) => fail(&msg),
+        };
+        // That borrow has ended: `metamethod` reads the table and its
+        // metatable, which may be the table itself.
+        if absent && let Some(handler) = metamethod(table, c"__newindex") {
+            if handler.tag == TAG_TABLE {
+                table = handler;
+                continue;
+            }
+            if is_callable(handler) {
+                call_value(handler, &[table, key, val]);
+                return;
+            }
+        }
+        // SAFETY: as above; no other reference to the table is live here.
+        let set =
+            unsafe { table_mut(table, true) }.and_then(|t| t.set(key, val).map_err(String::from));
+        if let Err(msg) = set {
+            fail(&msg);
+        }
+        return;
+    }
+    fail("loop in settable / __newindex chain")
+}
+
+/// Calls table `callee` through its `__call`, which gets the table as its
+/// first argument (a `__call` that is a table with `__call` in turn gets
+/// that table first, and so on). Returns the number of results, which are
+/// in the return area.
+fn call_table(callee: NykVal, call_args: &[NykVal]) -> u32 {
+    let mut callee = callee;
+    let mut args = call_args.to_vec();
+    for _ in 0..MAX_META_CHAIN {
+        if callee.tag != TAG_TABLE {
+            // SAFETY: `args` holds `args.len()` values.
+            return unsafe {
+                __nyk_call_dyn(callee.tag, callee.raw, args.len() as u32, args.as_ptr())
+            };
+        }
+        let Some(handler) = metamethod(callee, c"__call") else {
+            fail("attempted to call non-function (table)");
+        };
+        args.insert(0, callee);
+        callee = handler;
+    }
+    fail("loop in __call chain")
+}
+
+/// A value as `tostring` and `print` show it: through `__tostring` for a
+/// table that has one (whose result is shown as it is), else as [`to_text`].
+fn display(val: NykVal) -> Vec<u8> {
+    match metamethod(val, c"__tostring") {
+        Some(handler) => to_text(first(call_value(handler, &[val]))),
+        None => to_text(val),
+    }
+}
+
+/// `setmetatable(t, mt)`: sets (or with nil clears) the metatable of `t`
+/// and returns `t`. A metatable with a `__metatable` field cannot be
+/// replaced.
+fn native_setmetatable(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    let Some(&tbl) = args.first() else {
+        fail("setmetatable expects table as first argument");
+    };
+    let Some(&meta) = args.get(1) else {
+        fail("setmetatable expects 2 arguments");
+    };
+    if tbl.tag != TAG_TABLE {
+        fail("setmetatable expects a table as first argument");
+    }
+    if metamethod(tbl, c"__metatable").is_some() {
+        fail("cannot change a protected metatable");
+    }
+    let meta = match meta.tag {
+        TAG_NIL => None,
+        TAG_TABLE => Some(meta.raw as usize as *mut Table),
+        _ => fail("metatable must be a table or nil"),
+    };
+    // SAFETY: table values point to tables of this runtime.
+    unsafe { (*(tbl.raw as usize as *mut Table)).meta = meta };
+    Cow::Owned(vec![tbl])
+}
+
+/// `getmetatable(v)`: the metatable of a table, or its `__metatable` field
+/// when it has one; nil for anything else.
+fn native_getmetatable(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    let Some(&val) = args.first() else {
+        fail("getmetatable expects 1 argument");
+    };
+    if let Some(protected) = metamethod(val, c"__metatable") {
+        return Cow::Owned(vec![protected]);
+    }
+    let meta = if val.tag == TAG_TABLE {
+        // SAFETY: table values point to tables of this runtime.
+        unsafe { (*(val.raw as usize as *const Table)).meta }
+            .map_or(NykVal::NIL, |m| NykVal::new(TAG_TABLE, m as usize as i64))
+    } else {
+        NykVal::NIL
+    };
+    Cow::Owned(vec![meta])
+}
+
+/// The arithmetic metamethods, in the order of `__nyk_arith_mm`'s `op`.
+const ARITH_EVENTS: [&CStr; 6] = [c"__add", c"__sub", c"__mul", c"__div", c"__pow", c"__unm"];
+
+/// The slow path of `+ - * / ^` (`op` 0 to 4) and unary minus (`op` 5,
+/// with `b` unused) when an operand is a table: its metamethod's first
+/// result, or the error the numeric path would raise.
+///
+/// # Safety
+///
+/// `out` must be valid for writing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn __nyk_arith_mm(
+    out: *mut NykVal,
+    op: u32,
+    a_tag: u8,
+    a_raw: i64,
+    b_tag: u8,
+    b_raw: i64,
+) {
+    let (a, b) = (NykVal::new(a_tag, a_raw), NykVal::new(b_tag, b_raw));
+    let Some(&event) = ARITH_EVENTS.get(op as usize) else {
+        fail("invalid arithmetic operator");
+    };
+    let val = if event == c"__unm" {
+        match metamethod(a, event) {
+            Some(handler) => first(call_value(handler, &[a])),
+            None => fail("unary minus expects a number"),
+        }
+    } else {
+        match binary_metamethod(a, b, event) {
+            Some(handler) => first(call_value(handler, &[a, b])),
+            None => fail("expected number"),
+        }
+    };
+    // SAFETY: guaranteed by the caller.
+    unsafe { put(out, val) }
+}
+
+/// The slow path of `==` between two different tables (`op` 0) and of `<`
+/// (1) and `<=` (2) when an operand is a table: whether the metamethod's
+/// first result is truthy. Without one, two tables are unequal, and an
+/// ordering is the error the numeric path would raise.
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn __nyk_compare_mm(
+    op: u32,
+    a_tag: u8,
+    a_raw: i64,
+    b_tag: u8,
+    b_raw: i64,
+) -> u32 {
+    let (a, b) = (NykVal::new(a_tag, a_raw), NykVal::new(b_tag, b_raw));
+    let handler = match op {
+        0 if a.tag == TAG_TABLE && b.tag == TAG_TABLE => binary_metamethod(a, b, c"__eq"),
+        0 => None,
+        1 => Some(binary_metamethod(a, b, c"__lt").unwrap_or_else(|| fail("expected number"))),
+        _ => Some(binary_metamethod(a, b, c"__le").unwrap_or_else(|| fail("expected number"))),
+    };
+    handler.is_some_and(|h| first(call_value(h, &[a, b])).is_truthy()) as u32
 }
 
 // ---- strings -----------------------------------------------------------------
@@ -1107,7 +1353,8 @@ fn to_text(val: NykVal) -> Vec<u8> {
     }
 }
 
-/// `a .. b`.
+/// `a .. b`, or `__concat` when an operand is a table that has it. Without
+/// one, a table is `table`, not its `__tostring`, as in the VM.
 ///
 /// # Safety
 ///
@@ -1121,14 +1368,22 @@ pub unsafe extern "C-unwind" fn __nyk_concat(
     b_tag: u8,
     b_raw: i64,
 ) {
-    let mut text = to_text(NykVal::new(a_tag, a_raw));
-    text.extend_from_slice(&to_text(NykVal::new(b_tag, b_raw)));
+    let (a, b) = (NykVal::new(a_tag, a_raw), NykVal::new(b_tag, b_raw));
+    let val = if (a.tag == TAG_TABLE || b.tag == TAG_TABLE)
+        && let Some(handler) = binary_metamethod(a, b, c"__concat")
+    {
+        first(call_value(handler, &[a, b]))
+    } else {
+        let mut text = to_text(a);
+        text.extend_from_slice(&to_text(b));
+        NykVal::string(&text)
+    };
     // SAFETY: guaranteed by the caller.
-    unsafe { put(out, NykVal::string(&text)) }
+    unsafe { put(out, val) }
 }
 
 /// `#v`: the byte length of a string, or the length of the array part of a
-/// table.
+/// table, or what its `__len` returns.
 ///
 /// # Safety
 ///
@@ -1137,6 +1392,11 @@ pub unsafe extern "C-unwind" fn __nyk_concat(
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn __nyk_len(out: *mut NykVal, tag: u8, raw: i64) {
     let val = NykVal::new(tag, raw);
+    if let Some(handler) = metamethod(val, c"__len") {
+        let len = first(call_value(handler, &[val]));
+        // SAFETY: guaranteed by the caller.
+        return unsafe { put(out, len) };
+    }
     let len = match tag {
         // SAFETY: guaranteed by the caller.
         TAG_STRING => unsafe { val.str_bytes() }.len() as i64,
@@ -1338,6 +1598,16 @@ static NATIVES: &[NativeEntry] = &[
         global: true,
         func: Func::Core(native_xpcall),
     },
+    NativeEntry {
+        name: "setmetatable",
+        global: true,
+        func: Func::Core(native_setmetatable),
+    },
+    NativeEntry {
+        name: "getmetatable",
+        global: true,
+        func: Func::Core(native_getmetatable),
+    },
 ];
 
 /// `type(v)`: `"nil"`, `"boolean"`, `"number"`, `"string"`, `"table"` or
@@ -1354,14 +1624,14 @@ fn native_typeof(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     Cow::Owned(vec![NykVal::static_str(val.typeof_cstr())])
 }
 
-/// `tostring(v)`: converts a value to a string.
+/// `tostring(v)`: converts a value to a string, through `__tostring`.
 fn native_tostring(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     let val = args.first().copied().unwrap_or(NykVal::NIL);
     let out = match val.tag {
         TAG_STRING => val,
         TAG_NIL => NykVal::static_str(c"nil"),
         TAG_BOOL => NykVal::static_str(if val.raw != 0 { c"true" } else { c"false" }),
-        TAG_TABLE => NykVal::static_str(c"table"),
+        TAG_TABLE => NykVal::string(&display(val)),
         TAG_FN => NykVal::static_str(c"function"),
         TAG_BUILTIN_PRINT => NykVal::static_str(c"native function(print)"),
         _ => NykVal::string(&to_text(val)),
@@ -1705,13 +1975,18 @@ fn native_next(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     }
 }
 
-/// `pairs(t)`: returns `next, t, nil`.
+/// `pairs(t)`: returns `next, t, nil`, or what its `__pairs` returns.
 fn native_pairs(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     let Some(&tbl) = args.first() else {
         fail("pairs expects a table");
     };
     if tbl.tag != TAG_TABLE {
         fail("pairs expects a table");
+    }
+    if let Some(handler) = metamethod(tbl, c"__pairs") {
+        let mut results = call_value(handler, &[tbl]);
+        results.resize(3, NykVal::NIL);
+        return Cow::Owned(results);
     }
     Cow::Owned(vec![NykVal::native(NATIVE_NEXT), tbl, NykVal::NIL])
 }
@@ -1865,7 +2140,7 @@ pub unsafe extern "C-unwind" fn __nyk_call_dyn(
                 with_self.extend_from_slice(call_args);
                 return set_results(&call_native(entry, &with_self));
             }
-            None
+            return call_table(callee, call_args);
         }
         _ => None,
     };
@@ -1942,7 +2217,7 @@ fn print_values(vals: &[NykVal]) {
         if i > 0 {
             line.push(b'\t');
         }
-        line.extend_from_slice(&to_text(v));
+        line.extend_from_slice(&display(v));
     }
     line.push(b'\n');
     write_stdout(&line);
@@ -1952,7 +2227,7 @@ fn print_values(vals: &[NykVal]) {
 /// the generated `print` calls it for each argument.
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn __nyk_print_val(tag: u8, raw: i64) {
-    write_stdout(&to_text(NykVal::new(tag, raw)));
+    write_stdout(&display(NykVal::new(tag, raw)));
 }
 
 /// One step of direct table iteration (`for k, v in t` or `for k, v in pairs(t)`),
