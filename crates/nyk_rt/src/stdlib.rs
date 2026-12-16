@@ -17,8 +17,8 @@ use std::collections::HashMap;
 use crate::args::{set_field, table_of};
 use crate::{Func, NATIVES, NativeEntry, NykVal, Table};
 use crate::{
-    bitlib, bufferlib, corolib, fslib, iolib, jsonlib, mathlib, netlib, oslib, strlib, tablelib,
-    tasklib, utf8lib,
+    bitlib, bufferlib, corolib, cryptolib, fslib, iolib, jsonlib, mathlib, netlib, oslib, strlib,
+    tablelib, tasklib, utf8lib,
 };
 
 /// A library function: `"<lib>.<name>"` goes into that library's table.
@@ -276,6 +276,29 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     lib!("process.wait", netlib::process_wait),
     lib!("process.kill", netlib::process_kill),
     lib!("process.isRunning", netlib::process_is_running),
+    // @neyuki/crypto
+    intrinsic!("__crypto_hash", cryptolib::hash),
+    intrinsic!("__crypto_hmac", cryptolib::hmac),
+    intrinsic!("__crypto_equals", cryptolib::equals),
+    intrinsic!("__crypto_pbkdf2", cryptolib::pbkdf2),
+    intrinsic!("__crypto_hkdf", cryptolib::hkdf),
+    intrinsic!("__crypto_password_hash", cryptolib::password_hash),
+    intrinsic!("__crypto_password_verify", cryptolib::password_verify),
+    intrinsic!("__crypto_generate_key", cryptolib::generate_key),
+    intrinsic!("__crypto_encrypt", cryptolib::encrypt),
+    intrinsic!("__crypto_decrypt", cryptolib::decrypt),
+    intrinsic!("__crypto_generate_keypair", cryptolib::generate_keypair),
+    intrinsic!("__crypto_public_key", cryptolib::public_key),
+    intrinsic!("__crypto_sign", cryptolib::sign),
+    intrinsic!("__crypto_verify", cryptolib::verify),
+    intrinsic!("__crypto_public_encrypt", cryptolib::public_encrypt),
+    intrinsic!("__crypto_private_decrypt", cryptolib::private_decrypt),
+    intrinsic!("__crypto_shared_secret", cryptolib::shared_secret),
+    intrinsic!("__crypto_random_bytes", cryptolib::random_bytes),
+    intrinsic!("__crypto_random_int", cryptolib::random_int),
+    intrinsic!("__crypto_uuid", cryptolib::uuid),
+    intrinsic!("__crypto_encode", cryptolib::encode),
+    intrinsic!("__crypto_decode", cryptolib::decode),
 ];
 
 /// The libraries this runtime has, as `require` and the globals name them.

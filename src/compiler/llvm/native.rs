@@ -38,7 +38,7 @@ project file under the constant start of a built name (require(`dir/{x}`))
 too, the libraries of the native packages it requires (for the target)
 are embedded, and so are
 the standard libraries math, string, table, buffer, os, coroutine, task, bit, utf8, json,
-@neyuki/io, @neyuki/fs and @neyuki/net. The project's assets ([app] assets in neyuki.toml, else the
+@neyuki/io, @neyuki/fs, @neyuki/net and @neyuki/crypto. The project's assets ([app] assets in neyuki.toml, else the
 assets directory if there is one, plus every --asset) are embedded in the
 executable, where fs.read and fs.readBuffer find them.
 

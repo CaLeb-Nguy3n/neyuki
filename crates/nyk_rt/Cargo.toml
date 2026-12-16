@@ -24,8 +24,25 @@ corosensei = "0.3"
 base64 = "0.22"
 # `@neyuki/net` WebSocket handshakes and `wss://` TLS, with the VM's crates.
 native-tls = "0.2"
+# `@neyuki/crypto`, with the VM's RustCrypto / dalek crates.
+aes-gcm = "0.11"
+argon2 = "0.6"
+bcrypt = "0.16"
+blake2 = "0.11"
+chacha20poly1305 = "0.11"
+ed25519-dalek = { version = "3", features = ["rand_core", "pkcs8", "pem"] }
+hkdf = "0.13"
+hmac = "0.13"
+md-5 = "0.11"
+pbkdf2 = "0.13"
+pkcs8 = { version = "0.11", features = ["pem", "std"] }
 rand = "0.10"
-sha1 = "0.11"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+sha1 = { version = "0.11", features = ["oid"] }
+sha2 = "0.11"
+sha3 = "0.12"
+subtle = "2"
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 
 [target.'cfg(windows)'.dependencies]
 schannel = ">=0.1.23, <0.1.28"

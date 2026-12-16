@@ -3380,3 +3380,37 @@ err(a.send, a, \"x\")
         Expect::SameAsVm,
     );
 }
+
+#[test]
+fn crypto_matches_the_vm() {
+    check_extern_case(
+        "crypto",
+        "\
+local crypto = require(\"@neyuki/crypto\")
+print(crypto.hash(\"hello\", \"sha256\"))
+print(crypto.hmac(\"hello\", \"secret\", \"sha256\", \"base64url\"))
+print(crypto.equals(\"abc\", \"abc\"), crypto.equals(\"abc\", \"abd\"))
+print(crypto.pbkdf2(\"pass\", \"salt\", { iterations = 100, length = 16 }))
+print(crypto.hkdf(crypto.encode(\"secretkey\", \"hex\"), { salt = \"salt\", info = \"info\", length = 16, encoding = \"hex\" }))
+print(crypto.encode(\"hello\", \"base64\"), crypto.decode(crypto.encode(\"hello\", \"base64\"), \"base64\"))
+print(crypto.encode(\"hi\", \"hex\"), crypto.decode(\"6869\", \"hex\"))
+
+local key = crypto.generateKey(\"aes-256-gcm\")
+local ct = crypto.encrypt(\"payload\", key, { algorithm = \"aes-256-gcm\", aad = \"aad\" })
+print(crypto.decrypt(ct, key, { algorithm = \"aes-256-gcm\", aad = \"aad\" }))
+
+local kp = crypto.generateKeyPair(\"ed25519\")
+local sig = crypto.sign(\"msg\", kp.privateKey)
+print(crypto.verify(\"msg\", sig, kp.publicKey), crypto.verify(\"msg2\", sig, kp.publicKey))
+
+local a = crypto.generateKeyPair(\"x25519\")
+local b = crypto.generateKeyPair(\"x25519\")
+print(crypto.sharedSecret(a.privateKey, b.publicKey) == crypto.sharedSecret(b.privateKey, a.publicKey))
+
+local id = crypto.uuid()
+print(#id, string.sub(id, 15, 15))
+print(crypto.randomInt(10, 10))
+",
+        Expect::SameAsVm,
+    );
+}
