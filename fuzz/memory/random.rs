@@ -10,7 +10,7 @@
 
 use std::cell::RefCell;
 
-use rand::Rng;
+use rand::RngExt;
 use rand::rngs::StdRng;
 
 use super::super::corpus::{Corpus, INTERESTING_U64, sandbox_vm};
@@ -38,16 +38,16 @@ fn regressions() {
 }
 
 fn generate(_corpus: &Corpus, rng: &mut StdRng) -> Vec<u8> {
-    let n = rng.gen_range(10..400);
+    let n = rng.random_range(10..400);
     let mut bytes = Vec::with_capacity(n * 3);
     for _ in 0..n {
         // Mostly node building and linking, so graphs get big enough.
-        let op = if rng.gen_bool(0.5) {
-            rng.gen_range(0..4)
+        let op = if rng.random_bool(0.5) {
+            rng.random_range(0..4)
         } else {
-            rng.r#gen()
+            rng.random()
         };
-        bytes.extend_from_slice(&[op, rng.r#gen(), rng.r#gen()]);
+        bytes.extend_from_slice(&[op, rng.random(), rng.random()]);
     }
     bytes
 }

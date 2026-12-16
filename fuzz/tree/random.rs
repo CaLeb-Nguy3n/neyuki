@@ -2,7 +2,7 @@
 //! and formatter. Whatever the compiler emits must also pass the bytecode
 //! verifier, or `neyuki compile` would write files `neyuki run` rejects.
 
-use rand::Rng;
+use rand::RngExt;
 use rand::rngs::StdRng;
 
 use super::super::corpus::{Corpus, mutate_text};
@@ -30,7 +30,7 @@ fn generate(corpus: &Corpus, rng: &mut StdRng) -> Vec<u8> {
     let source = corpus.source(rng).to_string();
     let other = corpus.source(rng).to_string();
     let mut text = mutate_text(rng, &source, &other);
-    if rng.gen_ratio(1, 4) {
+    if rng.random_ratio(1, 4) {
         text = mutate_text(rng, &text, &other);
     }
     text.into_bytes()

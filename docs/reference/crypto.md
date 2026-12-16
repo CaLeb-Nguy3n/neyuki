@@ -91,7 +91,7 @@ Encrypts a short message, such as a symmetric key, with RSA-OAEP.
 
 Reverses `publicEncrypt`.
 
-RSA private-key operations (`privateDecrypt`, and `sign` with an RSA key) are not constant-time ([RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071)): an attacker who can time many of them over a network may recover the key. Use them for local tools, not in a server that decrypts or signs on request; prefer Ed25519 and X25519 there.
+RSA private-key operations (`privateDecrypt`, and `sign` with an RSA key) run in constant time, and decryption is also blinded, so they are safe to use in a server (this fixed [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071), the Marvin attack). Ed25519 and X25519 are still faster and their keys much smaller.
 
 ## crypto.sharedSecret(privateKey: string, publicKey: string, options: table?): string
 

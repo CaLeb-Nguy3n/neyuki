@@ -31,7 +31,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use rand::RngCore;
+use rand::Rng;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use sha1::{Digest, Sha1};
 
 use crate::vm::libs::args::{frozen, number};
@@ -848,11 +850,11 @@ fn ws_frame(opcode: u8, payload: &[u8], masked: bool) -> Vec<u8> {
         frame.extend_from_slice(payload);
         return frame;
     }
-    // `OsRng` rather than `thread_rng`: a connection still open when its
+    // `SysRng` rather than `rand::rng`: a connection still open when its
     // thread ends sends its close frame from a thread-local destructor,
-    // where `thread_rng` may already be gone.
+    // where `rand::rng` may already be gone.
     let mut mask = [0u8; 4];
-    rand::rngs::OsRng.fill_bytes(&mut mask);
+    UnwrapErr(SysRng).fill_bytes(&mut mask);
     frame.extend_from_slice(&mask);
     frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
     frame
@@ -905,7 +907,7 @@ fn ws_connect(
     };
 
     let mut nonce = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut nonce);
+    rand::rng().fill_bytes(&mut nonce);
     let key = BASE64.encode(nonce);
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\

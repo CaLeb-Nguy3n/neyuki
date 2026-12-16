@@ -10,26 +10,27 @@
 //! `lib/crypto.nyk` validates arguments and provides the user-facing API on
 //! top of these.
 
-use aes_gcm::aead::generic_array::typenum::Unsigned;
+use aes_gcm::aead::array::typenum::Unsigned;
 use aes_gcm::aead::{Aead, AeadCore, KeyInit, KeySizeUser, Nonce, Payload};
 use argon2::Argon2;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::{PasswordHash, PasswordHasher, PasswordVerifier};
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::{Engine, alphabet};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, Mac, SimpleHmac};
 use pkcs8::der::asn1::{BitStringRef, OctetStringRef};
 use pkcs8::der::{Decode, Encode, EncodePem};
 use pkcs8::spki::{AlgorithmIdentifierRef, SubjectPublicKeyInfoRef};
 use pkcs8::{
     DecodePrivateKey, DecodePublicKey, Document, EncodePrivateKey, EncodePublicKey, LineEnding,
-    ObjectIdentifier, PrivateKeyInfo, SecretDocument,
+    ObjectIdentifier, PrivateKeyInfoRef, SecretDocument,
 };
-use rand::rngs::OsRng;
-use rand::{Rng, RngCore};
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::{Rng, RngExt};
 use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
 use rsa::signature::{RandomizedSigner, SignatureEncoding, Signer, Verifier};
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
+use rsa::{Oaep, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use sha2::Digest;
 use subtle::ConstantTimeEq;
 use x25519_dalek::StaticSecret;
@@ -298,46 +299,61 @@ fn utf8(bytes: Vec<u8>, what: &str) -> Result<String, String> {
         .map_err(|_| format!("{} is not valid UTF-8; keep it hex or base64 encoded", what))
 }
 
+/// The operating system's random source, for keys, nonces and salts. It
+/// panics if the OS cannot supply randomness, as `OsRng` did before it.
+fn os_rng() -> UnwrapErr<SysRng> {
+    UnwrapErr(SysRng)
+}
+
 // ---------------------------------------------------------------------------
 // Hashing, MACs and key derivation
 // ---------------------------------------------------------------------------
 
-/// Runs `$body` with `$D` bound to the digest type named by `$algorithm`,
-/// limited to the digests that can also drive HMAC (BLAKE2 keys itself
-/// natively and has no eager block interface for HMAC to wrap).
+/// Runs `$body` with `$D` bound to the digest type named by `$algorithm`
+/// and `$M` to HMAC over it, limited to the digests that can also drive HMAC
+/// (BLAKE2 keys itself natively). SHA-3 has no eager block interface, so it
+/// goes through `SimpleHmac`, which computes the same MAC.
 macro_rules! with_hmac_digest {
-    ($algorithm:expr, $D:ident => $body:expr) => {
+    ($algorithm:expr, $D:ident, $M:ident => $body:expr) => {
         match $algorithm {
             "md5" => {
                 type $D = md5::Md5;
+                type $M = Hmac<$D>;
                 $body
             }
             "sha1" => {
                 type $D = sha1::Sha1;
+                type $M = Hmac<$D>;
                 $body
             }
             "sha224" => {
                 type $D = sha2::Sha224;
+                type $M = Hmac<$D>;
                 $body
             }
             "sha256" => {
                 type $D = sha2::Sha256;
+                type $M = Hmac<$D>;
                 $body
             }
             "sha384" => {
                 type $D = sha2::Sha384;
+                type $M = Hmac<$D>;
                 $body
             }
             "sha512" => {
                 type $D = sha2::Sha512;
+                type $M = Hmac<$D>;
                 $body
             }
             "sha3-256" => {
                 type $D = sha3::Sha3_256;
+                type $M = SimpleHmac<$D>;
                 $body
             }
             "sha3-512" => {
                 type $D = sha3::Sha3_512;
+                type $M = SimpleHmac<$D>;
                 $body
             }
             other @ ("blake2b" | "blake2s") => Err(format!(
@@ -361,7 +377,7 @@ macro_rules! with_digest {
                 type $D = blake2::Blake2s256;
                 $body
             }
-            other => with_hmac_digest!(other, $D => $body),
+            other => with_hmac_digest!(other, $D, _M => $body),
         }
     };
 }
@@ -380,9 +396,9 @@ fn builtin_hmac(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let key = str_arg(args, 1, "key")?;
     let data = str_arg(args, 2, "s")?;
     let encoding = encoding_arg(args, 3)?;
-    with_hmac_digest!(algorithm, D => {
+    with_hmac_digest!(algorithm, _D, M => {
         // HMAC accepts keys of any length, so this cannot fail.
-        let mut mac = <Hmac<D> as Mac>::new_from_slice(key.as_bytes())
+        let mut mac = M::new_from_slice(key.as_bytes())
             .map_err(|err| format!("invalid hmac key: {}", err))?;
         mac.update(data.as_bytes());
         Ok(string_value(encode(&mac.finalize().into_bytes(), encoding)))
@@ -410,8 +426,10 @@ fn builtin_pbkdf2(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let iterations =
         u32::try_from(iterations).map_err(|_| "iterations is too large".to_string())?;
     let mut out = vec![0u8; length];
-    with_hmac_digest!(algorithm, D => {
-        pbkdf2::pbkdf2_hmac::<D>(password.as_bytes(), salt.as_bytes(), iterations, &mut out);
+    with_hmac_digest!(algorithm, _D, M => {
+        // HMAC accepts keys of any length, so this cannot fail.
+        pbkdf2::pbkdf2::<M>(password.as_bytes(), salt.as_bytes(), iterations, &mut out)
+            .map_err(|err| format!("invalid pbkdf2 password: {}", err))?;
         Ok(string_value(encode(&out, encoding)))
     })
 }
@@ -427,9 +445,9 @@ fn builtin_hkdf(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     // binary and so arrives encoded like every other key.
     let key = decode(key, encoding, "key")?;
     let mut out = vec![0u8; length];
-    with_hmac_digest!(algorithm, D => {
+    with_hmac_digest!(algorithm, _D, M => {
         let salt = if salt.is_empty() { None } else { Some(salt.as_bytes()) };
-        hkdf::Hkdf::<D>::new(salt, &key)
+        hkdf::GenericHkdf::<M>::new(salt, &key)
             .expand(info.as_bytes(), &mut out)
             .map_err(|_| "length is too large for hkdf (at most 255 hash lengths)".to_string())?;
         Ok(string_value(encode(&out, encoding)))
@@ -462,9 +480,8 @@ fn builtin_password_hash(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, Str
             )
             .map_err(|err| format!("invalid argon2 parameters: {}", err))?;
             let hasher = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-            let salt = SaltString::generate(&mut OsRng);
             hasher
-                .hash_password(password.as_bytes(), &salt)
+                .hash_password(password.as_bytes())
                 .map_err(|err| format!("argon2 failed: {}", err))?
                 .to_string()
         }
@@ -501,7 +518,7 @@ fn builtin_password_verify(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, S
         }
         match Argon2::default().verify_password(password.as_bytes(), &parsed) {
             Ok(()) => true,
-            Err(argon2::password_hash::Error::Password) => false,
+            Err(argon2::password_hash::Error::PasswordInvalid) => false,
             Err(err) => return Err(format!("invalid argon2 hash: {}", err)),
         }
     } else if hash.starts_with("$2") {
@@ -556,7 +573,7 @@ fn cipher_key<A: KeyInit>(key: &[u8]) -> Result<A, String> {
 fn seal<A: Aead + KeyInit>(key: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
     let cipher = cipher_key::<A>(key)?;
     let mut nonce = Nonce::<A>::default();
-    OsRng.fill_bytes(nonce.as_mut_slice());
+    os_rng().fill_bytes(nonce.as_mut_slice());
     let sealed = cipher
         .encrypt(
             &nonce,
@@ -580,7 +597,10 @@ fn open<A: Aead + KeyInit>(key: &[u8], data: &[u8], aad: &[u8]) -> Result<Vec<u8
     }
     let (nonce, sealed) = data.split_at(nonce_len);
     cipher
-        .decrypt(Nonce::<A>::from_slice(nonce), Payload { msg: sealed, aad })
+        .decrypt(
+            &Nonce::<A>::try_from(nonce).map_err(|_| "ciphertext is too short".to_string())?,
+            Payload { msg: sealed, aad },
+        )
         .map_err(|_| "decryption failed: wrong key, corrupted data or mismatched aad".to_string())
 }
 
@@ -589,7 +609,7 @@ fn builtin_generate_key(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, Stri
     let encoding = encoding_arg(args, 1)?;
     with_cipher!(algorithm, A => {
         let mut key = vec![0u8; A::key_size()];
-        OsRng.fill_bytes(&mut key);
+        os_rng().fill_bytes(&mut key);
         Ok(string_value(encode(&key, encoding)))
     })
 }
@@ -667,12 +687,12 @@ impl PrivateKey {
             PrivateKey::X25519(key) => OctetStringRef::new(&key.to_bytes())
                 .and_then(|scalar| scalar.to_der())
                 .and_then(|scalar| {
-                    PrivateKeyInfo::new(
+                    PrivateKeyInfoRef::new(
                         AlgorithmIdentifierRef {
                             oid: X25519_OID,
                             parameters: None,
                         },
-                        &scalar,
+                        OctetStringRef::new(&scalar)?,
                     )
                     .to_pem(LineEnding::LF)
                 })
@@ -721,7 +741,7 @@ fn parse_private_key(pem: &str) -> Result<PrivateKey, String> {
     }
     let document = SecretDocument::from_pkcs8_pem(pem)
         .map_err(|err| format!("invalid private key: {}", err))?;
-    let info: PrivateKeyInfo = document
+    let info: PrivateKeyInfoRef = document
         .decode_msg()
         .map_err(|err| format!("invalid private key: {}", err))?;
     match info.algorithm.oid {
@@ -732,7 +752,7 @@ fn parse_private_key(pem: &str) -> Result<PrivateKey, String> {
             .map(PrivateKey::Ed25519)
             .map_err(|err| format!("invalid ed25519 private key: {}", err)),
         X25519_OID => {
-            let scalar = OctetStringRef::from_der(info.private_key)
+            let scalar = <&OctetStringRef>::from_der(info.private_key.as_bytes())
                 .map_err(|err| format!("invalid x25519 private key: {}", err))?;
             let scalar: [u8; 32] = scalar
                 .as_bytes()
@@ -787,12 +807,12 @@ fn builtin_generate_keypair(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, 
             if !(1024..=8192).contains(&bits) {
                 return Err("bits must be between 1024 and 8192".to_string());
             }
-            RsaPrivateKey::new(&mut OsRng, bits)
+            RsaPrivateKey::new(&mut os_rng(), bits)
                 .map(PrivateKey::Rsa)
                 .map_err(|err| format!("rsa key generation failed: {}", err))?
         }
-        "ed25519" => PrivateKey::Ed25519(SigningKey::generate(&mut OsRng)),
-        "x25519" => PrivateKey::X25519(StaticSecret::random_from_rng(OsRng)),
+        "ed25519" => PrivateKey::Ed25519(SigningKey::generate(&mut os_rng())),
+        "x25519" => PrivateKey::X25519(StaticSecret::random_from_rng(&mut os_rng())),
         other => return Err(format!("unknown key algorithm, '{}'", other)),
     };
     Ok(vec![
@@ -847,7 +867,7 @@ fn rsa_sign(
     match padding {
         "pss" => with_rsa_digest!(hash, D => {
             let signer = rsa::pss::SigningKey::<D>::new(key);
-            Ok(signer.sign_with_rng(&mut OsRng, message).to_vec())
+            Ok(signer.sign_with_rng(&mut os_rng(), message).to_vec())
         }),
         "pkcs1" => with_rsa_digest!(hash, D => {
             let signer = rsa::pkcs1v15::SigningKey::<D>::new(key);
@@ -938,7 +958,7 @@ fn builtin_public_encrypt(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, St
         return Err("publicEncrypt needs an rsa key".to_string());
     };
     let sealed = with_rsa_digest!(hash, D => {
-        key.encrypt(&mut OsRng, Oaep::new::<D>(), message.as_bytes())
+        key.encrypt(&mut os_rng(), Oaep::<D>::new(), message.as_bytes())
             .map_err(|err| format!("rsa encryption failed: {}", err))
     })?;
     Ok(string_value(encode(&sealed, encoding)))
@@ -954,7 +974,7 @@ fn builtin_private_decrypt(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, S
     };
     let data = decode(ciphertext, encoding, "s")?;
     let plaintext = with_rsa_digest!(hash, D => {
-        key.decrypt(Oaep::new::<D>(), &data)
+        key.decrypt_blinded(&mut os_rng(), Oaep::<D>::new(), &data)
             .map_err(|_| "rsa decryption failed: wrong key or corrupted data".to_string())
     })?;
     Ok(string_value(utf8(plaintext, "decrypted data")?))
@@ -987,7 +1007,7 @@ fn builtin_random_bytes(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, Stri
     let length = length_arg(args, 0, "n")?;
     let encoding = encoding_arg(args, 1)?;
     let mut bytes = vec![0u8; length];
-    OsRng.fill_bytes(&mut bytes);
+    os_rng().fill_bytes(&mut bytes);
     Ok(string_value(encode(&bytes, encoding)))
 }
 
@@ -997,14 +1017,14 @@ fn builtin_random_int(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String
     if min > max {
         return Err("min must not be greater than max".to_string());
     }
-    let value = OsRng.gen_range(min..=max);
+    let value = os_rng().random_range(min..=max);
     Ok(vec![Value::int(value)])
 }
 
 /// A random (version 4) UUID [RFC 9562].
 fn builtin_uuid(_vm: &mut VM, _args: &[Value]) -> Result<Vec<Value>, String> {
     let mut bytes = [0u8; 16];
-    OsRng.fill_bytes(&mut bytes);
+    os_rng().fill_bytes(&mut bytes);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let hex = encode(&bytes, Encoding::Hex);

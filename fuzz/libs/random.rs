@@ -6,7 +6,7 @@
 //! payload string, handed to the script the selector picks as `input`, `n1`
 //! and `n2`.
 
-use rand::Rng;
+use rand::RngExt;
 use rand::rngs::StdRng;
 
 use super::super::corpus::{Corpus, INTERESTING_U64, mutate_bytes, sandbox_vm};
@@ -197,21 +197,23 @@ const SEEDS: &[&[&str]] = &[
 ];
 
 fn generate(_corpus: &Corpus, rng: &mut StdRng) -> Vec<u8> {
-    let selector = rng.gen_range(0..SCRIPTS.len());
+    let selector = rng.random_range(0..SCRIPTS.len());
     let mut bytes = vec![selector as u8];
     for _ in 0..2 {
-        let n: i64 = match rng.gen_range(0..4) {
-            0 => INTERESTING_U64[rng.gen_range(0..INTERESTING_U64.len())] as i64,
-            1 => (INTERESTING_U64[rng.gen_range(0..INTERESTING_U64.len())] as i64).wrapping_neg(),
-            2 => rng.gen_range(-70..70),
-            _ => rng.r#gen(),
+        let n: i64 = match rng.random_range(0..4) {
+            0 => INTERESTING_U64[rng.random_range(0..INTERESTING_U64.len())] as i64,
+            1 => {
+                (INTERESTING_U64[rng.random_range(0..INTERESTING_U64.len())] as i64).wrapping_neg()
+            }
+            2 => rng.random_range(-70..70),
+            _ => rng.random(),
         };
         bytes.extend_from_slice(&n.to_le_bytes());
     }
     let seeds = SEEDS[selector];
-    let mut payload = seeds[rng.gen_range(0..seeds.len())].as_bytes().to_vec();
-    let other = seeds[rng.gen_range(0..seeds.len())].as_bytes();
-    if rng.gen_ratio(4, 5) {
+    let mut payload = seeds[rng.random_range(0..seeds.len())].as_bytes().to_vec();
+    let other = seeds[rng.random_range(0..seeds.len())].as_bytes();
+    if rng.random_ratio(4, 5) {
         mutate_bytes(rng, &mut payload, other);
     }
     bytes.extend(payload);

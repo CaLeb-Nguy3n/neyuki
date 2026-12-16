@@ -19,21 +19,7 @@ all-features = true
 # crates always do.
 unmaintained = "all"
 yanked = "deny"
-ignore = [
-    # Marvin Attack: `rsa` decryption and signing leak timing that a remote
-    # attacker can use to recover the private key. There is no fixed release
-    # (0.10 is still in prerelease). lib/crypto.nyk and
-    # docs/reference/crypto.md warn against RSA decryption and signing in a
-    # network service and point to ed25519/x25519. Remove once a fixed `rsa`
-    # ships.
-    { id = "RUSTSEC-2023-0071", reason = "no fixed rsa release yet; RSA private-key ops are documented as unsuitable for network-facing use" },
-    # AVX-512 backend scalar multiplication bug in `curve25519-dalek` 4.1.3
-    # (fixed in 5.1.0, which `ed25519-dalek` 2.2.0 and `x25519-dalek` 2.0.1
-    # do not accept yet because both require `^4`). For 4.0.0-4.1.3 the
-    # AVX-512 backend is only enabled on nightly Rust, so stable builds are
-    # unaffected. Remove once both dependents support `curve25519-dalek` 5.1+.
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 AVX-512 backend is nightly-only, so stable builds are unaffected; dependents still require ^4" },
-]
+ignore = []
 
 [licenses]
 # Licenses compatible with distributing Neyuki under MIT OR Apache-2.0. Crates offered

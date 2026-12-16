@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use num_bigint::{BigInt, Sign};
 use num_traits::{FromPrimitive, Signed, ToPrimitive};
 use rand::rngs::StdRng;
-use rand::{Rng, RngCore, SeedableRng};
+use rand::{Rng, RngExt, SeedableRng};
 
 use crate::vm::libs::args::number_arg;
 use crate::vm::machine::VM;
@@ -13,7 +13,7 @@ use crate::vm::value::{Value, ValueView, VmTable};
 
 thread_local! {
     /// Seeded from the OS until a script calls `math.randomseed`.
-    static RNG: RefCell<StdRng> = RefCell::new(StdRng::from_entropy());
+    static RNG: RefCell<StdRng> = RefCell::new(rand::make_rng());
 }
 
 fn with_rng<T>(f: impl FnOnce(&mut StdRng) -> T) -> T {
@@ -383,7 +383,7 @@ fn integer_bound(value: &Value, name: &str) -> Result<BigInt, String> {
 /// sampling over the range's bytes.
 fn random_between(min: BigInt, max: BigInt) -> Value {
     if let (Some(lo), Some(hi)) = (min.to_i64(), max.to_i64()) {
-        return Value::int(with_rng(|rng| rng.gen_range(lo..=hi)));
+        return Value::int(with_rng(|rng| rng.random_range(lo..=hi)));
     }
     let range = &max - &min;
     let bit_count = range.bits();
@@ -412,7 +412,7 @@ fn math_random(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let first = args.first().unwrap_or(&nil);
     let second = args.get(1).unwrap_or(&nil);
     match (first.view(), second.view()) {
-        (ValueView::Nil, ValueView::Nil) => float(with_rng(|rng| rng.gen_range(0.0..1.0))),
+        (ValueView::Nil, ValueView::Nil) => float(with_rng(|rng| rng.random_range(0.0..1.0))),
         (_, ValueView::Nil) => {
             let m = integer_bound(first, "m")?;
             if m < BigInt::from(1) {
@@ -435,7 +435,7 @@ fn math_random(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
 /// it goes back to OS entropy.
 fn math_randomseed(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let rng = match args.first().map(Value::view) {
-        None | Some(ValueView::Nil) => StdRng::from_entropy(),
+        None | Some(ValueView::Nil) => rand::make_rng(),
         Some(ValueView::Int(i)) => StdRng::seed_from_u64(i as u64),
         Some(ValueView::Float(f)) => StdRng::seed_from_u64(f.to_bits()),
         Some(ValueView::BigInt(i)) => {

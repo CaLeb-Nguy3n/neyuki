@@ -3,7 +3,7 @@
 //! library calls), half mutated from real scripts. Runtime errors are fine;
 //! panics are not.
 
-use rand::Rng;
+use rand::RngExt;
 use rand::rngs::StdRng;
 
 use super::super::corpus::{Corpus, compile, mutate_text, run_sandboxed};
@@ -45,7 +45,7 @@ fn budget_survives_pcall() {
 }
 
 fn generate(corpus: &Corpus, rng: &mut StdRng) -> Vec<u8> {
-    if rng.gen_bool(0.5) {
+    if rng.random_bool(0.5) {
         let source = corpus.source(rng).to_string();
         let other = corpus.source(rng).to_string();
         return mutate_text(rng, &source, &other).into_bytes();
@@ -281,9 +281,9 @@ impl<'a> Program<'a> {
     }
 
     fn generate(mut self) -> String {
-        let n = self.rng.gen_range(3..16);
+        let n = self.rng.random_range(3..16);
         self.block(n);
-        let results: Vec<String> = (0..self.rng.gen_range(0..4))
+        let results: Vec<String> = (0..self.rng.random_range(0..4))
             .map(|_| self.expr(1))
             .collect();
         self.out
@@ -292,7 +292,7 @@ impl<'a> Program<'a> {
     }
 
     fn pick<T: Copy>(&mut self, items: &[T]) -> T {
-        items[self.rng.gen_range(0..items.len())]
+        items[self.rng.random_range(0..items.len())]
     }
 
     fn var(&mut self) -> Option<String> {
@@ -318,12 +318,12 @@ impl<'a> Program<'a> {
     fn statement(&mut self) {
         // Most statements run under `pcall`, so one runtime error doesn't
         // end the program.
-        let protect = self.rng.gen_bool(0.6);
+        let protect = self.rng.random_bool(0.6);
         if protect {
             self.out.push_str("pcall(function()\n");
         }
         let nested = self.depth < 3;
-        match self.rng.gen_range(0..14) {
+        match self.rng.random_range(0..14) {
             0..=3 => {
                 let e = self.expr(0);
                 let v = self.next_var;
@@ -348,15 +348,15 @@ impl<'a> Program<'a> {
             6 if nested => {
                 let c = self.expr(1);
                 self.out.push_str(&format!("if {} then\n", c));
-                let n = self.rng.gen_range(1..4);
+                let n = self.rng.random_range(1..4);
                 self.block(n);
                 self.out.push_str("else\n");
-                let n = self.rng.gen_range(0..3);
+                let n = self.rng.random_range(0..3);
                 self.block(n);
                 self.out.push_str("end\n");
             }
             7 if nested => {
-                let (a, b) = (self.rng.gen_range(-3..5), self.rng.gen_range(-3..12));
+                let (a, b) = (self.rng.random_range(-3..5), self.rng.random_range(-3..12));
                 let step = self.pick(&["", ", 1", ", -1", ", 2", ", 0", ", 0.5"]);
                 self.out
                     .push_str(&format!("for i{} = {}, {}{} do\n", self.depth, a, b, step));
@@ -372,14 +372,14 @@ impl<'a> Program<'a> {
             9 if nested => {
                 let f = self.next_func;
                 self.next_func += 1;
-                let arity = self.rng.gen_range(0..3);
+                let arity = self.rng.random_range(0..3);
                 let mut params: Vec<String> = (0..arity).map(|i| format!("p{}_{}", f, i)).collect();
-                if self.rng.gen_bool(0.3) {
+                if self.rng.random_bool(0.3) {
                     params.push("...".to_string());
                 }
                 self.out
                     .push_str(&format!("local function f{}({})\n", f, params.join(", ")));
-                let n = self.rng.gen_range(0..4);
+                let n = self.rng.random_range(0..4);
                 self.block(n);
                 let e = self.expr(1);
                 self.out.push_str(&format!("return {}\nend\n", e));
@@ -390,12 +390,12 @@ impl<'a> Program<'a> {
             10 => {
                 if let Some(v) = self.var() {
                     let mut fields = Vec::new();
-                    for _ in 0..self.rng.gen_range(1..4) {
+                    for _ in 0..self.rng.random_range(1..4) {
                         let name = self.pick(METAMETHODS);
                         let body = self.expr(2);
                         fields.push(format!("{} = function(a, b) return {} end", name, body));
                     }
-                    if self.rng.gen_bool(0.2) {
+                    if self.rng.random_bool(0.2) {
                         fields.push(format!("__index = {}", v));
                     }
                     self.out
@@ -429,9 +429,9 @@ impl<'a> Program<'a> {
     fn loop_body(&mut self) {
         let was = self.in_loop;
         self.in_loop = true;
-        let n = self.rng.gen_range(1..4);
+        let n = self.rng.random_range(1..4);
         self.block(n);
-        if self.rng.gen_bool(0.2) {
+        if self.rng.random_bool(0.2) {
             self.out.push_str("if true then break end\n");
         }
         self.in_loop = was;
@@ -439,7 +439,7 @@ impl<'a> Program<'a> {
     }
 
     fn leaf(&mut self) -> String {
-        match self.rng.gen_range(0..10) {
+        match self.rng.random_range(0..10) {
             0..=1 => self.pick(INTS).to_string(),
             2 => self.pick(FLOATS).to_string(),
             3..=4 => self.pick(STRINGS).to_string(),
@@ -457,11 +457,11 @@ impl<'a> Program<'a> {
     }
 
     fn expr(&mut self, depth: usize) -> String {
-        if depth >= 3 || self.rng.gen_bool(0.3) {
+        if depth >= 3 || self.rng.random_bool(0.3) {
             return self.leaf();
         }
         let d = depth + 1;
-        match self.rng.gen_range(0..13) {
+        match self.rng.random_range(0..13) {
             0..=2 => {
                 let op = self.pick(BINOPS);
                 let (a, b) = (self.expr(d), self.expr(d));
@@ -477,7 +477,7 @@ impl<'a> Program<'a> {
                 format!("({} .. {})", a, b)
             }
             5 => {
-                let n = self.rng.gen_range(0..4);
+                let n = self.rng.random_range(0..4);
                 let items: Vec<String> = (0..n)
                     .map(|i| {
                         let e = self.expr(d);
@@ -498,8 +498,8 @@ impl<'a> Program<'a> {
             8 => {
                 let s = self.expr(d);
                 let s = self.short(s);
-                match self.rng.gen_range(0..5) {
-                    0 => format!("string.rep({}, {})", s, self.rng.gen_range(-1..20)),
+                match self.rng.random_range(0..5) {
+                    0 => format!("string.rep({}, {})", s, self.rng.random_range(-1..20)),
                     1 => {
                         let f = self.pick(FORMATS);
                         format!("string.format({}, {})", f, self.leaf())
@@ -519,7 +519,7 @@ impl<'a> Program<'a> {
                     return self.leaf();
                 }
                 let (f, arity) = self.pick(&self.funcs.clone());
-                let n = arity + self.rng.gen_range(0..2);
+                let n = arity + self.rng.random_range(0..2);
                 let args: Vec<String> = (0..n).map(|_| self.expr(d)).collect();
                 format!("f{}({})", f, args.join(", "))
             }

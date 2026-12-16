@@ -51,6 +51,10 @@ assert(crypto.hash("abc", "md5", "base64url") == "kAFQmDzST7DWlj99KOF_cg", "md5 
 assert(crypto.hmac("what do ya want for nothing?", "Jefe") == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "hmac-sha256")
 assert(crypto.hmac("what do ya want for nothing?", "Jefe", "sha512") == "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737", "hmac-sha512")
 assert(crypto.hmac("abc", "key", "sha256", "base64url") == "nBluMtwBdfhvSxy4konWYZ3mvuaZ5MN45oMJ7Zehpqs", "hmac base64url")
+-- SHA-3 has no eager block interface and goes through a separate HMAC
+-- implementation; known answers from `openssl mac -digest SHA3-256 HMAC`
+assert(crypto.hmac("The quick brown fox", "key", "sha3-256") == "f7005cd351f68062dae84960737be699fae731135019ae6455f44ad4b874fe67", "hmac-sha3-256")
+assert(crypto.hmac("The quick brown fox", "key", "sha3-512") == "fe05f476749b1e8a24f09b8e90d3dac161692f43495c7a664173f7dbb31205cc8fe50094f29ecbf7ea3d4c9796d84a83d949912c6513bc8f989d0fa2352cab67", "hmac-sha3-512")
 assert(not try(crypto.hmac, "abc", "key", "blake2b"), "blake2 has no hmac")
 
 -- constant-time comparison
@@ -72,6 +76,9 @@ print("[pass] crypto.hash / hmac / equals")
 assert(crypto.pbkdf2("password", "salt", { algorithm = "sha1", iterations = 2, length = 20, encoding = "hex" }) == "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957", "pbkdf2-sha1 rfc 6070")
 assert(crypto.pbkdf2("pw", "salt", { iterations = 1000, encoding = "hex" }) == "0a38253555ce37f5c72a6b703f996814ebf241f203af146e93dcdeb031c5567e", "pbkdf2-sha256")
 assert(#crypto.pbkdf2("pw", "salt", { iterations = 1 }) == 44, "32 bytes is 44 base64 characters")
+-- SHA-3 known answers from `openssl kdf PBKDF2` and `openssl kdf HKDF`
+assert(crypto.pbkdf2("password", "salt", { algorithm = "sha3-256", iterations = 2, encoding = "hex" }) == "4c915baedd1773383e77fcfe38114ca7514010adec24b47290ec170208423f76", "pbkdf2-sha3-256")
+assert(crypto.hkdf("736563726574", { algorithm = "sha3-512", salt = "salt", info = "info", length = 16, encoding = "hex" }) == "7de1d24134b26326445a78b097956c3c", "hkdf-sha3-512")
 assert(not try(crypto.pbkdf2, "pw", "salt", { iterations = 0 }), "zero iterations must error")
 
 -- RFC 5869 test case 3 (the key material is hex, like the output)

@@ -346,8 +346,8 @@ mod keychain {
 
     use aes_gcm::Aes256Gcm;
     use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
-    use rand::RngCore;
-    use rand::rngs::OsRng;
+    use rand::TryRng;
+    use rand::rngs::SysRng;
 
     use super::{KEYCHAIN_SERVICE, SCHEME_KEYCHAIN};
 
@@ -385,7 +385,9 @@ mod keychain {
             Ok(bytes) => bytes,
             Err(keyring::Error::NoEntry) if create => {
                 let mut fresh = [0u8; 32];
-                OsRng.fill_bytes(&mut fresh);
+                SysRng
+                    .try_fill_bytes(&mut fresh)
+                    .map_err(|err| format!("cannot create a key: {err}"))?;
                 entry.set_secret(&fresh).map_err(describe)?;
                 // Read it back: if another process stored a key at the same
                 // moment, whichever write won is the key everyone uses.
@@ -416,7 +418,9 @@ mod keychain {
         let key = key(account, true)?;
         let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "cannot protect data")?;
         let mut nonce = Nonce::<Aes256Gcm>::default();
-        OsRng.fill_bytes(nonce.as_mut_slice());
+        SysRng
+            .try_fill_bytes(nonce.as_mut_slice())
+            .map_err(|err| format!("cannot protect data: {err}"))?;
         let header = [SCHEME_KEYCHAIN];
         let sealed = cipher
             .encrypt(
@@ -442,9 +446,11 @@ mod keychain {
         let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "cannot unprotect blob")?;
         let (header, rest) = blob.split_at(1);
         let (nonce, sealed) = rest.split_at(NONCE_LEN);
+        let nonce = Nonce::<Aes256Gcm>::try_from(nonce)
+            .map_err(|_| "blob is not a value returned by os.protect".to_string())?;
         cipher
             .decrypt(
-                Nonce::<Aes256Gcm>::from_slice(nonce),
+                &nonce,
                 Payload {
                     msg: sealed,
                     aad: header,

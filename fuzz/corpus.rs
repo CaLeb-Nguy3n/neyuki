@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use rand::Rng;
+use rand::RngExt;
 use rand::rngs::StdRng;
 
 use crate::bytecode::proto::Proto;
@@ -72,11 +72,11 @@ impl Corpus {
     }
 
     pub fn source(&self, rng: &mut StdRng) -> &str {
-        &self.sources[rng.gen_range(0..self.sources.len())]
+        &self.sources[rng.random_range(0..self.sources.len())]
     }
 
     pub fn bytecode(&self, rng: &mut StdRng) -> &[u8] {
-        &self.bytecode[rng.gen_range(0..self.bytecode.len())]
+        &self.bytecode[rng.random_range(0..self.bytecode.len())]
     }
 }
 
@@ -204,52 +204,52 @@ pub const INTERESTING_U64: &[u64] = &[
 /// Applies one to four random byte-level mutations, sometimes splicing in
 /// part of `other`.
 pub fn mutate_bytes(rng: &mut StdRng, data: &mut Vec<u8>, other: &[u8]) {
-    for _ in 0..rng.gen_range(1..=4) {
+    for _ in 0..rng.random_range(1..=4) {
         let len = data.len();
-        match rng.gen_range(0..9) {
+        match rng.random_range(0..9) {
             0 if len > 0 => {
-                let i = rng.gen_range(0..len);
-                data[i] ^= 1 << rng.gen_range(0..8);
+                let i = rng.random_range(0..len);
+                data[i] ^= 1 << rng.random_range(0..8);
             }
             1 if len > 0 => {
-                let i = rng.gen_range(0..len);
-                data[i] = INTERESTING_U64[rng.gen_range(0..INTERESTING_U64.len())] as u8;
+                let i = rng.random_range(0..len);
+                data[i] = INTERESTING_U64[rng.random_range(0..INTERESTING_U64.len())] as u8;
             }
             2 if len > 0 => {
-                let i = rng.gen_range(0..len);
-                data[i] = rng.r#gen();
+                let i = rng.random_range(0..len);
+                data[i] = rng.random();
             }
             3 => {
-                let i = rng.gen_range(0..=len);
-                let n = rng.gen_range(1..=16);
-                let bytes: Vec<u8> = (0..n).map(|_| rng.r#gen()).collect();
+                let i = rng.random_range(0..=len);
+                let n = rng.random_range(1..=16);
+                let bytes: Vec<u8> = (0..n).map(|_| rng.random()).collect();
                 data.splice(i..i, bytes);
             }
             4 if len > 0 => {
-                let i = rng.gen_range(0..len);
-                let n = rng.gen_range(1..=(len - i).min(32));
+                let i = rng.random_range(0..len);
+                let n = rng.random_range(1..=(len - i).min(32));
                 data.drain(i..i + n);
             }
-            5 if len > 0 => data.truncate(rng.gen_range(0..len)),
+            5 if len > 0 => data.truncate(rng.random_range(0..len)),
             6 if len >= 4 => {
                 // Overwrite a little-endian u16/u32/u64 with an edge value.
-                let width = [2usize, 4, 8][rng.gen_range(0..3)].min(len);
-                let i = rng.gen_range(0..=len - width);
-                let v = INTERESTING_U64[rng.gen_range(0..INTERESTING_U64.len())];
+                let width = [2usize, 4, 8][rng.random_range(0..3)].min(len);
+                let i = rng.random_range(0..=len - width);
+                let v = INTERESTING_U64[rng.random_range(0..INTERESTING_U64.len())];
                 data[i..i + width].copy_from_slice(&v.to_le_bytes()[..width]);
             }
             7 if len > 0 => {
                 // Duplicate a chunk somewhere else.
-                let i = rng.gen_range(0..len);
-                let n = rng.gen_range(1..=(len - i).min(64));
+                let i = rng.random_range(0..len);
+                let n = rng.random_range(1..=(len - i).min(64));
                 let chunk = data[i..i + n].to_vec();
-                let at = rng.gen_range(0..=len);
+                let at = rng.random_range(0..=len);
                 data.splice(at..at, chunk);
             }
             8 if !other.is_empty() => {
-                let i = rng.gen_range(0..other.len());
-                let n = rng.gen_range(1..=(other.len() - i).min(128));
-                let at = rng.gen_range(0..=len);
+                let i = rng.random_range(0..other.len());
+                let n = rng.random_range(1..=(other.len() - i).min(128));
+                let at = rng.random_range(0..=len);
                 let end = (at + n).min(len);
                 data.splice(at..end, other[i..i + n].iter().copied());
             }
@@ -375,55 +375,55 @@ const TOKENS: &[&str] = &[
 pub fn mutate_text(rng: &mut StdRng, source: &str, other: &str) -> String {
     let mut text: Vec<char> = source.chars().collect();
     let other: Vec<char> = other.chars().collect();
-    for _ in 0..rng.gen_range(1..=4) {
+    for _ in 0..rng.random_range(1..=4) {
         let len = text.len();
-        match rng.gen_range(0..7) {
+        match rng.random_range(0..7) {
             0 => {
-                let at = rng.gen_range(0..=len);
-                let token = TOKENS[rng.gen_range(0..TOKENS.len())];
+                let at = rng.random_range(0..=len);
+                let token = TOKENS[rng.random_range(0..TOKENS.len())];
                 text.splice(at..at, token.chars());
             }
             1 if len > 0 => {
-                let i = rng.gen_range(0..len);
-                let n = rng.gen_range(1..=(len - i).min(40));
+                let i = rng.random_range(0..len);
+                let n = rng.random_range(1..=(len - i).min(40));
                 text.drain(i..i + n);
             }
             2 if len > 0 => {
-                let i = rng.gen_range(0..len);
-                let n = rng.gen_range(1..=(len - i).min(80));
+                let i = rng.random_range(0..len);
+                let n = rng.random_range(1..=(len - i).min(80));
                 let chunk: Vec<char> = text[i..i + n].to_vec();
-                let at = rng.gen_range(0..=len);
+                let at = rng.random_range(0..=len);
                 text.splice(at..at, chunk);
             }
             3 if !other.is_empty() => {
-                let i = rng.gen_range(0..other.len());
-                let n = rng.gen_range(1..=(other.len() - i).min(200));
-                let at = rng.gen_range(0..=len);
-                let end = (at + rng.gen_range(0..=n)).min(len);
+                let i = rng.random_range(0..other.len());
+                let n = rng.random_range(1..=(other.len() - i).min(200));
+                let at = rng.random_range(0..=len);
+                let end = (at + rng.random_range(0..=n)).min(len);
                 text.splice(at..end, other[i..i + n].iter().copied());
             }
             4 => {
                 // Deep nesting around a random span.
-                let depth = rng.gen_range(1..=300);
+                let depth = rng.random_range(1..=300);
                 let (open, close) = [
                     ("(", ")"),
                     ("{", "}"),
                     ("[", "]"),
                     ("-(", ")"),
                     ("not ", ""),
-                ][rng.gen_range(0..5)];
-                let at = rng.gen_range(0..=len);
-                let end = rng.gen_range(at..=len.min(at + 20));
+                ][rng.random_range(0..5)];
+                let at = rng.random_range(0..=len);
+                let end = rng.random_range(at..=len.min(at + 20));
                 text.splice(end..end, close.repeat(depth).chars());
                 text.splice(at..at, open.repeat(depth).chars());
             }
             5 if len > 0 => {
-                let i = rng.gen_range(0..len);
-                text[i] = char::from_u32(rng.gen_range(0..0x80)).unwrap_or('?');
+                let i = rng.random_range(0..len);
+                text[i] = char::from_u32(rng.random_range(0..0x80)).unwrap_or('?');
             }
             6 if len > 1 => {
-                let a = rng.gen_range(0..len);
-                let b = rng.gen_range(0..len);
+                let a = rng.random_range(0..len);
+                let b = rng.random_range(0..len);
                 text.swap(a, b);
             }
             _ => {}

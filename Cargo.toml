@@ -44,7 +44,7 @@ threaded = []
 num-bigint = "0.4"
 num-integer = "0.1"
 num-traits = "0.2"
-rand = "0.8"
+rand = "0.10"
 # A maintained fork of `tiny_http` 0.12, kept under the original name. Upstream
 # drains an unread request body by allocating a buffer of the remaining
 # declared Content-Length, so a client claiming a huge body and hanging up
@@ -73,24 +73,27 @@ memchr = "2"
 
 # `@neyuki/crypto` is built on the RustCrypto / dalek crates, which cover
 # every algorithm it exposes (including RSA key generation, bcrypt and
-# argon2, which `ring` lacks). These are all from the digest-0.10 /
-# rand_core-0.6 generation, which matches `rand` above.
-md-5 = "0.10"
-sha1 = { version = "0.10", features = ["oid"] }
-sha2 = "0.10"
-sha3 = "0.10"
-blake2 = "0.10"
-hmac = "0.12"
-pbkdf2 = "0.12"
-hkdf = "0.12"
-argon2 = "0.5"
+# argon2, which `ring` lacks). These are all from the digest-0.11 /
+# rand_core-0.10 generation, which matches `rand` above. `rsa` 0.10 is the
+# first release with constant-time private-key operations (the Marvin attack,
+# RUSTSEC-2023-0071); PKCS#1 v1.5 padding is a feature it no longer turns on
+# by default, and `sign`/`verify` offer it.
+md-5 = "0.11"
+sha1 = { version = "0.11", features = ["oid"] }
+sha2 = "0.11"
+sha3 = "0.12"
+blake2 = "0.11"
+hmac = "0.13"
+pbkdf2 = "0.13"
+hkdf = "0.13"
+argon2 = "0.6"
 bcrypt = "0.16"
-aes-gcm = "0.10"
-chacha20poly1305 = "0.10"
-rsa = { version = "0.9", features = ["sha2"] }
-ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "pem"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
-pkcs8 = { version = "0.10", features = ["pem", "std"] }
+aes-gcm = "0.11"
+chacha20poly1305 = "0.11"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+ed25519-dalek = { version = "3", features = ["rand_core", "pkcs8", "pem"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+pkcs8 = { version = "0.11", features = ["pem", "std"] }
 base64 = "0.22"
 subtle = "2"
 

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 use super::corpus::Corpus;
 
@@ -152,7 +152,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             .map_err(|msg| format!("{} crashed on {}:\n{}", target.name, path, msg));
     }
 
-    let seed = seed.unwrap_or_else(|| rand::thread_rng().r#gen());
+    let seed = seed.unwrap_or_else(|| rand::rng().random());
     println!(
         "fuzz seed {} (pass --seed {} to repeat this run)",
         seed, seed

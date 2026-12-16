@@ -3,7 +3,7 @@
 //! what makes untrusted `.nykb` files safe to run, so anything it lets
 //! through must not panic the VM either.
 
-use rand::Rng;
+use rand::RngExt;
 use rand::rngs::StdRng;
 
 use super::super::corpus::{Corpus, mutate_bytes, run_sandboxed};
@@ -29,11 +29,11 @@ fn regressions() {
 }
 
 fn generate(corpus: &Corpus, rng: &mut StdRng) -> Vec<u8> {
-    if rng.gen_ratio(1, 20) {
+    if rng.random_ratio(1, 20) {
         // Random bytes behind a valid header, so they get past the magic.
         let mut bytes = MAGIC.to_vec();
-        let n = rng.gen_range(0..512);
-        bytes.extend((0..n).map(|_| rng.r#gen::<u8>()));
+        let n = rng.random_range(0..512);
+        bytes.extend((0..n).map(|_| rng.random::<u8>()));
         return bytes;
     }
     let mut bytes = corpus.bytecode(rng).to_vec();
