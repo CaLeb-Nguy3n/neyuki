@@ -1,5 +1,5 @@
 //! The standard library of native builds: the `math`, `string`, `table`,
-//! `buffer`, `os`, `coroutine`, `task`, `bit` (also `bit32`) and `utf8`
+//! `buffer`, `os`, `coroutine`, `task`, `bit` (also `bit32`), `utf8` and `json`
 //! libraries, which are globals and what `require("math")`
 //! or `require("@neyuki/math")` return, as in the VM; and the natives
 //! (`__io_*`, `__fs_*`) that the bundled `lib/io.nyk` and `lib/fs.nyk`
@@ -17,7 +17,8 @@ use std::collections::HashMap;
 use crate::args::{set_field, table_of};
 use crate::{Func, NATIVES, NativeEntry, NykVal, Table};
 use crate::{
-    bitlib, bufferlib, corolib, fslib, iolib, mathlib, oslib, strlib, tablelib, tasklib, utf8lib,
+    bitlib, bufferlib, corolib, fslib, iolib, jsonlib, mathlib, oslib, strlib, tablelib, tasklib,
+    utf8lib,
 };
 
 /// A library function: `"<lib>.<name>"` goes into that library's table.
@@ -77,6 +78,11 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     lib!("utf8.sub", utf8lib::sub),
     lib!("utf8 codes iterator", utf8lib::codes_step),
     lib!("utf8 chars iterator", utf8lib::chars_step),
+    // json
+    lib!("json.encode", jsonlib::encode),
+    lib!("json.decode", jsonlib::decode),
+    lib!("json.array", jsonlib::json_array),
+    lib!("json null tostring", jsonlib::null_tostring),
     // task
     lib!("task.spawn", tasklib::spawn),
     lib!("task.defer", tasklib::defer),
@@ -254,6 +260,7 @@ pub(crate) const LIBRARIES: &[&str] = &[
     "task",
     "bit",
     "utf8",
+    "json",
 ];
 
 /// The native index of the library function or intrinsic `name`.
@@ -302,6 +309,8 @@ pub(crate) fn library(name: &[u8]) -> Option<NykVal> {
         ] {
             set_field(&mut table, key, NykVal::float(value));
         }
+    } else if name == "json" {
+        set_field(&mut table, c"null", jsonlib::null_sentinel());
     }
     table.frozen = true;
     let value = table_of(table);
