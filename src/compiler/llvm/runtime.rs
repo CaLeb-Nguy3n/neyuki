@@ -112,6 +112,7 @@ declare ptr @__nyk_ret_buf(i32)
 declare i32 @__nyk_call_dyn(i8 zeroext, i64, i32, ptr)
 declare i32 @__nyk_tfor_step(ptr, ptr, ptr, i32)
 declare void @__nyk_module(ptr, ptr)
+declare void @__nyk_module_path(ptr, i32, ptr)
 declare void @__nyk_print_val(i8 zeroext, i64)
 declare void @__nyk_asset(ptr, ptr, i64)
 
@@ -312,6 +313,10 @@ define internal i32 @__nyk_tfor_step(ptr %base, ptr %state, ptr %ctrl, i32 %retc
 ; Modules are registered for `require` by libnyk_rt only; a program of
 ; several modules needs --runtime=extern.
 define internal void @__nyk_module(ptr %name, ptr %closure) {
+  ret void
+}
+
+define internal void @__nyk_module_path(ptr %path, i32 %root, ptr %closure) {
   ret void
 }
 

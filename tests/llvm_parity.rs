@@ -1587,6 +1587,98 @@ print(load(\"known\") == known, load(\"known\").tag)
     );
 }
 
+#[test]
+fn a_require_built_from_a_constant_start_includes_the_files_under_it() {
+    // Nothing names the scenes as constants: the build follows the
+    // template's start (`scenes/`) and the runtime resolves the built names
+    // the way the VM does, `.nyk`, `init.nyk` and dotted spellings included.
+    check_files(
+        "modules_dynamic_prefix",
+        &[
+            (
+                "main.nyk",
+                "\
+local loaded = {}
+for _, name in { \"intro\", \"world.nyk\", \"deep/boss\", \"menu\" } do
+    local scene = require(`scenes/{name}`)
+    loaded[#loaded + 1] = scene.name
+end
+print(table.concat(loaded, \" \"))
+print(require(\"scenes.\" .. \"intro\") == require(`scenes/{\"intro\"}.nyk`))
+local kind = \"lib\"
+local helper = require(kind .. \"s/\" .. \"util\")
+print(helper.twice(21))
+",
+            ),
+            (
+                "scenes/intro.nyk",
+                "print(\"intro runs once\")\nreturn { name = \"intro\" }\n",
+            ),
+            ("scenes/world.nyk", "return { name = \"world\" }\n"),
+            ("scenes/deep/boss.nyk", "return { name = \"boss\" }\n"),
+            ("scenes/menu/init.nyk", "return { name = \"menu\" }\n"),
+            (
+                "libs/util.nyk",
+                "return { twice = function(x) return x * 2 end }\n",
+            ),
+        ],
+        &Expect::SameAsVm,
+        &[Mode::Extern],
+    );
+}
+
+#[test]
+fn a_constant_start_with_no_files_or_a_broken_one_warns() {
+    let files = [
+        (
+            "main.nyk",
+            "\
+local function load(name) return require(\"scenes/\" .. name) end
+local function other(name) return require(\"nothing/\" .. name) end
+print(load(\"good\").ok)
+print(load(\"broken\"))
+",
+        ),
+        ("scenes/good.nyk", "return { ok = true }\n"),
+        ("scenes/broken.nyk", "return {{{\n"),
+    ];
+    let (dir, build) = neyuki_on_project(
+        "modules_dynamic_prefix_warnings",
+        &files,
+        &["build", "--native", "--summary", "none"],
+    );
+    if clang().is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert!(build.success, "{}", build.stderr);
+    assert!(
+        build
+            .stderr
+            .contains("require(\"nothing/\" .. ...) matches no .nyk file"),
+        "{}",
+        build.stderr
+    );
+    assert!(
+        build.stderr.contains("broken.nyk, which does not compile"),
+        "{}",
+        build.stderr
+    );
+    let run: Run = Command::new(dir.join("app"))
+        .output()
+        .expect("run executable")
+        .into();
+    assert_eq!(run.stdout.replace("\r\n", "\n"), "true\n");
+    assert!(!run.success);
+    assert!(
+        run.stderr
+            .contains("runtime error: cannot find module 'scenes/broken'"),
+        "{}",
+        run.stderr
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Writes `files` into a scratch directory and runs `neyuki args... <dir>
 /// -o <dir>/app` there.
 fn neyuki_on_project(name: &str, files: &[(&str, &str)], args: &[&str]) -> (PathBuf, Run) {
@@ -1674,7 +1766,10 @@ print(load(n))
         .into();
     assert!(build.success, "{}", build.stderr);
     assert!(
-        build.stderr.contains("warning:") && build.stderr.contains("not a constant string"),
+        build.stderr.contains("warning:")
+            && build
+                .stderr
+                .contains("neither is nor starts with a constant string"),
         "{}",
         build.stderr
     );

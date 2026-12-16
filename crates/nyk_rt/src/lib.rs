@@ -393,6 +393,11 @@ struct Modules {
     /// The closure object of each module, by every name `require` may use
     /// for it (see [`__nyk_module`]).
     by_name: HashMap<Vec<u8>, usize>,
+    /// The closure object of each file module by its path relative to the
+    /// entry script's directory (0) and to the working directory of the
+    /// build (1), for names only known while the program runs (see
+    /// [`__nyk_module_path`]).
+    by_path: [HashMap<Vec<u8>, usize>; 2],
     /// Loading or loaded modules, by closure object.
     state: HashMap<usize, ModuleState>,
 }
@@ -418,6 +423,102 @@ pub unsafe extern "C" fn __nyk_module(name: *const c_char, closure: *const c_voi
     MODULES.with_borrow_mut(|modules| {
         modules.by_name.insert(name, closure as usize);
     });
+}
+
+/// Registers the module in the closure object `closure` under `path`, its
+/// file's `/`-separated path relative to the entry script's directory
+/// (`root` 0) or to the working directory of the build (`root` 1). The
+/// compiler calls it before the entry script runs for every file module,
+/// so that a `require` whose argument the program builds finds it the way
+/// the VM finds files (see [`module_candidates`]).
+///
+/// # Safety
+///
+/// As for [`__nyk_module`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __nyk_module_path(path: *const c_char, root: u32, closure: *const c_void) {
+    // SAFETY: guaranteed by the caller.
+    let path = unsafe { CStr::from_ptr(path) }.to_bytes().to_vec();
+    MODULES.with_borrow_mut(|modules| {
+        if let Some(paths) = modules.by_path.get_mut(root as usize) {
+            paths.insert(path, closure as usize);
+        }
+    });
+}
+
+/// The search patterns of the VM's `SearcherEngine`, `?` standing for the
+/// requested name with dots as slashes.
+const SEARCH_PATTERNS: &[&str] = &[
+    "?.nyk",
+    "?/init.nyk",
+    "?/mod.nyk",
+    "modules/?.nyk",
+    "modules/?/init.nyk",
+    "packages/?.nyk",
+    "packages/?/init.nyk",
+    "neyuki_packages/?/init.nyk",
+    "neyuki_packages/?/main.nyk",
+];
+
+/// `path` `/`-separated, without empty or `.` parts, as the compiler
+/// registers module paths.
+fn normalize_module_path(path: &str) -> String {
+    path.split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The files `require(spec)` tries, in the VM's order (`SearcherEngine`'s
+/// patterns, then `PathEngine::resolve_candidate`'s): `x.nyk`, `x/init.nyk`
+/// and the rest, `x.y` as `x/y`, and a name ending in `.nyk` as it is.
+fn module_candidates(spec: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let dotted = spec.replace('.', "/");
+    if !dotted.starts_with('/') {
+        out.extend(SEARCH_PATTERNS.iter().map(|p| p.replace('?', &dotted)));
+    }
+    if spec.ends_with(".nyk") || spec.ends_with(".nykb") {
+        out.push(spec.to_string());
+    } else {
+        // `Path::set_extension`: the extension of the last part, if any, is
+        // replaced.
+        let (dir, last) = match spec.rfind(['/', '\\']) {
+            Some(i) => spec.split_at(i + 1),
+            None => ("", spec),
+        };
+        let stem = match last.rfind('.') {
+            Some(i) if i > 0 => &last[..i],
+            _ => last,
+        };
+        out.push(format!("{}{}.nyk", dir, stem));
+        for suffix in ["/init.nyk", "/mod.nyk", "/index.nyk"] {
+            out.push(format!("{}{}", spec, suffix));
+        }
+    }
+    out.iter().map(|c| normalize_module_path(c)).collect()
+}
+
+/// Whether `require` refuses `spec` as a path outside the project, as the
+/// VM does.
+fn traverses(spec: &[u8]) -> bool {
+    spec.contains(&0)
+        || spec.windows(2).any(|w| w == b"..")
+        || spec.starts_with(b"/")
+        || spec.starts_with(b"\\")
+        || (spec.len() >= 2 && spec[1] == b':' && spec[0].is_ascii_alphabetic())
+}
+
+/// The module registered under one of `spec`'s candidate paths: every
+/// candidate under the entry script's directory first, then under the
+/// working directory, as the VM searches.
+fn module_by_path(modules: &Modules, spec: &[u8]) -> Option<usize> {
+    let candidates = module_candidates(&String::from_utf8_lossy(spec));
+    modules.by_path.iter().find_map(|paths| {
+        candidates
+            .iter()
+            .find_map(|c| paths.get(c.as_bytes()).copied())
+    })
 }
 
 /// `require(name)`: the value a module returns. The first `require` runs
@@ -449,12 +550,25 @@ fn native_require(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     {
         return Cow::Owned(vec![lib]);
     }
+    if found.is_none() && traverses(name_bytes) {
+        fail(&format!(
+            "security error: path traversal forbidden in require: '{}'",
+            String::from_utf8_lossy(name_bytes)
+        ));
+    }
+    // A name the program built: the file it names, if it was compiled in.
+    let found = found.or_else(|| {
+        MODULES.with_borrow(|modules| {
+            let closure = module_by_path(modules, name_bytes)?;
+            Some((closure, modules.state.get(&closure).copied()))
+        })
+    });
     let Some((closure, state)) = found else {
         fail(&format!(
             "cannot find module '{}': it is not compiled into this executable (a native build \
-             has the modules that require() names with a constant string, the math, string, \
-             table, buffer and os libraries, @neyuki/io and @neyuki/fs, but no other standard \
-             library modules or native packages yet)",
+             has the modules that require() names with a constant string or a constant start, \
+             the math, string, table, buffer and os libraries, @neyuki/io and @neyuki/fs, but \
+             no other standard library modules or native packages yet)",
             String::from_utf8_lossy(name_bytes)
         ));
     };
@@ -1906,6 +2020,40 @@ mod tests {
         let second = call("require", &[NykVal::string(b"./dir/mod.nyk")]);
         assert_eq!((first, second), (NykVal::int(1), NykVal::int(1)));
         assert_eq!(CHUNK_RUNS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn require_finds_a_built_name_by_its_files_path() {
+        // A new table each run: getting the same one back means it ran once.
+        unsafe extern "C" fn table_chunk(_env: *const c_void, _a: *const NykVal, _n: u32) -> u32 {
+            let mut t = NykVal::NIL;
+            // SAFETY: a valid out-pointer.
+            unsafe { __nyk_table_new(&mut t, 0, 0) };
+            set_results(&[t])
+        }
+        let object: &'static [*const c_void; 1] =
+            Box::leak(Box::new([table_chunk as *const c_void]));
+        let ptr = object.as_ptr() as *const c_void;
+        // SAFETY: a static path and a closure object that outlives the test.
+        unsafe { __nyk_module_path(c"scenes/intro.nyk".as_ptr(), 1, ptr) };
+        let a = call("require", &[NykVal::string(b"scenes/intro")]);
+        let b = call("require", &[NykVal::string(b"./scenes//intro.nyk")]);
+        let c = call("require", &[NykVal::string(b"scenes.intro")]);
+        assert_eq!(a.tag, TAG_TABLE);
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+    }
+
+    #[test]
+    fn module_candidates_follow_the_vm() {
+        let c = module_candidates("a.b");
+        assert_eq!(c[0], "a/b.nyk");
+        assert!(c.contains(&"a.nyk".to_string()));
+        assert!(c.contains(&"a.b/init.nyk".to_string()));
+        assert_eq!(module_candidates("x/y.nyk").last().unwrap(), "x/y.nyk");
+        assert!(module_candidates("./x").contains(&"x.nyk".to_string()));
+        assert!(traverses(b"../x") && traverses(b"/etc/x") && traverses(b"C:x"));
+        assert!(!traverses(b"scenes/x"));
     }
 
     #[test]

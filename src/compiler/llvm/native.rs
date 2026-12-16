@@ -33,7 +33,9 @@ Usage: neyuki build --native [-O0|-O1] [--target <triple>] [--rt-lib <path>] [--
 
 Compiles a script, or a project (a directory with a neyuki.toml, by default
 the working directory), to a native executable through LLVM: every module
-the entry script requires with a constant string is compiled in, and so are
+the entry script requires with a constant string is compiled in, every
+project file under the constant start of a built name (require(`dir/{x}`))
+too, and so are
 the standard libraries math, string, table, buffer, os, @neyuki/io
 and @neyuki/fs. The project's assets ([app] assets in neyuki.toml, else the
 assets directory if there is one, plus every --asset) are embedded in the
@@ -166,6 +168,7 @@ fn emit(args: &Args) -> Result<(String, TargetSpec), String> {
         .map(|module| ModuleUnit {
             program: &module.program,
             names: &module.names,
+            paths: &module.paths,
         })
         .collect();
     let ll = emit_llvm_modules(&units, args.opt_level, &llvm_options);
@@ -517,6 +520,7 @@ fn run_native_build(
             .map(|module| ModuleUnit {
                 program: &module.program,
                 names: &module.names,
+                paths: &module.paths,
             })
             .collect();
         let options = LlvmOptions {

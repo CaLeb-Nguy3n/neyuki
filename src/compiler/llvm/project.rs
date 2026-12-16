@@ -14,6 +14,12 @@
 //! runtime natives (`@neyuki/io`, `@neyuki/fs`, see [`BUNDLED_IN_NATIVE`])
 //! are compiled in from their bundled source like any other module.
 //!
+//! A `require` whose argument is built while the program runs can only be
+//! followed as far as its constant start: `require(\`scenes/{name}\`)`
+//! includes every `.nyk` file of the project whose path starts with
+//! `scenes/`, and each file module is registered under its path, so the
+//! runtime resolves the name as the VM would (see `dynamic_files`).
+//!
 //! A module that does not exist is a build error. What a native build cannot
 //! include yet (the other standard library modules, native packages with a
 //! `[native]` section, `.nykb` bytecode) is a warning, and the `require`
@@ -22,6 +28,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
+use crate::ast::op::BinOp;
+use crate::compiler::llvm::ModuleRoot;
 use crate::compiler::mir::{
     LocalId, LocalKind, MirBody, MirProgram, MirSpreadSource, Operand, Place, Rvalue,
     StatementKind, TerminatorKind,
@@ -47,6 +55,10 @@ pub struct ProjectModule {
     /// The strings `require` names it by, each as a constant argument
     /// somewhere in the project.
     pub names: Vec<String>,
+    /// Its file's paths relative to the entry script's directory and to the
+    /// working directory, `/`-separated, for a `require` whose argument is
+    /// not a constant (empty for bundled modules).
+    pub paths: Vec<(String, ModuleRoot)>,
 }
 
 /// The entry script and every module it requires, directly or not. The
@@ -95,15 +107,19 @@ pub fn entry_of(input: &Path) -> Result<PathBuf, String> {
 #[derive(Debug, PartialEq, Eq)]
 enum Required {
     Constant(String),
-    /// Anything but a constant string.
-    Dynamic,
+    /// Anything but a constant string: a string that starts with this
+    /// constant (`"scenes/" .. name`, `\`scenes/{name}\``), or that is not
+    /// known at all.
+    Dynamic(Option<String>),
 }
 
-/// The locals of `body` that hold the global `require` and the constant
-/// strings that are assigned once, to read the arguments of its calls.
+/// The locals of `body` that hold the global `require`, the constant
+/// strings and the strings that start with a constant, each assigned once,
+/// to read the arguments of its calls.
 struct Locals {
     require: HashSet<LocalId>,
     strings: HashMap<LocalId, String>,
+    prefixes: HashMap<LocalId, String>,
 }
 
 impl Locals {
@@ -118,6 +134,8 @@ impl Locals {
         let mut require = HashSet::new();
         let mut strings = HashMap::new();
         let mut copies: Vec<(LocalId, LocalId)> = Vec::new();
+        // `dst = lhs .. rhs`: `dst` starts with whatever `lhs` is or starts with.
+        let mut concats: Vec<(LocalId, Operand)> = Vec::new();
         let mut note = |local: LocalId| *assigned.entry(local).or_insert(0) += 1;
         for bb in &body.blocks {
             for stmt in &bb.statements {
@@ -138,6 +156,11 @@ impl Locals {
                                     copies.push((place.local, src));
                                 }
                             }
+                            Rvalue::BinaryOp {
+                                op: BinOp::Concat,
+                                lhs,
+                                ..
+                            } => concats.push((place.local, lhs.clone())),
                             _ => {}
                         }
                     }
@@ -165,6 +188,8 @@ impl Locals {
         require.retain(|l| assigned.get(l) == Some(&1));
         strings.retain(|l, _| assigned.get(l) == Some(&1));
         copies.retain(|(dst, src)| assigned.get(dst) == Some(&1) && assigned.get(src) == Some(&1));
+        concats.retain(|(dst, _)| assigned.get(dst) == Some(&1));
+        let mut prefixes: HashMap<LocalId, String> = HashMap::new();
         loop {
             let mut changed = false;
             for &(dst, src) in &copies {
@@ -177,12 +202,38 @@ impl Locals {
                     strings.insert(dst, val);
                     changed = true;
                 }
+                if !prefixes.contains_key(&dst)
+                    && let Some(val) = prefixes.get(&src).cloned()
+                {
+                    prefixes.insert(dst, val);
+                    changed = true;
+                }
+            }
+            for (dst, lhs) in &concats {
+                if prefixes.contains_key(dst) || strings.contains_key(dst) {
+                    continue;
+                }
+                let start = match lhs {
+                    Operand::Constant(crate::compiler::mir::MirConst::String(s)) => Some(s.clone()),
+                    op => Self::local(op).and_then(|l| {
+                        // Only a local assigned once is in either map.
+                        strings.get(&l).or_else(|| prefixes.get(&l)).cloned()
+                    }),
+                };
+                if let Some(start) = start {
+                    prefixes.insert(*dst, start);
+                    changed = true;
+                }
             }
             if !changed {
                 break;
             }
         }
-        Locals { require, strings }
+        Locals {
+            require,
+            strings,
+            prefixes,
+        }
     }
 
     fn local(op: &Operand) -> Option<LocalId> {
@@ -206,12 +257,16 @@ impl Locals {
             Some(Operand::Constant(crate::compiler::mir::MirConst::String(s))) => {
                 Required::Constant(s.clone())
             }
-            Some(arg) => match Self::local(arg).and_then(|l| self.strings.get(&l)) {
-                Some(s) => Required::Constant(s.clone()),
-                None => Required::Dynamic,
+            Some(arg) => match Self::local(arg) {
+                Some(l) => match (self.strings.get(&l), self.prefixes.get(&l)) {
+                    (Some(s), _) => Required::Constant(s.clone()),
+                    (None, Some(start)) => Required::Dynamic(Some(start.clone())),
+                    (None, None) => Required::Dynamic(None),
+                },
+                None => Required::Dynamic(None),
             },
             // `require(get_name())` or `require(...)` receives its argument from the spread.
-            None if has_trailing => Required::Dynamic,
+            None if has_trailing => Required::Dynamic(None),
             // `require()` fails when it runs, whatever it names.
             None => return None,
         })
@@ -366,8 +421,127 @@ fn compile_text(source: &str, name: &str, opt_level: OptLevel) -> Result<MirProg
     )
 }
 
+/// A spelling of a module path the way the runtime compares them:
+/// `/`-separated, without empty or `.` parts (`./src//x.nyk` is
+/// `src/x.nyk`), keeping a trailing `/`, which says "inside this directory"
+/// for a prefix.
+fn normalize_path(path: &str) -> String {
+    let mut out = path
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    if path.ends_with(['/', '\\']) && !out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+/// `file` relative to `root`, normalized, when it is inside it. Both are
+/// canonicalized first, so `./src/../src/x.nyk` and symlinked roots agree.
+fn relative_path(file: &Path, root: &Path) -> Option<String> {
+    let file = std::fs::canonicalize(file).ok()?;
+    let root = std::fs::canonicalize(root).ok()?;
+    let rel = file.strip_prefix(&root).ok()?;
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| match c {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    Some(parts.join("/"))
+}
+
+/// The roots a module path is relative to, in the order the VM searches
+/// them: the entry script's directory, then the working directory.
+fn module_roots(base_dir: &Path) -> [(PathBuf, ModuleRoot); 2] {
+    [
+        (base_dir.to_path_buf(), ModuleRoot::Entry),
+        (PathBuf::from("."), ModuleRoot::WorkingDir),
+    ]
+}
+
+/// Calls `found` with every file under `dir`, skipping hidden entries,
+/// installed packages, symlinked directories (which could loop) and the
+/// directories `descend` turns down.
+fn walk(dir: &Path, descend: &impl Fn(&Path) -> bool, found: &mut impl FnMut(&Path)) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || name == crate::pkg::paths::PACKAGES_DIR {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            if descend(&entry.path()) {
+                walk(&entry.path(), descend, found);
+            }
+        } else if kind.is_file() || kind.is_symlink() {
+            found(&entry.path());
+        }
+    }
+}
+
+/// The source files a `require` of a string starting with `prefix` may
+/// load: every `.nyk` file of the project whose path, relative to the entry
+/// script's directory or to the working directory, starts with `prefix` or
+/// its dotted spelling (`scenes.` for `scenes/`). `None` when the prefix
+/// says nothing about the files (empty, a package, a path outside the
+/// project).
+fn dynamic_files(prefix: &str, base_dir: &Path) -> Option<Vec<PathBuf>> {
+    let mut starts = vec![normalize_path(prefix)];
+    let dotted = normalize_path(&prefix.replace('.', "/"));
+    if !starts.contains(&dotted) {
+        starts.push(dotted);
+    }
+    if starts[0].is_empty()
+        || prefix.starts_with(['@', '/', '\\'])
+        || prefix.contains("..")
+        || Path::new(prefix).is_absolute()
+    {
+        return None;
+    }
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for (root, _) in module_roots(base_dir) {
+        for start in &starts {
+            let dir = match start.rfind('/') {
+                Some(slash) => root.join(&start[..slash]),
+                None => root.clone(),
+            };
+            // Only into directories that can hold a match: `scenes/` for
+            // `scenes/a`, everything below `scenes/` for `scenes/`.
+            let descend = |sub: &Path| {
+                relative_path(sub, &root).is_some_and(|rel| {
+                    let rel = format!("{}/", rel);
+                    start.starts_with(&rel) || rel.starts_with(start.as_str())
+                })
+            };
+            walk(&dir, &descend, &mut |file| {
+                let is_source = file.extension().is_some_and(|ext| ext == "nyk");
+                if is_source
+                    && relative_path(file, &root).is_some_and(|rel| rel.starts_with(start.as_str()))
+                    && seen.insert(std::fs::canonicalize(file).unwrap_or_else(|_| file.into()))
+                {
+                    files.push(file.to_path_buf());
+                }
+            });
+        }
+    }
+    Some(files)
+}
+
 /// Compiles the entry script and every module reachable from it through
-/// `require` with a constant string.
+/// `require` with a constant string, or with a string that starts with one
+/// (see [`dynamic_files`]).
 ///
 /// Like the VM, every module is found from the entry script's directory,
 /// whichever file requires it, and one file is one module however it is
@@ -382,6 +556,7 @@ pub fn load(entry: &Path, opt_level: OptLevel) -> Result<Project, String> {
         bundled: false,
         program: compile_file(entry, opt_level)?,
         names: Vec::new(),
+        paths: Vec::new(),
     }];
     // The entry is not a module `require` can name: requiring its file loads
     // a second copy, as it does in the VM.
@@ -389,17 +564,70 @@ pub fn load(entry: &Path, opt_level: OptLevel) -> Result<Project, String> {
     let stdlib = stdlib_names();
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
+    let warn = |warnings: &mut Vec<String>, message: String| {
+        if !warnings.contains(&message) {
+            warnings.push(message);
+        }
+    };
     let mut next = 0;
     while next < modules.len() {
         let mut found = Vec::new();
         scan_requires(&modules[next].program.main, &mut found);
         let from = modules[next].path.display().to_string();
-        let mut dynamic = false;
+        let mut unknown = false;
         for required in found {
             let spec = match required {
                 Required::Constant(spec) => spec,
-                Required::Dynamic => {
-                    dynamic = true;
+                Required::Dynamic(prefix) => {
+                    let files = prefix
+                        .as_deref()
+                        .and_then(|prefix| Some((prefix, dynamic_files(prefix, &base_dir)?)));
+                    let Some((prefix, files)) = files else {
+                        unknown = true;
+                        continue;
+                    };
+                    if files.is_empty() {
+                        warn(
+                            &mut warnings,
+                            format!(
+                                "{}: require(\"{}\" .. ...) matches no .nyk file of the project; \
+                                 it fails when the program runs",
+                                from, prefix
+                            ),
+                        );
+                    }
+                    for file in files {
+                        let key = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+                        if ids.contains_key(&key) {
+                            continue;
+                        }
+                        // Any file under the prefix is included, and one that does
+                        // not compile may well never be required: the require of
+                        // it fails instead of the build.
+                        match compile_file(&file, opt_level) {
+                            Ok(program) => {
+                                modules.push(ProjectModule {
+                                    path: file,
+                                    bundled: false,
+                                    program,
+                                    names: Vec::new(),
+                                    paths: Vec::new(),
+                                });
+                                ids.insert(key, modules.len() - 1);
+                            }
+                            Err(err) => warn(
+                                &mut warnings,
+                                format!(
+                                    "{}: require(\"{}\" .. ...) may load {}, which does not \
+                                     compile, so requiring it fails when the program runs:\n{}",
+                                    from,
+                                    prefix,
+                                    file.display(),
+                                    err
+                                ),
+                            ),
+                        }
+                    }
                     continue;
                 }
             };
@@ -408,10 +636,10 @@ pub fn load(entry: &Path, opt_level: OptLevel) -> Result<Project, String> {
                 Ok(Resolved::Bundled(name, source)) => (PathBuf::from(name), Some(source)),
                 Ok(Resolved::Runtime) => continue,
                 Ok(Resolved::Unsupported(why)) => {
-                    let message = format!("{}: {}; it fails when the program runs", from, why);
-                    if !warnings.contains(&message) {
-                        warnings.push(message);
-                    }
+                    warn(
+                        &mut warnings,
+                        format!("{}: {}; it fails when the program runs", from, why),
+                    );
                     continue;
                 }
                 Err(err) => {
@@ -439,6 +667,7 @@ pub fn load(entry: &Path, opt_level: OptLevel) -> Result<Project, String> {
                             path: file,
                             program,
                             names: Vec::new(),
+                            paths: Vec::new(),
                         });
                         ids.insert(key, modules.len() - 1);
                         modules.len() - 1
@@ -455,18 +684,30 @@ pub fn load(entry: &Path, opt_level: OptLevel) -> Result<Project, String> {
                 modules[id].names.push(spec);
             }
         }
-        if dynamic {
-            warnings.push(format!(
-                "{}: require() with an argument that is not a constant string; it can only \
-                 load a module that is also required by name somewhere in the project, and \
-                 fails when the program runs otherwise",
-                from
-            ));
+        if unknown {
+            warn(
+                &mut warnings,
+                format!(
+                    "{}: require() with an argument that neither is nor starts with a constant \
+                     string; it can only load a module that the project requires by name or \
+                     by a constant start somewhere, and fails when the program runs otherwise",
+                    from
+                ),
+            );
         }
         next += 1;
     }
     if !errors.is_empty() {
         return Err(errors.join("\n"));
+    }
+    for module in modules.iter_mut().skip(1).filter(|m| !m.bundled) {
+        for (root, kind) in module_roots(&base_dir) {
+            if let Some(rel) = relative_path(&module.path, &root)
+                && !module.paths.contains(&(rel.clone(), kind))
+            {
+                module.paths.push((rel, kind));
+            }
+        }
     }
     Ok(Project { modules, warnings })
 }
@@ -500,12 +741,18 @@ print(a, f, require(path))",
             .iter()
             .filter_map(|r| match r {
                 Required::Constant(s) => Some(s.as_str()),
-                Required::Dynamic => None,
+                Required::Dynamic(_) => None,
             })
             .collect();
         // The optimizer folds `path .. "y"` to the constant "xy".
         assert_eq!(constants, ["a", "xy", "deep/b"]);
-        assert_eq!(found.iter().filter(|r| **r == Required::Dynamic).count(), 1);
+        assert_eq!(
+            found
+                .iter()
+                .filter(|r| **r == Required::Dynamic(None))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -528,7 +775,71 @@ local b = require(pick())
 print(a, b)",
         );
         assert!(found.contains(&Required::Constant("copied".to_string())));
-        assert!(found.contains(&Required::Dynamic));
+        assert!(found.contains(&Required::Dynamic(None)));
+    }
+
+    #[test]
+    fn test_scan_keeps_the_constant_start_of_concatenations_and_templates() {
+        let found = requires(
+            "\
+local function load(name, kind)
+  local a = require(`scenes/{name}`)
+  local base = \"lib/\" .. kind
+  local b = require(base .. \"/\" .. name)
+  local c = require(name .. \".nyk\")
+  return a, b, c
+end
+print(load)",
+        );
+        assert!(found.contains(&Required::Dynamic(Some("scenes/".to_string()))));
+        assert!(found.contains(&Required::Dynamic(Some("lib/".to_string()))));
+        assert!(found.contains(&Required::Dynamic(None)));
+    }
+
+    #[test]
+    fn test_paths_are_normalized_like_the_runtime_compares_them() {
+        assert_eq!(normalize_path("./src//scenes/"), "src/scenes/");
+        assert_eq!(normalize_path("src\\x.nyk"), "src/x.nyk");
+        assert_eq!(normalize_path("./"), "");
+    }
+
+    #[test]
+    fn test_dynamic_files_follow_the_constant_start() {
+        let dir = std::env::temp_dir().join(format!("neyuki-dynamic-{}", std::process::id()));
+        for file in [
+            "scenes/a.nyk",
+            "scenes/deep/b.nyk",
+            "scenes/notes.txt",
+            "scenes_old/c.nyk",
+            "scenes/.hidden/d.nyk",
+            "neyuki_packages/x/scenes/e.nyk",
+        ] {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "return 1").unwrap();
+        }
+        let rel = |files: Vec<PathBuf>| -> Vec<String> {
+            files
+                .iter()
+                .map(|f| relative_path(f, &dir).unwrap())
+                .collect()
+        };
+        assert_eq!(
+            rel(dynamic_files("scenes/", &dir).unwrap()),
+            ["scenes/a.nyk", "scenes/deep/b.nyk"]
+        );
+        assert_eq!(
+            rel(dynamic_files("./scenes.", &dir).unwrap()),
+            ["scenes/a.nyk", "scenes/deep/b.nyk"]
+        );
+        assert_eq!(
+            rel(dynamic_files("scenes", &dir).unwrap()),
+            ["scenes/a.nyk", "scenes/deep/b.nyk", "scenes_old/c.nyk"]
+        );
+        assert!(dynamic_files("", &dir).is_none());
+        assert!(dynamic_files("@pkg/janis/", &dir).is_none());
+        assert!(dynamic_files("../", &dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

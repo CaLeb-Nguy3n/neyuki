@@ -31,6 +31,7 @@ pub fn emit_llvm_ir_with(
     let entry = ModuleUnit {
         program,
         names: &[],
+        paths: &[],
     };
     emit_llvm_modules(&[entry], opt_level, options)
 }
@@ -41,6 +42,19 @@ pub struct ModuleUnit<'a> {
     /// The strings `require` names this module by. The entry script has
     /// none: nothing requires it.
     pub names: &'a [String],
+    /// Where its file is, for a `require` whose argument is built while the
+    /// program runs: `/`-separated paths relative to a [`ModuleRoot`].
+    pub paths: &'a [(String, ModuleRoot)],
+}
+
+/// What a module's registered path is relative to, in the order the VM
+/// searches them (`ModuleLoader::resolve_module`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleRoot {
+    /// The entry script's directory.
+    Entry = 0,
+    /// The working directory of the build.
+    WorkingDir = 1,
 }
 
 /// A file embedded in the executable, which the program reads with
@@ -56,7 +70,8 @@ pub struct Asset {
 /// first of `units` is the entry script, which `main` runs, and the others
 /// are the modules it (transitively) `require`s. They share one LLVM module,
 /// with a symbol prefix per module, and `main` registers each of them with
-/// the runtime under its `names` (see `__nyk_module`) for `require`.
+/// the runtime under its `names` (see `__nyk_module`) and its `paths` (see
+/// `__nyk_module_path`) for `require`.
 pub fn emit_llvm_modules(
     units: &[ModuleUnit],
     opt_level: OptLevel,
@@ -92,6 +107,15 @@ pub fn emit_llvm_program(
             registrations.push_str(&format!(
                 "  call void @__nyk_module(ptr {}, ptr @{}.closure)\n",
                 sym,
+                main_symbol(module)
+            ));
+        }
+        for (path, root) in unit.paths {
+            let (sym, _) = collector.intern_string(path);
+            registrations.push_str(&format!(
+                "  call void @__nyk_module_path(ptr {}, i32 {}, ptr @{}.closure)\n",
+                sym,
+                *root as u32,
                 main_symbol(module)
             ));
         }
