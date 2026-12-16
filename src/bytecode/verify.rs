@@ -76,6 +76,7 @@ fn verify_proto_depth(proto: &Proto, depth: usize) -> Result<(), BytecodeVerifyE
         .iter()
         .filter(|i| matches!(i, Instruction::GetImport { .. }))
         .count();
+    let mut import_sites: Vec<Option<(u16, u16)>> = vec![None; num_get_imports];
 
     if !proto.lines.is_empty() && proto.lines.len() != num_insts {
         return Err(BytecodeVerifyError {
@@ -261,7 +262,8 @@ fn verify_proto_depth(proto: &Proto, depth: usize) -> Result<(), BytecodeVerifyE
                 check_reg(*dst, pc)?;
                 check_const(*mod_k, pc)?;
                 check_const(*field_k, pc)?;
-                if *site as usize >= num_get_imports {
+                let slot = *site as usize;
+                if slot >= num_get_imports {
                     return Err(BytecodeVerifyError {
                         message: format!(
                             "import cache site {} exceeds GetImport count ({})",
@@ -270,6 +272,22 @@ fn verify_proto_depth(proto: &Proto, depth: usize) -> Result<(), BytecodeVerifyE
                         proto_name: name.clone(),
                         pc: Some(pc),
                     });
+                }
+                match import_sites[slot] {
+                    Some((prev_mod, prev_field))
+                        if prev_mod != *mod_k || prev_field != *field_k =>
+                    {
+                        return Err(BytecodeVerifyError {
+                            message: format!(
+                                "import cache site {} reused for conflicting ({}, {}) vs ({}, {})",
+                                site, prev_mod, prev_field, mod_k, field_k
+                            ),
+                            proto_name: name.clone(),
+                            pc: Some(pc),
+                        });
+                    }
+                    None => import_sites[slot] = Some((*mod_k, *field_k)),
+                    Some(_) => {}
                 }
             }
             Instruction::SetTableK { table, key_k, val } => {
