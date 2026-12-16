@@ -12,7 +12,7 @@ use crate::{
 type Res = Result<Vec<NykVal>, String>;
 
 /// Translate a relative (possibly negative) 1-based start index, Lua style.
-fn pos_relat_start(pos: i64, len: usize) -> usize {
+pub(crate) fn pos_relat_start(pos: i64, len: usize) -> usize {
     if pos > 0 {
         pos as usize
     } else if pos == 0 || pos < -(len as i64) {
@@ -23,7 +23,7 @@ fn pos_relat_start(pos: i64, len: usize) -> usize {
 }
 
 /// Translate a relative (possibly negative) 1-based end index, clipped to `len`.
-fn pos_relat_end(pos: i64, len: usize) -> usize {
+pub(crate) fn pos_relat_end(pos: i64, len: usize) -> usize {
     if pos > len as i64 {
         len
     } else if pos >= 0 {

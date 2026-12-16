@@ -1,5 +1,6 @@
 //! The standard library of native builds: the `math`, `string`, `table`,
-//! `buffer`, `os`, `coroutine` and `task` libraries, which are globals and what `require("math")`
+//! `buffer`, `os`, `coroutine`, `task`, `bit` (also `bit32`) and `utf8`
+//! libraries, which are globals and what `require("math")`
 //! or `require("@neyuki/math")` return, as in the VM; and the natives
 //! (`__io_*`, `__fs_*`) that the bundled `lib/io.nyk` and `lib/fs.nyk`
 //! modules are written on, which the compiler builds in like any other
@@ -15,7 +16,9 @@ use std::collections::HashMap;
 
 use crate::args::{set_field, table_of};
 use crate::{Func, NATIVES, NativeEntry, NykVal, Table};
-use crate::{bufferlib, corolib, fslib, iolib, mathlib, oslib, strlib, tablelib, tasklib};
+use crate::{
+    bitlib, bufferlib, corolib, fslib, iolib, mathlib, oslib, strlib, tablelib, tasklib, utf8lib,
+};
 
 /// A library function: `"<lib>.<name>"` goes into that library's table.
 macro_rules! lib {
@@ -40,6 +43,21 @@ macro_rules! intrinsic {
 }
 
 pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
+    // bit (also the global bit32)
+    lib!("bit.band", bitlib::band),
+    lib!("bit.bor", bitlib::bor),
+    lib!("bit.bxor", bitlib::bxor),
+    lib!("bit.bnot", bitlib::bnot),
+    lib!("bit.lshift", bitlib::lshift),
+    lib!("bit.rshift", bitlib::rshift),
+    lib!("bit.arshift", bitlib::arshift),
+    lib!("bit.rol", bitlib::rol),
+    lib!("bit.ror", bitlib::ror),
+    lib!("bit.btest", bitlib::btest),
+    lib!("bit.extract", bitlib::extract),
+    lib!("bit.replace", bitlib::replace),
+    lib!("bit.tohex", bitlib::tohex),
+    lib!("bit.tobit", bitlib::tobit),
     // coroutine
     lib!("coroutine.create", corolib::create),
     lib!("coroutine.resume", corolib::resume_native),
@@ -49,6 +67,16 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     lib!("coroutine.isyieldable", corolib::isyieldable),
     lib!("coroutine.close", corolib::close),
     lib!("coroutine.wrap", corolib::wrap),
+    // utf8
+    lib!("utf8.char", utf8lib::char),
+    lib!("utf8.chars", utf8lib::chars),
+    lib!("utf8.codepoint", utf8lib::codepoint),
+    lib!("utf8.codes", utf8lib::codes),
+    lib!("utf8.len", utf8lib::len),
+    lib!("utf8.offset", utf8lib::offset),
+    lib!("utf8.sub", utf8lib::sub),
+    lib!("utf8 codes iterator", utf8lib::codes_step),
+    lib!("utf8 chars iterator", utf8lib::chars_step),
     // task
     lib!("task.spawn", tasklib::spawn),
     lib!("task.defer", tasklib::defer),
@@ -222,6 +250,8 @@ pub(crate) const LIBRARIES: &[&str] = &[
     "os",
     "coroutine",
     "task",
+    "bit",
+    "utf8",
 ];
 
 /// The native index of the library function or intrinsic `name`.
@@ -239,6 +269,8 @@ thread_local! {
 /// The library `name` (`math`, `string`, ..., see [`LIBRARIES`]) as a table,
 /// the same one every time, or `None` for any other name.
 pub(crate) fn library(name: &[u8]) -> Option<NykVal> {
+    // `bit32` is another name for `bit`, the same table, as in the VM.
+    let name = if name == b"bit32" { b"bit" } else { name };
     let name = *LIBRARIES.iter().find(|lib| lib.as_bytes() == name)?;
     if let Some(table) = TABLES.with_borrow(|tables| tables.get(name).copied()) {
         return Some(table);

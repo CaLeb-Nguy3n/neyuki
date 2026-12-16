@@ -3227,3 +3227,34 @@ print(\"main end\")
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bit_and_utf8_match_the_vm() {
+    check_extern_case(
+        "bit_utf8",
+        "\
+print(bit == bit32, bit == require(\"@neyuki/bit\"), bit32 == require(\"bit32\"), utf8 == require(\"@neyuki/utf8\"))
+print(bit.band(0xff, 0x0f, 7), bit.band(), bit.bor(1, 2, 4), bit.bxor(0xedb88320, 1), bit.bnot(0))
+print(bit.lshift(1, 31), bit.lshift(1, 32), bit.rshift(-1, 28), bit.arshift(-256, 4), bit.arshift(0x80000000, 31))
+print(bit.rol(0x80000001, 1), bit.ror(1, 1), bit.btest(6, 3), bit.btest(4, 3))
+print(bit.extract(0xf0, 4, 4), bit.extract(5, 0), bit.replace(0, 3, 4, 2), bit.replace(0xff, 0, 0))
+print(bit.tohex(255), bit.tohex(255, -4), bit.tohex(-1, 2), bit.tohex(1, 10), bit.tobit(0xffffffff), bit.tobit(2.9))
+print(bit.band(1099511627779, 7), bit.band(-1.5, 0xff))
+local function err(...) print(select(2, pcall(...))) end
+err(bit.band, \"x\"); err(bit.bnot); err(bit.rshift, 1); err(bit.extract, 1, 31, 2); err(bit.tohex, 1, 65)
+err(bit.band, 1 / 0); err(bit.replace, 1, 2)
+print(bit.band, bit32.bxor)
+
+local s = \"héllo wörld €\"
+print(utf8.len(s), #s, utf8.char(72, 233, 8364, 128512), utf8.codepoint(s, 2), utf8.codepoint(s, 1, 3))
+print(utf8.sub(s, 2, 4), utf8.sub(s, -3), utf8.sub(s, 5, 2), utf8.offset(s, 3), utf8.offset(s, -1), utf8.offset(s, 0, 3))
+print(utf8.offset(s, 100), utf8.len(s, 4), utf8.len(s, 1, 2))
+for p, c in utf8.codes(\"aé€\") do print(p, c) end
+for ch in utf8.chars(\"añ😀\") do print(ch, #ch) end
+local it = utf8.chars(\"xy\"); print(it(), it(), it(), type(it))
+err(utf8.char, -1); err(utf8.char, \"a\"); err(utf8.char, 0x110000); err(utf8.char, 1.5); err(utf8.char, 1e30); err(utf8.char, 65, nil); err(utf8.codepoint, s, 3); err(utf8.len, s, 100)
+err(utf8.offset, s, 1, 3); err(utf8.len); err(utf8.sub, 5); err(utf8.offset, s)
+",
+        Expect::SameAsVm,
+    );
+}

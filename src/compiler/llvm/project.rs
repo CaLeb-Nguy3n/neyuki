@@ -50,6 +50,9 @@ pub const RUNTIME_LIBRARIES: &[&str] = &[
     "os",
     "coroutine",
     "task",
+    "bit",
+    "bit32",
+    "utf8",
 ];
 
 /// The bundled `lib/*.nyk` modules a native build compiles in: those whose
@@ -399,7 +402,7 @@ fn resolve(
     if stdlib.contains(bare) {
         return Ok(Resolved::Unsupported(format!(
             "require(\"{}\"): this standard library module is not available in native builds yet \
-             (math, string, table, buffer, os, coroutine, task, @neyuki/io and @neyuki/fs are)",
+             (math, string, table, buffer, os, coroutine, task, bit, utf8, @neyuki/io and @neyuki/fs are)",
             spec
         )));
     }

@@ -10,12 +10,11 @@
 //! `tonumber`, `int`, `float`, `assert`, `error`, `pcall`, `xpcall`, `try`,
 //! `warn`, `select`, `setmetatable`, `getmetatable`, `rawequal`, `rawget`,
 //! `rawset`, `rawlen`), metatables, the `math`, `string`, `table`,
-//! `buffer`, `os`, `coroutine` and `task` libraries (see `stdlib.rs`,
-//! `corolib.rs` and `tasklib.rs`), the natives that the
-//! bundled `@neyuki/io` and `@neyuki/fs` modules are written on, assets
-//! embedded in the executable (see `fslib.rs`), `require` of the modules
-//! the program was built with and of native packages (see `extlib.rs`)
-//! work.
+//! `buffer`, `os`, `coroutine`, `task`, `bit` and `utf8` libraries (see
+//! `stdlib.rs`), the natives that the bundled `@neyuki/io` and
+//! `@neyuki/fs` modules are written on, assets embedded in the executable
+//! (see `fslib.rs`), `require` of the modules the program was built with
+//! and of native packages (see `extlib.rs`) work.
 //!
 //! # ABI
 //!
@@ -77,6 +76,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
 mod args;
+mod bitlib;
 mod bufferlib;
 mod corolib;
 mod extlib;
@@ -88,6 +88,7 @@ mod stdlib;
 mod strlib;
 mod tablelib;
 mod tasklib;
+mod utf8lib;
 
 pub const TAG_NIL: u8 = 0;
 pub const TAG_BOOL: u8 = 1;
@@ -658,7 +659,7 @@ fn native_require(args: &[NykVal]) -> Cow<'_, [NykVal]> {
             "cannot find module '{}': it is not compiled into this executable (a native build \
              has the modules that require() names with a constant string or a constant start, \
              the native packages it requires, the math, string, table, buffer, os, \
-             coroutine and task libraries, @neyuki/io and @neyuki/fs, but no other \
+             coroutine, task, bit and utf8 libraries, @neyuki/io and @neyuki/fs, but no other \
              standard library modules yet)",
             String::from_utf8_lossy(name_bytes)
         ));
