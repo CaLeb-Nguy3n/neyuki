@@ -11,8 +11,9 @@
 //! `rawequal`, `rawget`, `rawset`, `rawlen`), the `math`, `string`,
 //! `table`, `buffer` and `os` libraries (see `stdlib.rs`), the natives that the
 //! bundled `@neyuki/io` and `@neyuki/fs` modules are written on, assets
-//! embedded in the executable (see `fslib.rs`) and `require` of the modules
-//! the program was built with work.
+//! embedded in the executable (see `fslib.rs`), `require` of the modules
+//! the program was built with and of native packages (see `extlib.rs`)
+//! work.
 //!
 //! # ABI
 //!
@@ -75,6 +76,7 @@ use std::sync::{Mutex, OnceLock};
 
 mod args;
 mod bufferlib;
+mod extlib;
 mod fslib;
 mod iolib;
 mod mathlib;
@@ -545,6 +547,11 @@ fn native_require(args: &[NykVal]) -> Cow<'_, [NykVal]> {
         Some((closure, modules.state.get(&closure).copied()))
     });
     if found.is_none()
+        && let Some(module) = extlib::require(name_bytes)
+    {
+        return Cow::Owned(vec![module]);
+    }
+    if found.is_none()
         && let Some(lib) =
             stdlib::library(name_bytes.strip_prefix(b"@neyuki/").unwrap_or(name_bytes))
     {
@@ -567,8 +574,8 @@ fn native_require(args: &[NykVal]) -> Cow<'_, [NykVal]> {
         fail(&format!(
             "cannot find module '{}': it is not compiled into this executable (a native build \
              has the modules that require() names with a constant string or a constant start, \
-             the math, string, table, buffer and os libraries, @neyuki/io and @neyuki/fs, but \
-             no other standard library modules or native packages yet)",
+             the native packages it requires, the math, string, table, buffer and os \
+             libraries, @neyuki/io and @neyuki/fs, but no other standard library modules yet)",
             String::from_utf8_lossy(name_bytes)
         ));
     };

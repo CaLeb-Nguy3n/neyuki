@@ -47,6 +47,32 @@ pub fn current_target() -> String {
     }
 }
 
+/// The `[native]` target of an LLVM target triple (`x86_64-pc-linux-gnu`
+/// is `x86_64-linux`, `arm64-apple-macosx14.0` is `aarch64-macos`), named
+/// as [`current_target`] names the running one. `None` for an operating
+/// system packages do not ship libraries for.
+pub fn target_of_triple(triple: &str) -> Option<String> {
+    let arch = match triple.split('-').next()? {
+        "arm64" => "aarch64",
+        "amd64" => "x86_64",
+        arch => arch,
+    };
+    let os = if triple.contains("linux") {
+        "linux"
+    } else if triple.contains("apple") || triple.contains("darwin") || triple.contains("macos") {
+        "macos"
+    } else if triple.contains("windows") {
+        "windows"
+    } else {
+        return None;
+    };
+    Some(if os == "linux" && triple.contains("musl") {
+        format!("{}-{}-musl", arch, os)
+    } else {
+        format!("{}-{}", arch, os)
+    })
+}
+
 /// Keys a runtime for `target` accepts, preferred first. glibc Linux
 /// (`<arch>-linux`) also answers to `<arch>-linux-gnu`.
 fn keys_for(target: &str) -> Vec<String> {
@@ -108,6 +134,14 @@ impl NativeManifest {
     /// The library path for the running target, or an error that names the
     /// targets the package does ship.
     pub fn library_for_current_target(&self, package: &str) -> Result<&str, String> {
+        self.library_for_target(package, &current_target())
+    }
+
+    /// The library path for `target` (a `[native]` key such as
+    /// `aarch64-macos`), or an error that names the targets the package
+    /// does ship. A native build picks the library of the target it builds
+    /// for this way.
+    pub fn library_for_target(&self, package: &str, target: &str) -> Result<&str, String> {
         if !(NEYUKI_EXT_ABI_MIN..=NEYUKI_EXT_ABI_VERSION).contains(&self.abi) {
             return Err(format!(
                 "{} was built for native extension ABI {}, but this Neyuki speaks ABI {}; \
@@ -115,12 +149,12 @@ impl NativeManifest {
                 package, self.abi, NEYUKI_EXT_ABI_VERSION
             ));
         }
-        self.library_for(&current_target()).ok_or_else(|| {
+        self.library_for(target).ok_or_else(|| {
             let shipped: Vec<&str> = self.targets.keys().map(String::as_str).collect();
             format!(
                 "{} has no native library for {} (it ships: {})",
                 package,
-                current_target(),
+                target,
                 if shipped.is_empty() {
                     "none".to_string()
                 } else {
@@ -221,6 +255,22 @@ mod tests {
             m.library_for_current_target("@a/b").unwrap(),
             "native/lib.so"
         );
+    }
+
+    #[test]
+    fn names_the_target_of_a_triple() {
+        for (triple, target) in [
+            ("x86_64-pc-linux-gnu", Some("x86_64-linux")),
+            ("x86_64-unknown-linux-musl", Some("x86_64-linux-musl")),
+            ("aarch64-unknown-linux-gnu", Some("aarch64-linux")),
+            ("arm64-apple-macosx14.0.0", Some("aarch64-macos")),
+            ("x86_64-apple-darwin", Some("x86_64-macos")),
+            ("x86_64-pc-windows-msvc", Some("x86_64-windows")),
+            ("aarch64-pc-windows-gnu", Some("aarch64-windows")),
+            ("wasm32-unknown-unknown", None),
+        ] {
+            assert_eq!(target_of_triple(triple).as_deref(), target, "{}", triple);
+        }
     }
 
     #[test]

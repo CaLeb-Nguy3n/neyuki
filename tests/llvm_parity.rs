@@ -1679,6 +1679,121 @@ print(load(\"broken\"))
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Builds `tests/fixtures/native/demo_ext.c` into the `@tester/demo` native
+/// package of a project in `dir`, for the running target.
+#[cfg(unix)]
+fn demo_native_package(dir: &Path, clang: &Path) {
+    let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    let pkg = dir.join("neyuki_packages/tester/demo");
+    std::fs::create_dir_all(pkg.join("native")).expect("create package");
+    let lib = if cfg!(target_os = "macos") {
+        "libdemo.dylib"
+    } else {
+        "libdemo.so"
+    };
+    let out = Command::new(clang)
+        .args(["-shared", "-fPIC", "-O1", "-o"])
+        .arg(pkg.join("native").join(lib))
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native/demo_ext.c"))
+        .output()
+        .expect("run clang");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::write(
+        pkg.join("neyuki.toml"),
+        format!(
+            "[package]\nname = \"@tester/demo\"\nversion = \"0.1.0\"\n\n[native]\nabi = 2\n{} = \"native/{}\"\n",
+            target, lib
+        ),
+    )
+    .expect("write manifest");
+}
+
+#[cfg(unix)]
+#[test]
+fn native_packages_are_embedded_and_loaded() {
+    let Some(clang) = clang() else {
+        return;
+    };
+    if llvm_tool("opt").is_none() {
+        return;
+    }
+    let dir = scratch_dir("native_package");
+    demo_native_package(&dir, &clang);
+    std::fs::write(
+        dir.join("neyuki.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        dir.join("main.nyk"),
+        "\
+local demo = require(\"@pkg/tester/demo/native\")
+print(demo == require(\"@pkg/tester/demo\"), type(demo.greet), type(demo.close))
+print(demo.greet(\"native\"))
+print(demo.stats({ 3, 1.5, 4 }))
+local doubled = demo.map({ 1, 2, 3 }, function(x) return x * 2 end)
+print(#doubled, doubled[1], doubled[2], doubled[3])
+local b = buffer.fromstring(\"abc\")
+print(buffer.tostring(demo.reverse(b)), buffer.tostring(b))
+print(demo.readable(\"main.nyk\"))
+print(demo:close())
+print(demo.greet(1))
+",
+    )
+    .expect("write main");
+    let vm: Run = neyuki()
+        .arg(dir.join("main.nyk"))
+        .output()
+        .expect("run vm")
+        .into();
+    let exe = dir.join("app");
+    let home = dir.join("home");
+    let build: Run = neyuki()
+        .args(["build", "--native", "--summary", "none"])
+        .arg(&dir)
+        .arg("-o")
+        .arg(&exe)
+        .env("NEYUKI_CLANG", &clang)
+        .env("NEYUKI_RT_LIB", nyk_rt())
+        .output()
+        .expect("run neyuki build")
+        .into();
+    assert!(build.success, "{}", build.stderr);
+    assert!(!build.stderr.contains("warning"), "{}", build.stderr);
+    // The package can go: the library travels inside the executable.
+    std::fs::remove_dir_all(dir.join("neyuki_packages")).expect("remove packages");
+    let native: Run = Command::new(&exe)
+        .current_dir(&dir)
+        .env("NEYUKI_HOME", &home)
+        .output()
+        .expect("run executable")
+        .into();
+    assert_eq!(
+        vm.stdout, native.stdout,
+        "vm: {}\nnative: {}",
+        vm.stderr, native.stderr
+    );
+    assert!(!vm.success && !native.success);
+    assert!(
+        vm.stderr.contains("native extension is closed"),
+        "{}",
+        vm.stderr
+    );
+    assert!(
+        native
+            .stderr
+            .contains("runtime error: native extension is closed"),
+        "{}",
+        native.stderr
+    );
+    assert!(home.join("native-cache").is_dir());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Writes `files` into a scratch directory and runs `neyuki args... <dir>
 /// -o <dir>/app` there.
 fn neyuki_on_project(name: &str, files: &[(&str, &str)], args: &[&str]) -> (PathBuf, Run) {

@@ -113,6 +113,7 @@ declare i32 @__nyk_call_dyn(i8 zeroext, i64, i32, ptr)
 declare i32 @__nyk_tfor_step(ptr, ptr, ptr, i32)
 declare void @__nyk_module(ptr, ptr)
 declare void @__nyk_module_path(ptr, i32, ptr)
+declare void @__nyk_native_module(ptr, ptr, ptr, ptr, i64)
 declare void @__nyk_print_val(i8 zeroext, i64)
 declare void @__nyk_asset(ptr, ptr, i64)
 
@@ -317,6 +318,11 @@ define internal void @__nyk_module(ptr %name, ptr %closure) {
 }
 
 define internal void @__nyk_module_path(ptr %path, i32 %root, ptr %closure) {
+  ret void
+}
+
+; Native packages are loaded by libnyk_rt only.
+define internal void @__nyk_native_module(ptr %name, ptr %package, ptr %file, ptr %data, i64 %len) {
   ret void
 }
 

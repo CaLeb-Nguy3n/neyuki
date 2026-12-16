@@ -96,6 +96,7 @@ fn resolve_in_package(
     name: &PackageName,
     module: &str,
     manifest: Option<String>,
+    target: &str,
     exists: impl Fn(&str) -> bool,
 ) -> Option<Result<Resolved, String>> {
     let native = manifest_native(manifest.as_deref());
@@ -103,14 +104,14 @@ fn resolve_in_package(
     if let Some(native) = &native
         && wants_native
     {
-        return Some(native_file(name, native, &exists));
+        return Some(native_file(name, native, target, &exists));
     }
     let entry = manifest.as_deref().and_then(manifest_entry);
     if let Some(file) = candidates(module, entry).into_iter().find(|f| exists(f)) {
         return Some(Ok(Resolved::Module(file)));
     }
     match &native {
-        Some(native) if module.is_empty() => Some(native_file(name, native, &exists)),
+        Some(native) if module.is_empty() => Some(native_file(name, native, target, &exists)),
         _ => None,
     }
 }
@@ -118,9 +119,10 @@ fn resolve_in_package(
 fn native_file(
     name: &PackageName,
     native: &NativeManifest,
+    target: &str,
     exists: &impl Fn(&str) -> bool,
 ) -> Result<Resolved, String> {
-    let file = native.library_for_current_target(&name.to_string())?;
+    let file = native.library_for_target(&name.to_string(), target)?;
     if !exists(file) {
         return Err(format!(
             "{}'s native library '{}' is missing from the installed package; reinstall it",
@@ -135,12 +137,17 @@ enum Resolved {
     Native(String),
 }
 
-fn find_on_disk(name: &PackageName, dir: &Path, module: &str) -> Option<Result<Located, String>> {
+fn find_on_disk(
+    name: &PackageName,
+    dir: &Path,
+    module: &str,
+    target: &str,
+) -> Option<Result<Located, String>> {
     if !dir.is_dir() {
         return None;
     }
     let manifest = std::fs::read_to_string(dir.join(MANIFEST)).ok();
-    let found = resolve_in_package(name, module, manifest, |file| {
+    let found = resolve_in_package(name, module, manifest, target, |file| {
         crate::pkg::native::library_in(dir, file).is_file()
     })?;
     Some(found.map(|resolved| match resolved {
@@ -168,7 +175,10 @@ fn find_in_bundle(name: &PackageName, module: &str) -> Option<Result<Located, St
             _ => None,
         }
     };
-    let found = resolve_in_package(name, module, manifest, |file| normalized(file).is_some())?;
+    let target = crate::pkg::native::current_target();
+    let found = resolve_in_package(name, module, manifest, &target, |file| {
+        normalized(file).is_some()
+    })?;
     Some(found.map(|resolved| match resolved {
         Resolved::Module(file) => Located::Bundled(normalized(&file).unwrap_or_default()),
         Resolved::Native(file) => Located::Native {
@@ -181,6 +191,18 @@ fn find_in_bundle(name: &PackageName, module: &str) -> Option<Result<Located, St
 /// Finds the file for a package request, starting the project search at
 /// `base_dir` (the entry script's directory) or the working directory.
 pub fn locate(request: &PackageRequest, base_dir: Option<&Path>) -> Result<Located, String> {
+    locate_for_target(request, base_dir, &crate::pkg::native::current_target())
+}
+
+/// Like [`locate`], picking a native package's library for `target` (a
+/// `[native]` key) instead of the running one, as a native build for
+/// another target does. A running app's bundle only holds libraries for
+/// its own target, so it is searched only for that one.
+pub fn locate_for_target(
+    request: &PackageRequest,
+    base_dir: Option<&Path>,
+    target: &str,
+) -> Result<Located, String> {
     let name = &request.name;
     let what = if request.module.is_empty() {
         name.to_string()
@@ -190,7 +212,9 @@ pub fn locate(request: &PackageRequest, base_dir: Option<&Path>) -> Result<Locat
 
     let mut roots: Vec<PathBuf> = Vec::new();
     if request.local {
-        if let Some(found) = find_in_bundle(name, &request.module) {
+        if target == crate::pkg::native::current_target()
+            && let Some(found) = find_in_bundle(name, &request.module)
+        {
             return found;
         }
         let starts = [
@@ -213,7 +237,7 @@ pub fn locate(request: &PackageRequest, base_dir: Option<&Path>) -> Result<Locat
     for root in &roots {
         let dir = name.dir_in(root);
         if dir.is_dir() {
-            return find_on_disk(name, &dir, &request.module).unwrap_or_else(|| {
+            return find_on_disk(name, &dir, &request.module, target).unwrap_or_else(|| {
                 Err(format!(
                     "cannot find module '{}': the package has no such file",
                     what

@@ -20,10 +20,14 @@
 //! `scenes/`, and each file module is registered under its path, so the
 //! runtime resolves the name as the VM would (see `dynamic_files`).
 //!
+//! A native package's library (`[native]` in its `neyuki.toml`) for the
+//! target being built is read here and embedded in the executable, which
+//! writes it out and loads it the first time it is required (see
+//! `crates/nyk_rt/src/extlib.rs`).
+//!
 //! A module that does not exist is a build error. What a native build cannot
-//! include yet (the other standard library modules, native packages with a
-//! `[native]` section, `.nykb` bytecode) is a warning, and the `require`
-//! fails when the program runs.
+//! include yet (the other standard library modules, `.nykb` bytecode) is a
+//! warning, and the `require` fails when the program runs.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -61,10 +65,24 @@ pub struct ProjectModule {
     pub paths: Vec<(String, ModuleRoot)>,
 }
 
+/// A native package's extension library, embedded in the executable.
+pub struct NativeLibrary {
+    /// The package (`@nyk/ui`).
+    pub package: String,
+    /// The library's file in the installed package.
+    pub path: PathBuf,
+    pub data: Vec<u8>,
+    /// The strings `require` names it by (`@pkg/nyk/ui/native`).
+    pub names: Vec<String>,
+}
+
 /// The entry script and every module it requires, directly or not. The
 /// entry is first.
 pub struct Project {
     pub modules: Vec<ProjectModule>,
+    /// The native packages' libraries the project requires, for the target
+    /// being built.
+    pub natives: Vec<NativeLibrary>,
     /// Things the build could not check, such as a `require` with an
     /// argument that is not a constant string.
     pub warnings: Vec<String>,
@@ -339,13 +357,26 @@ enum Resolved {
     Bundled(&'static str, &'static str),
     /// A library of the runtime: nothing to compile.
     Runtime,
+    /// A native package's library for the target being built.
+    Native {
+        package: String,
+        library: PathBuf,
+    },
     /// Something that exists, which a native build cannot include (yet),
     /// and why.
     Unsupported(String),
 }
 
 /// Finds the file `require(spec)` loads, the way the VM does.
-fn resolve(spec: &str, base_dir: &Path, stdlib: &HashSet<String>) -> Result<Resolved, String> {
+///
+/// `native_target` is the `[native]` target of the build, `None` when no
+/// package ships libraries for it.
+fn resolve(
+    spec: &str,
+    base_dir: &Path,
+    stdlib: &HashSet<String>,
+    native_target: Option<&str>,
+) -> Result<Resolved, String> {
     let bare = spec.strip_prefix("@neyuki/").unwrap_or(spec);
     if RUNTIME_LIBRARIES.contains(&bare) {
         return Ok(Resolved::Runtime);
@@ -385,7 +416,10 @@ fn resolve(spec: &str, base_dir: &Path, stdlib: &HashSet<String>) -> Result<Reso
         ));
     }
     let located = match packages::parse(spec) {
-        Some(request) => packages::locate(&request?, Some(base_dir))?,
+        Some(request) => {
+            let host = crate::pkg::native::current_target();
+            packages::locate_for_target(&request?, Some(base_dir), native_target.unwrap_or(&host))?
+        }
         None => ModuleLoader::new()
             .with_base_dir(base_dir)
             .locate_module(spec)
@@ -399,10 +433,14 @@ fn resolve(spec: &str, base_dir: &Path, stdlib: &HashSet<String>) -> Result<Reso
             )))
         }
         Located::Disk(file) => Ok(Resolved::File(file)),
-        Located::Native { package, .. } => Ok(Resolved::Unsupported(format!(
-            "require(\"{}\"): {} is a native package, which native builds cannot load yet",
-            spec, package
-        ))),
+        Located::Native { package, file } => match (*file, native_target) {
+            (Located::Disk(library), Some(_)) => Ok(Resolved::Native { package, library }),
+            _ => Ok(Resolved::Unsupported(format!(
+                "require(\"{}\"): {} is a native package, and native packages have no \
+                 libraries for this target",
+                spec, package
+            ))),
+        },
         Located::Bundled(_) => Err(format!("cannot find module '{}'", spec)),
     }
 }
@@ -546,7 +584,14 @@ fn dynamic_files(prefix: &str, base_dir: &Path) -> Option<Vec<PathBuf>> {
 /// Like the VM, every module is found from the entry script's directory,
 /// whichever file requires it, and one file is one module however it is
 /// spelled (`util/x`, `./util/x.nyk`, `util.x`).
-pub fn load(entry: &Path, opt_level: OptLevel) -> Result<Project, String> {
+///
+/// `native_target` is the `[native]` target (`x86_64-linux`) whose libraries
+/// native packages contribute (see `crate::pkg::native::target_of_triple`).
+pub fn load(
+    entry: &Path,
+    opt_level: OptLevel,
+    native_target: Option<&str>,
+) -> Result<Project, String> {
     let base_dir = match entry.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
@@ -561,6 +606,7 @@ pub fn load(entry: &Path, opt_level: OptLevel) -> Result<Project, String> {
     // The entry is not a module `require` can name: requiring its file loads
     // a second copy, as it does in the VM.
     let mut ids: HashMap<PathBuf, usize> = HashMap::new();
+    let mut natives: Vec<NativeLibrary> = Vec::new();
     let stdlib = stdlib_names();
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
@@ -631,10 +677,41 @@ pub fn load(entry: &Path, opt_level: OptLevel) -> Result<Project, String> {
                     continue;
                 }
             };
-            let (file, bundled_source) = match resolve(&spec, &base_dir, &stdlib) {
+            let (file, bundled_source) = match resolve(&spec, &base_dir, &stdlib, native_target) {
                 Ok(Resolved::File(file)) => (file, None),
                 Ok(Resolved::Bundled(name, source)) => (PathBuf::from(name), Some(source)),
                 Ok(Resolved::Runtime) => continue,
+                Ok(Resolved::Native { package, library }) => {
+                    let found = natives.iter().position(|n| n.path == library);
+                    let index = match found {
+                        Some(index) => index,
+                        None => match std::fs::read(&library) {
+                            Ok(data) => {
+                                natives.push(NativeLibrary {
+                                    package,
+                                    path: library,
+                                    data,
+                                    names: Vec::new(),
+                                });
+                                natives.len() - 1
+                            }
+                            Err(err) => {
+                                errors.push(format!(
+                                    "{}: cannot read {}'s native library {}: {}",
+                                    from,
+                                    package,
+                                    library.display(),
+                                    err
+                                ));
+                                continue;
+                            }
+                        },
+                    };
+                    if !natives[index].names.contains(&spec) {
+                        natives[index].names.push(spec);
+                    }
+                    continue;
+                }
                 Ok(Resolved::Unsupported(why)) => {
                     warn(
                         &mut warnings,
@@ -709,7 +786,11 @@ pub fn load(entry: &Path, opt_level: OptLevel) -> Result<Project, String> {
             }
         }
     }
-    Ok(Project { modules, warnings })
+    Ok(Project {
+        modules,
+        natives,
+        warnings,
+    })
 }
 
 #[cfg(test)]

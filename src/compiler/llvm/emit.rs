@@ -66,6 +66,19 @@ pub struct Asset {
     pub data: Vec<u8>,
 }
 
+/// A native package's extension library, embedded in the executable,
+/// which writes it to a cache directory and loads it the first time one of
+/// its `names` is required (see `crates/nyk_rt/src/extlib.rs`).
+pub struct NativeUnit<'a> {
+    /// The strings `require` names it by (`@pkg/nyk/ui/native`).
+    pub names: &'a [String],
+    /// The package, for error messages (`@nyk/ui`).
+    pub package: &'a str,
+    /// The library's file name (`libnyk_ui.so`), which it is written out as.
+    pub file_name: &'a str,
+    pub data: &'a [u8],
+}
+
 /// Emits textual LLVM IR (`.ll`) for a program of several modules: the
 /// first of `units` is the entry script, which `main` runs, and the others
 /// are the modules it (transitively) `require`s. They share one LLVM module,
@@ -77,15 +90,17 @@ pub fn emit_llvm_modules(
     opt_level: OptLevel,
     options: &LlvmOptions,
 ) -> String {
-    emit_llvm_program(units, &[], opt_level, options)
+    emit_llvm_program(units, &[], &[], opt_level, options)
 }
 
-/// Like [`emit_llvm_modules`], with `assets` embedded in the module: each
-/// is a constant that `main` registers with the runtime (`__nyk_asset`)
+/// Like [`emit_llvm_modules`], with `assets` and the libraries of native
+/// packages (`natives`) embedded in the module: each is a constant that
+/// `main` registers with the runtime (`__nyk_asset`, `__nyk_native_module`)
 /// before the entry script runs.
 pub fn emit_llvm_program(
     units: &[ModuleUnit],
     assets: &[Asset],
+    natives: &[NativeUnit],
     opt_level: OptLevel,
     options: &LlvmOptions,
 ) -> String {
@@ -136,6 +151,27 @@ pub fn emit_llvm_program(
             i,
             asset.data.len()
         ));
+    }
+    for (i, native) in natives.iter().enumerate() {
+        asset_data.push_str(&format!(
+            "@.native.{} = private unnamed_addr constant [{} x i8] {}, align 16\n",
+            i,
+            native.data.len(),
+            llvm_bytes(native.data)
+        ));
+        let (package, _) = collector.intern_string(native.package);
+        let (file_name, _) = collector.intern_string(native.file_name);
+        for name in native.names {
+            let (sym, _) = collector.intern_string(name);
+            registrations.push_str(&format!(
+                "  call void @__nyk_native_module(ptr {}, ptr {}, ptr {}, ptr @.native.{}, i64 {})\n",
+                sym,
+                package,
+                file_name,
+                i,
+                native.data.len()
+            ));
+        }
     }
     if !asset_data.is_empty() {
         asset_data.push('\n');

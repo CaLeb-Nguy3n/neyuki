@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::compiler::OptLevel;
 use crate::compiler::llvm::summary::{Node, Progress, Status, SummaryMode, format_size, render};
 use crate::compiler::llvm::{
-    Asset, LlvmOptions, ModuleUnit, RuntimeMode, TargetSpec, emit_llvm_modules, emit_llvm_program,
+    Asset, LlvmOptions, ModuleUnit, NativeUnit, RuntimeMode, TargetSpec, emit_llvm_program,
     project,
     target::{clang_path, validate_triple},
 };
@@ -35,7 +35,8 @@ Compiles a script, or a project (a directory with a neyuki.toml, by default
 the working directory), to a native executable through LLVM: every module
 the entry script requires with a constant string is compiled in, every
 project file under the constant start of a built name (require(`dir/{x}`))
-too, and so are
+too, the libraries of the native packages it requires (for the target)
+are embedded, and so are
 the standard libraries math, string, table, buffer, os, @neyuki/io
 and @neyuki/fs. The project's assets ([app] assets in neyuki.toml, else the
 assets directory if there is one, plus every --asset) are embedded in the
@@ -153,11 +154,12 @@ fn parse_args(args: &[String], native: bool) -> Result<Args, String> {
 fn emit(args: &Args) -> Result<(String, TargetSpec), String> {
     let input = args.input.as_deref().unwrap_or(Path::new("."));
     let entry = project::entry_of(input)?;
-    let project = project::load(&entry, args.opt_level)?;
+    let target = TargetSpec::resolve(args.target.as_deref());
+    let native_target = crate::pkg::native::target_of_triple(&target.triple);
+    let project = project::load(&entry, args.opt_level, native_target.as_deref())?;
     for warning in &project.warnings {
         eprintln!("warning: {}", warning);
     }
-    let target = TargetSpec::resolve(args.target.as_deref());
     let llvm_options = LlvmOptions {
         runtime: args.runtime,
         target: Some(target.clone()),
@@ -171,8 +173,27 @@ fn emit(args: &Args) -> Result<(String, TargetSpec), String> {
             paths: &module.paths,
         })
         .collect();
-    let ll = emit_llvm_modules(&units, args.opt_level, &llvm_options);
+    let natives = native_units(&project);
+    let ll = emit_llvm_program(&units, &[], &natives, args.opt_level, &llvm_options);
     Ok((ll, target))
+}
+
+/// The native packages' libraries of `project`, to embed.
+fn native_units(project: &project::Project) -> Vec<NativeUnit<'_>> {
+    project
+        .natives
+        .iter()
+        .map(|native| NativeUnit {
+            names: &native.names,
+            package: &native.package,
+            file_name: native
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("library"),
+            data: &native.data,
+        })
+        .collect()
 }
 
 /// `neyuki emit-llvm`. Errors are returned as the text to print.
@@ -451,7 +472,8 @@ fn run_native_build(
 ) -> Result<Vec<String>, String> {
     let project = progress.run(&mut steps.resolve, || {
         let entry = project::entry_of(input)?;
-        let project = project::load(&entry, args.opt_level)?;
+        let native_target = crate::pkg::native::target_of_triple(&target.triple);
+        let project = project::load(&entry, args.opt_level, native_target.as_deref())?;
         let root = project_root(input, &entry);
         let notes = project
             .modules
@@ -479,6 +501,20 @@ fn run_native_build(
                 };
                 Node::note(name, detail)
             })
+            .chain(project.natives.iter().map(|native| {
+                Node::note(
+                    &native.package,
+                    format!(
+                        "native library {}, {}",
+                        native
+                            .path
+                            .file_name()
+                            .map(|name| name.to_string_lossy())
+                            .unwrap_or_default(),
+                        format_size(native.data.len() as u64)
+                    ),
+                )
+            }))
             .collect();
         let detail = plural(project.modules.len(), "module", "modules");
         Ok(((project, root, notes), detail))
@@ -527,7 +563,8 @@ fn run_native_build(
             runtime: RuntimeMode::Extern,
             target: Some(target.clone()),
         };
-        let ll = emit_llvm_program(&units, &assets, args.opt_level, &options);
+        let natives = native_units(&project);
+        let ll = emit_llvm_program(&units, &assets, &natives, args.opt_level, &options);
         let functions: usize = project
             .modules
             .iter()
