@@ -2969,3 +2969,92 @@ print(loop.anything)
         Expect::SameAsVm,
     );
 }
+
+#[test]
+fn coroutines_match_the_vm() {
+    check_extern_case(
+        "coroutines",
+        "\
+local co = coroutine.create(function(a) local b = coroutine.yield(a + 1); return b * 2 end)
+print(type(co), typeof(co), tostring(co), co.__type, rawget(co, \"_id\") ~= nil)
+print(coroutine.resume(co, 1))
+print(coroutine.status(co))
+print(coroutine.resume(co, 5))
+print(coroutine.status(co), coroutine.resume(co))
+print(coroutine.running())
+print(coroutine.isyieldable())
+
+-- generators, several values each way, and shared upvalues
+local function range(n)
+    return coroutine.wrap(function()
+        for i = 1, n do coroutine.yield(i, i * i) end
+        return \"done\"
+    end)
+end
+local gen = range(3)
+print(gen()); print(gen()); print(gen()); print(gen())
+print(pcall(gen))
+local total = 0
+local adder = coroutine.wrap(function(...)
+    local args = { ... }
+    while true do
+        for _, v in args do total += v end
+        args = { coroutine.yield(total) }
+    end
+end)
+print(adder(1, 2), adder(10), adder(), total)
+
+-- nesting: status from inside, running, a coroutine resuming another
+local outer
+local inner = coroutine.create(function()
+    print(\"inner sees outer\", coroutine.status(outer))
+    local me, main = coroutine.running()
+    print(coroutine.status(me), main, coroutine.isyieldable())
+    coroutine.yield(\"from inner\")
+end)
+outer = coroutine.create(function()
+    print(coroutine.resume(inner))
+    coroutine.yield(\"from outer\")
+    print(coroutine.resume(inner))
+    print(coroutine.resume(inner))
+end)
+print(coroutine.resume(outer))
+print(coroutine.resume(outer))
+print(coroutine.status(outer), coroutine.status(inner))
+
+-- errors stay inside the coroutine; resuming yourself fails
+print(coroutine.resume(coroutine.create(function() error(\"inside\") end)))
+print(coroutine.resume(coroutine.create(function() local x = nil; return x.field end)))
+local selfish
+selfish = coroutine.create(function() return coroutine.resume(selfish) end)
+print(coroutine.resume(selfish))
+print(pcall(coroutine.yield, 1))
+print(coroutine.resume(coroutine.create(function() return pcall(coroutine.yield) end)))
+local sorter = coroutine.create(function()
+    table.sort({ 3, 2, 1 }, function(a, b) coroutine.yield(); return a < b end)
+end)
+print(coroutine.resume(sorter))
+local wrapped_fail = coroutine.wrap(function() error(\"wrapped\") end)
+print(pcall(wrapped_fail))
+
+-- deep recursion on a coroutine stack, and pcall inside one
+local deep = coroutine.wrap(function()
+    local function down(n) if n == 0 then return 0 end return 1 + down(n - 1) end
+    coroutine.yield(down(400))
+    local ok, msg = pcall(function() error(\"caught inside\") end)
+    coroutine.yield(ok, msg)
+end)
+print(deep()); print(deep())
+
+-- close
+local paused = coroutine.create(function() coroutine.yield(1); print(\"never\") end)
+coroutine.resume(paused)
+print(coroutine.close(paused), coroutine.status(paused), coroutine.resume(paused))
+print(coroutine.close(coroutine.create(print)), coroutine.close(co))
+print(pcall(coroutine.status, 1), coroutine.status({}), pcall(coroutine.create, 1))
+local copy = table.clone(co)
+print(type(copy), coroutine.status(copy))
+",
+        Expect::SameAsVm,
+    );
+}

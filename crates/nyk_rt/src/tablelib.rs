@@ -245,6 +245,8 @@ pub(crate) fn clone(args: &[NykVal]) -> Res {
         frozen: false,
         call: t.call,
         meta: t.meta,
+        // A copy of a coroutine handle is not one, as in the VM.
+        thread: None,
     })])
 }
 

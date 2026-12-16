@@ -9,9 +9,9 @@
 //! multiple return values, core builtins (`type`, `typeof`, `tostring`,
 //! `tonumber`, `int`, `float`, `assert`, `error`, `pcall`, `xpcall`, `try`,
 //! `warn`, `select`, `setmetatable`, `getmetatable`, `rawequal`, `rawget`,
-//! `rawset`, `rawlen`), metatables, the `math`,
-//! `string`,
-//! `table`, `buffer` and `os` libraries (see `stdlib.rs`), the natives that the
+//! `rawset`, `rawlen`), metatables, the `math`, `string`, `table`,
+//! `buffer`, `os` and `coroutine` libraries (see `stdlib.rs` and
+//! `corolib.rs`), the natives that the
 //! bundled `@neyuki/io` and `@neyuki/fs` modules are written on, assets
 //! embedded in the executable (see `fslib.rs`), `require` of the modules
 //! the program was built with and of native packages (see `extlib.rs`)
@@ -78,6 +78,7 @@ use std::sync::{Mutex, OnceLock};
 
 mod args;
 mod bufferlib;
+mod corolib;
 mod extlib;
 mod fslib;
 mod iolib;
@@ -248,8 +249,23 @@ fn fail(msg: &str) -> ! {
 // existed, so the generated `main` never sees an unwind.
 
 thread_local! {
-    /// How many [`protect`] calls are running on this thread.
+    /// How many [`protect`] calls are running on this stack.
     static CATCHERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How many native callbacks ([`call_value`]) this stack is inside.
+    static CALLBACKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The state of the running stack that a coroutine switch swaps.
+fn stack_state() -> corolib::StackState {
+    corolib::StackState {
+        catchers: CATCHERS.get(),
+        callbacks: CALLBACKS.get(),
+    }
+}
+
+fn set_stack_state(state: corolib::StackState) {
+    CATCHERS.set(state.catchers);
+    CALLBACKS.set(state.callbacks);
 }
 
 /// The payload of an unwinding runtime error: its message.
@@ -640,8 +656,8 @@ fn native_require(args: &[NykVal]) -> Cow<'_, [NykVal]> {
         fail(&format!(
             "cannot find module '{}': it is not compiled into this executable (a native build \
              has the modules that require() names with a constant string or a constant start, \
-             the native packages it requires, the math, string, table, buffer and os \
-             libraries, @neyuki/io and @neyuki/fs, but no other standard library modules yet)",
+             the native packages it requires, the math, string, table, buffer, os and \
+             coroutine libraries, @neyuki/io and @neyuki/fs, but no other standard library modules yet)",
             String::from_utf8_lossy(name_bytes)
         ));
     };
@@ -754,6 +770,8 @@ struct Table {
     call: Option<usize>,
     /// The metatable `setmetatable` gave it (see "Metatables" below).
     meta: Option<*mut Table>,
+    /// The coroutine this table is the handle of (see `corolib.rs`).
+    thread: Option<usize>,
 }
 
 impl Table {
@@ -1483,6 +1501,7 @@ fn call_native(entry: &NativeEntry, args: &[NykVal]) -> Vec<NykVal> {
 
 const NATIVE_NEXT: usize = 0;
 const NATIVE_IPAIRS_STEP: usize = 1;
+const NATIVE_WRAPPED_CALL: usize = 2;
 
 /// The builtins this runtime provides. `NATIVE_NEXT` and `NATIVE_IPAIRS_STEP`
 /// stay at indices 0 and 1 so `pairs`, `ipairs` and `__nyk_tfor_step` can
@@ -1497,6 +1516,11 @@ static NATIVES: &[NativeEntry] = &[
         name: "ipairs iterator",
         global: false,
         func: Func::Core(native_ipairs_step),
+    },
+    NativeEntry {
+        name: "wrapped_coroutine_call",
+        global: false,
+        func: Func::Core(native_wrapped_call),
     },
     NativeEntry {
         name: "select",
@@ -1610,18 +1634,43 @@ static NATIVES: &[NativeEntry] = &[
     },
 ];
 
-/// `type(v)`: `"nil"`, `"boolean"`, `"number"`, `"string"`, `"table"` or
-/// `"function"`.
+/// Whether `val` is a coroutine handle, which `type` and `typeof` report
+/// as a `"thread"`.
+fn is_thread(val: NykVal) -> bool {
+    // SAFETY: table values point to tables of this runtime.
+    val.tag == TAG_TABLE
+        && unsafe { &*(val.raw as usize as *const Table) }
+            .thread
+            .is_some()
+}
+
+/// `type(v)`: `"nil"`, `"boolean"`, `"number"`, `"string"`, `"table"`,
+/// `"function"`, `"buffer"` or `"thread"`.
 fn native_type(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     let val = args.first().copied().unwrap_or(NykVal::NIL);
-    Cow::Owned(vec![NykVal::static_str(val.type_cstr())])
+    let name = if is_thread(val) {
+        c"thread"
+    } else {
+        val.type_cstr()
+    };
+    Cow::Owned(vec![NykVal::static_str(name)])
 }
 
 /// `typeof(v)`: like `type`, telling integers (`"bigint"`) apart from floats
 /// (`"float"`), matching the VM.
 fn native_typeof(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     let val = args.first().copied().unwrap_or(NykVal::NIL);
-    Cow::Owned(vec![NykVal::static_str(val.typeof_cstr())])
+    let name = if is_thread(val) {
+        c"thread"
+    } else {
+        val.typeof_cstr()
+    };
+    Cow::Owned(vec![NykVal::static_str(name)])
+}
+
+/// Calling a `coroutine.wrap` table (see `corolib.rs`).
+fn native_wrapped_call(args: &[NykVal]) -> Cow<'_, [NykVal]> {
+    Cow::Owned(corolib::wrapped_call(args))
 }
 
 /// `tostring(v)`: converts a value to a string, through `__tostring`.
@@ -2155,8 +2204,24 @@ pub unsafe extern "C-unwind" fn __nyk_call_dyn(
 
 /// Calls any callable value with `args` and returns its results: how the
 /// library functions call back into the program (`table.sort`'s
-/// comparator, `string.gsub`'s replacement function).
+/// comparator, `string.gsub`'s replacement function, a metamethod, a
+/// `pcall` body). The callee cannot yield (see `corolib.rs`).
 fn call_value(f: NykVal, call_args: &[NykVal]) -> Vec<NykVal> {
+    /// Leaves the callback count as it was, however the call ends.
+    struct Callback;
+    impl Drop for Callback {
+        fn drop(&mut self) {
+            CALLBACKS.set(CALLBACKS.get() - 1);
+        }
+    }
+    CALLBACKS.set(CALLBACKS.get() + 1);
+    let _callback = Callback;
+    call_direct(f, call_args)
+}
+
+/// Calls `f` like [`call_value`], but as part of the program rather than a
+/// native callback: a coroutine's function, which may yield.
+fn call_direct(f: NykVal, call_args: &[NykVal]) -> Vec<NykVal> {
     // SAFETY: `call_args` holds `call_args.len()` values.
     let n = unsafe { __nyk_call_dyn(f.tag, f.raw, call_args.len() as u32, call_args.as_ptr()) };
     if n == 0 {

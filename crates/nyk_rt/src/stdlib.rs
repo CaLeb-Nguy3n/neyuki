@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use crate::args::{set_field, table_of};
 use crate::{Func, NATIVES, NativeEntry, NykVal, Table};
-use crate::{bufferlib, fslib, iolib, mathlib, oslib, strlib, tablelib};
+use crate::{bufferlib, corolib, fslib, iolib, mathlib, oslib, strlib, tablelib};
 
 /// A library function: `"<lib>.<name>"` goes into that library's table.
 macro_rules! lib {
@@ -40,6 +40,15 @@ macro_rules! intrinsic {
 }
 
 pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
+    // coroutine
+    lib!("coroutine.create", corolib::create),
+    lib!("coroutine.resume", corolib::resume_native),
+    lib!("coroutine.yield", corolib::yield_native),
+    lib!("coroutine.status", corolib::status),
+    lib!("coroutine.running", corolib::running),
+    lib!("coroutine.isyieldable", corolib::isyieldable),
+    lib!("coroutine.close", corolib::close),
+    lib!("coroutine.wrap", corolib::wrap),
     // math
     lib!("math.abs", mathlib::abs),
     lib!("math.acos", mathlib::acos),
@@ -199,7 +208,7 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
 ];
 
 /// The libraries this runtime has, as `require` and the globals name them.
-pub(crate) const LIBRARIES: &[&str] = &["math", "string", "table", "buffer", "os"];
+pub(crate) const LIBRARIES: &[&str] = &["math", "string", "table", "buffer", "os", "coroutine"];
 
 /// The native index of the library function or intrinsic `name`.
 pub(crate) fn native_index(name: &str) -> Option<usize> {

@@ -17,6 +17,9 @@ crate-type = ["staticlib"]
 # `os.date` and `os.time` format times and read the local time zone through
 # the operating system, as the VM does with the same crate.
 jiff = "0.2"
+# Coroutines run on stacks of their own, since the generated code keeps its
+# frames on the machine stack (see src/corolib.rs).
+corosensei = "0.3"
 
 # A workspace of its own, so its profiles and lock file stay apart from the
 # `neyuki` crate's: it is a static library for generated code, built on its
