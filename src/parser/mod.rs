@@ -146,7 +146,10 @@ impl Parser {
                 self.pos += 1;
                 return;
             }
-            if stop_words.iter().any(|w| self.check_word(w)) {
+            if stop_words
+                .iter()
+                .any(|w| self.check_word(w) || self.check_symbol(w))
+            {
                 return;
             }
             if self.pos > stmt_start
@@ -197,6 +200,18 @@ impl Parser {
 
     pub fn take_attribute_pool(&mut self) -> AttributePool {
         std::mem::take(&mut self.attribute_pool)
+    }
+
+    pub(crate) fn expect_symbol_or_recover(&mut self, value: &str) -> Result<(), String> {
+        if !self.recovering {
+            return self.expect_symbol(value);
+        }
+        if self.match_symbol(value) {
+            return Ok(());
+        }
+        let msg = format!("[line {}] expected symbol {:?}", self.peek().line, value);
+        self.record_error_msg(&msg);
+        Ok(())
     }
 
     pub(crate) fn expect_keyword_or_recover(&mut self, value: &str) -> Result<(), String> {
@@ -288,6 +303,7 @@ impl Parser {
             }
 
             if self.check_keyword("end")
+                || self.check_symbol("}")
                 || self.check_keyword("else")
                 || self.check_keyword("elseif")
                 || self.check_keyword("until")
@@ -670,6 +686,83 @@ mod tests {
             } if matches!(args.get(1), Some(Expr::Function { params, body, .. })
                 if params.len() == 2 && body.len() == 1)
         ));
+    }
+
+    #[test]
+    fn brace_blocks_parse_like_keyword_blocks() {
+        let parse = |src: &str| {
+            Parser::new(src)
+                .parse_program()
+                .unwrap_or_else(|err| panic!("failed to parse {src:?}: {err}"))
+                .0
+        };
+        let pairs = [
+            (
+                "local function abc(a) { return a }",
+                "local function abc(a) return a end",
+            ),
+            (
+                "function T:m(x): number { return x }",
+                "function T:m(x): number return x end",
+            ),
+            (
+                "function f(): {number} { return {1} }",
+                "function f(): {number} return {1} end",
+            ),
+            (
+                "local f = function(a: string?): string? { return a }",
+                "local f = function(a: string?): string? return a end",
+            ),
+            ("while true { break }", "while true do break end"),
+            (
+                "for i = 1, 10, 2 { print(i) }",
+                "for i = 1, 10, 2 do print(i) end",
+            ),
+            (
+                "for k, v in pairs(t) { print(k, v) }",
+                "for k, v in pairs(t) do print(k, v) end",
+            ),
+            ("do { local x = {} }", "do local x = {} end"),
+            (
+                "repeat { n = n + 1 } until n > 3",
+                "repeat n = n + 1 until n > 3",
+            ),
+            ("if t ?? {} { return }", "if t ?? {} then return end"),
+            (
+                "if a { x() } elseif b { y() } else { z() }",
+                "if a then x() elseif b then y() else z() end",
+            ),
+            (
+                "if a { x() } else if b { y() } else { z() }",
+                "if a then x() else if b then y() else z() end end",
+            ),
+            (
+                "enum Color { Red, Green(v) }",
+                "enum Color Red, Green(v) end",
+            ),
+        ];
+        for (braces, keywords) in pairs {
+            assert_eq!(parse(braces), parse(keywords), "{braces:?}");
+        }
+    }
+
+    #[test]
+    fn brace_match_and_errors() {
+        let mut parser = Parser::new(
+            "match x {\ncase 1: print(\"one\")\ndefault: print(\"other\")\n}\nprint(x)",
+        );
+        let (program, _pool) = parser.parse_program().expect("failed to parse");
+        assert_eq!(program.len(), 2);
+
+        // A brace `if` has brace branches throughout, and blocks must close.
+        for src in [
+            "if a { x() } else z() end",
+            "if a { x() } elseif b then y() end",
+            "while true { break",
+            "if a then x() }",
+        ] {
+            assert!(Parser::new(src).parse_program().is_err(), "{src:?}");
+        }
     }
 
     #[test]

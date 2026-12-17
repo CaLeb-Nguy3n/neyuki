@@ -1,0 +1,137 @@
+-- Tests for `{ ... }` block bodies, an alternative to `then`/`do` ... `end`.
+
+-- 1. Functions: local, global, methods, anonymous, typed
+local function add(a, b) {
+    return a + b
+}
+assert(add(2, 3) == 5, "local function with brace body")
+
+function twice(x: number): number {
+    return x * 2
+}
+assert(twice(4) == 8, "typed function with brace body")
+
+local function wrap(t: {number}): {number} {
+    return { t[1] }
+}
+assert(wrap({ 7 })[1] == 7, "table return type before a brace body")
+
+local maybe = function(s: string?): string? { return s }
+assert(maybe("x") == "x", "anonymous function with optional return type")
+
+local Counter = { n = 0 }
+function Counter:bump() {
+    self.n += 1
+    return self.n
+}
+assert(Counter:bump() == 1 and Counter:bump() == 2, "method with brace body")
+
+local doubled = {}
+for _, v in { 1, 2, 3 } {
+    table.insert(doubled, (function(n) { return n * 2 })(v))
+}
+assert(doubled[3] == 6, "anonymous function inside a call")
+
+-- 2. if / elseif / else / else if
+local function classify(n) {
+    if n > 0 {
+        return "positive"
+    } elseif n < 0 {
+        return "negative"
+    } else {
+        return "zero"
+    }
+}
+assert(classify(5) == "positive", "if branch")
+assert(classify(-5) == "negative", "elseif branch")
+assert(classify(0) == "zero", "else branch")
+
+local function size(n) {
+    if n > 100 {
+        return "big"
+    } else if n > 10 {
+        return "medium"
+    } else {
+        return "small"
+    }
+}
+assert(size(500) == "big" and size(50) == "medium" and size(5) == "small", "else if chain")
+
+local opts = nil
+if opts ?? {} { opts = "set" }
+assert(opts == "set", "table literal inside a brace if condition")
+
+-- 3. Loops
+local total = 0
+for i = 1, 10 {
+    if i % 2 == 0 { continue }
+    total += i
+}
+assert(total == 25, "numeric for with brace body and continue")
+
+local keys = 0
+for k, v in { a = 1, b = 2 } {
+    keys += v
+}
+assert(keys == 3, "generic for with brace body")
+
+local n = 0
+while true {
+    n += 1
+    if n == 5 { break }
+}
+assert(n == 5, "while with brace body and break")
+
+local r = 0
+repeat {
+    r += 1
+} until r >= 3
+assert(r == 3, "repeat with brace body")
+
+-- 4. do blocks keep their scope
+local x = "outer"
+do {
+    local x = "inner"
+    assert(x == "inner", "shadowed inside do block")
+}
+assert(x == "outer", "do block scope ends at }")
+
+-- 5. enum and match
+enum Shape {
+    Circle(r),
+    Square(s),
+    Empty,
+}
+
+local function area(shape) {
+    match shape {
+        case Shape.Circle(r):
+            return 3 * r * r
+        case Shape.Square(s):
+            return s * s
+        default:
+            return 0
+    }
+}
+assert(area(Shape.Circle(2)) == 12, "match case with brace block")
+assert(area(Shape.Square(3)) == 9, "second match case")
+assert(area(Shape.Empty) == 0, "match default")
+
+-- 6. Mixing both styles
+local function mixed(list) {
+    local count = 0
+    for _, item in list do
+        if item then
+            count += 1
+        end
+    end
+    return count
+}
+assert(mixed({ true, false, true }) == 2, "keyword blocks inside a brace function")
+
+local function keyword_style(flag)
+    if flag { return "yes" } else { return "no" }
+end
+assert(keyword_style(true) == "yes" and keyword_style(false) == "no", "brace blocks inside a keyword function")
+
+print("brace_blocks: ok")

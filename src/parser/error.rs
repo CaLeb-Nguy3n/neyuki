@@ -188,13 +188,13 @@ impl ParseError {
         } else if message.contains("expected symbol \")\"") {
             Some("close the parenthesized expression or argument list with ')'".to_string())
         } else if message.contains("expected symbol \"}\"") {
-            Some("close the table literal with '}'".to_string())
+            Some("close the table or block with '}'".to_string())
         } else if message.contains("expected symbol \"]\"") {
             Some("close the bracketed index or attribute with ']'".to_string())
         } else if message.contains("expected keyword \"then\"") {
-            Some("add 'then' after the condition".to_string())
+            Some("add 'then' (or a '{' block) after the condition".to_string())
         } else if message.contains("expected keyword \"do\"") {
-            Some("add 'do' before the loop body".to_string())
+            Some("add 'do' (or a '{' block) before the loop body".to_string())
         } else {
             None
         };

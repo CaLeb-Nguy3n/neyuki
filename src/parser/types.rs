@@ -50,17 +50,22 @@ impl TypeParserEngine {
             }
             // Types never put two names side by side, so a name right after a
             // complete type starts the body: `function f(): () x = 1 end`.
+            // Likewise a `{` there opens a brace body: `function f(): T { }`.
+            let complete = parts.last().is_some_and(|prev: &String| {
+                prev == ")"
+                    || prev == "}"
+                    || prev == "]"
+                    || prev == "?"
+                    || prev.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            });
+            let closes_generic = parts.last().is_some_and(|prev| prev == ">" || prev == ">>");
             if braces == 0
                 && brackets == 0
                 && parens == 0
-                && token.kind == "name"
-                && parts.last().is_some_and(|prev: &String| {
-                    prev == ")"
-                        || prev == "}"
-                        || prev == "]"
-                        || prev == "?"
-                        || prev.starts_with(|c: char| c.is_alphanumeric() || c == '_')
-                })
+                && ((token.kind == "name" && complete)
+                    || (token.kind == "symbol"
+                        && token.value == "{"
+                        && (complete || closes_generic)))
             {
                 break;
             }
@@ -69,7 +74,7 @@ impl TypeParserEngine {
                 if braces == 0
                     && brackets == 0
                     && parens == 0
-                    && matches!(token.value.as_str(), "=" | "," | ")" | ";")
+                    && matches!(token.value.as_str(), "=" | "," | ")" | ";" | "}")
                 {
                     break;
                 }

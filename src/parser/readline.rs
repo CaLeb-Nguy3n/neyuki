@@ -134,6 +134,12 @@ impl ReadLineEngine {
 
         let mut chars = src.chars().peekable();
         let mut word = String::new();
+        // The last word or symbol seen, to tell a `{` that opens a block
+        // (`if x {`, `function f() {`) from one that opens a table.
+        let mut prev = String::new();
+        // Brace depths of `function`s still waiting for a body: a block `{`
+        // there replaces the `end` the keyword was counted for.
+        let mut fn_bodies: Vec<isize> = Vec::new();
 
         while let Some(ch) = chars.next() {
             if in_single_quote {
@@ -141,6 +147,7 @@ impl ReadLineEngine {
                     let _ = chars.next();
                 } else if ch == '\'' {
                     in_single_quote = false;
+                    prev = "'".to_string();
                 }
                 continue;
             }
@@ -149,6 +156,7 @@ impl ReadLineEngine {
                     let _ = chars.next();
                 } else if ch == '"' {
                     in_double_quote = false;
+                    prev = "\"".to_string();
                 }
                 continue;
             }
@@ -157,6 +165,7 @@ impl ReadLineEngine {
                     let _ = chars.next();
                 } else if ch == '`' {
                     in_backtick = false;
+                    prev = "`".to_string();
                 }
                 continue;
             }
@@ -181,7 +190,17 @@ impl ReadLineEngine {
                 ')' => paren_depth = (paren_depth - 1).max(0),
                 '[' => bracket_depth += 1,
                 ']' => bracket_depth = (bracket_depth - 1).max(0),
-                '{' => brace_depth += 1,
+                '{' => {
+                    if opens_block(&prev) {
+                        if fn_bodies.last() == Some(&brace_depth) {
+                            fn_bodies.pop();
+                            block_depth = (block_depth - 1).max(0);
+                        } else if prev == "do" {
+                            block_depth = (block_depth - 1).max(0);
+                        }
+                    }
+                    brace_depth += 1;
+                }
                 '}' => brace_depth = (brace_depth - 1).max(0),
                 c if c.is_ascii_alphanumeric() || c == '_' => {
                     word.push(c);
@@ -191,7 +210,11 @@ impl ReadLineEngine {
                         .is_none_or(|next| !next.is_ascii_alphanumeric() && *next != '_')
                     {
                         match word.as_str() {
-                            "function" | "do" | "then" | "repeat" => {
+                            "function" => {
+                                block_depth += 1;
+                                fn_bodies.push(brace_depth);
+                            }
+                            "do" | "then" | "repeat" => {
                                 block_depth += 1;
                             }
                             "end" | "until" => {
@@ -199,12 +222,19 @@ impl ReadLineEngine {
                             }
                             _ => {}
                         }
-                        word.clear();
+                        // A statement keyword means the function header is over.
+                        if is_statement_keyword(&word) {
+                            fn_bodies.clear();
+                        }
+                        prev = std::mem::take(&mut word);
                     }
                 }
                 _ => {
                     word.clear();
                 }
+            }
+            if !ch.is_whitespace() && !ch.is_ascii_alphanumeric() && ch != '_' {
+                prev = joined_symbol(&prev, ch);
             }
         }
 
@@ -236,6 +266,47 @@ impl ReadLineEngine {
 
         ChunkStatus::Complete
     }
+}
+
+/// The previous token after the symbol `ch`: `ch` itself, or `->` / `??`
+/// when it completes one.
+pub(crate) fn joined_symbol(prev: &str, ch: char) -> String {
+    match (prev, ch) {
+        ("-", '>') => "->".to_string(),
+        ("?", '?') => "??".to_string(),
+        _ => ch.to_string(),
+    }
+}
+
+/// Whether a `{` right after the token `prev` (a word, or a symbol as
+/// `joined_symbol` builds it) opens a block rather than a table. A table
+/// never follows the end of an expression or type, while a block body does:
+/// `if x {`, `function f(): T? {`, `} else {`, `do {`.
+pub(crate) fn opens_block(prev: &str) -> bool {
+    match prev {
+        ")" | "]" | "}" | "\"" | "'" | "`" | "?" | ">" => true,
+        "return" | "and" | "or" | "not" | "in" | "until" | "then" | "local" | "const"
+        | "global" => false,
+        _ => prev.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'),
+    }
+}
+
+fn is_statement_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "local"
+            | "const"
+            | "global"
+            | "return"
+            | "if"
+            | "while"
+            | "for"
+            | "repeat"
+            | "do"
+            | "then"
+            | "break"
+            | "continue"
+    )
 }
 
 #[cfg(test)]
@@ -271,6 +342,37 @@ mod tests {
             engine.take_chunk(),
             "function calculate(a, b)\n    return a + b\nend\n"
         );
+    }
+
+    #[test]
+    fn test_readline_brace_blocks() {
+        let mut engine = ReadLineEngine::new();
+        assert!(matches!(
+            engine.feed_line("local function add(a, b) {\n"),
+            ChunkStatus::Incomplete { .. }
+        ));
+        assert!(matches!(
+            engine.feed_line("    if a > b { return a }\n"),
+            ChunkStatus::Incomplete { .. }
+        ));
+        assert_eq!(engine.feed_line("}\n"), ChunkStatus::Complete);
+        engine.take_chunk();
+
+        for chunk in [
+            "do {\n}\n",
+            "while x {\n}\n",
+            "repeat {\n} until x\n",
+            "local f = function(): number { return 1 }\n",
+            "function f() local t = {} end\n",
+            "if x == \"a\" {\n} else {\n}\n",
+        ] {
+            let mut engine = ReadLineEngine::new();
+            let mut status = ChunkStatus::Empty;
+            for line in chunk.split_inclusive('\n') {
+                status = engine.feed_line(line);
+            }
+            assert_eq!(status, ChunkStatus::Complete, "{chunk:?}");
+        }
     }
 
     #[test]

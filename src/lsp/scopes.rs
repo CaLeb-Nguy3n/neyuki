@@ -733,9 +733,9 @@ impl FoldCollector<'_> {
             .saturating_sub(1)
     }
 
-    /// Folds a node that starts at its span and ends with `closer` (`end` or
-    /// `}`): the closing line stays visible.
-    fn fold(&mut self, id: NodeId, closer: &str) {
+    /// Folds a node that starts at its span and ends with one of `closers`
+    /// (`end` or `}`): the closing line stays visible.
+    fn fold(&mut self, id: NodeId, closers: &[&str]) {
         let Some(span) = self.spans.get(id) else {
             return;
         };
@@ -751,7 +751,10 @@ impl FoldCollector<'_> {
             return;
         };
         let head = head.trim_end();
-        let Some(before) = head.strip_suffix(closer) else {
+        let Some((closer, before)) = closers
+            .iter()
+            .find_map(|closer| Some((*closer, head.strip_suffix(closer)?)))
+        else {
             return;
         };
         if closer.as_bytes()[0].is_ascii_alphabetic()
@@ -779,15 +782,16 @@ impl AstVisitor for FoldCollector<'_> {
         | Stmt::NumericFor { id, .. }
         | Stmt::While { id, .. } = stmt
         {
-            self.fold(*id, "end");
+            // A block closes with `end`, or with `}` when written in braces.
+            self.fold(*id, &["end", "}"]);
         }
         walk_stmt(self, stmt);
     }
 
     fn visit_expr(&mut self, expr: &Expr) {
         match expr {
-            Expr::Function { id, .. } => self.fold(*id, "end"),
-            Expr::Table { id, .. } => self.fold(*id, "}"),
+            Expr::Function { id, .. } => self.fold(*id, &["end", "}"]),
+            Expr::Table { id, .. } => self.fold(*id, &["}"]),
             _ => {}
         }
         walk_expr(self, expr);
@@ -988,5 +992,21 @@ mod tests {
         assert!(folding_ranges("if x then end\n").is_empty());
         let broken = folding_ranges("-- a\n-- b\nlocal = =\n");
         assert_eq!(broken.len(), 1);
+    }
+
+    #[test]
+    fn test_folding_ranges_of_brace_blocks() {
+        let text = "local function f() {\n    while true {\n        break\n    }\n}\nprint(f)\n";
+        let folds = folding_ranges(text);
+        assert!(folds.contains(&Fold {
+            start_line: 0,
+            end_line: 3,
+            comment: false
+        }));
+        assert!(folds.contains(&Fold {
+            start_line: 1,
+            end_line: 2,
+            comment: false
+        }));
     }
 }

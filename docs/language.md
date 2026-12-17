@@ -170,6 +170,36 @@ for key, value in config do print(key, value) end
 for word in ("a b c"):gmatch("%a+") do print(word) end
 ```
 
+### Brace blocks
+
+Any block can also be written in braces instead of `then`/`do` ... `end`. Both spellings mean exactly the same thing and can be mixed freely in one file:
+
+```lua
+local function clamp(n, lo, hi) {
+    if n < lo {
+        return lo
+    } elseif n > hi {
+        return hi
+    } else {
+        return n
+    }
+}
+
+while queue:hasWork() { queue:step() }
+for i = 1, 10 { print(i) }
+for key, value in config { print(key, value) }
+do { local scratch = {} }
+repeat { line = io.read() } until line == nil
+
+enum Shape { Circle(r), Square(s) }
+match shape {
+    case Shape.Circle(r): print("circle")
+    default: print("other")
+}
+```
+
+A braced `if` uses braces for every branch, and `else if` works like `elseif` there. A `{` right after a condition, loop header, parameter list, return type, `do`, `repeat` or `else` always opens a block, never a table, so `if opts ?? {} { ... }` reads as expected.
+
 `for k, v in t` walks any table: the array part in order, then the other keys. It also accepts an iterator function such as the ones `gmatch`, `fs.lines` and `utf8.codes` return, and `pairs(t)` or `ipairs(t)` as in Lua. `break` leaves a loop and `continue` skips to its next iteration.
 
 ## Functions

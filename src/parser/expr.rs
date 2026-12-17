@@ -2,7 +2,7 @@
 
 use super::Parser;
 use super::action_helper::ActionHelper;
-use super::stmt::{parse_block_until, parse_param_list};
+use super::stmt::{parse_body, parse_param_list};
 use super::types::read_type_annotation;
 use crate::ast::*;
 
@@ -94,8 +94,7 @@ pub fn parse_prefix_inner(parser: &mut Parser) -> Result<Expr, String> {
         if parser.match_symbol(":") {
             read_type_annotation(parser);
         }
-        let body = parse_block_until(parser, "end")?;
-        parser.expect_keyword("end")?;
+        let body = parse_body(parser, None)?;
         let expr = Expr::Function {
             id: NodeId::next(),
             params,

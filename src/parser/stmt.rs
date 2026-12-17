@@ -12,6 +12,7 @@ pub fn parse_statement(parser: &mut Parser) -> Result<Stmt, String> {
     if !attrs.is_empty()
         && (parser.is_eof()
             || parser.check_keyword("end")
+            || parser.check_symbol("}")
             || parser.check_keyword("else")
             || parser.check_keyword("elseif")
             || parser.check_keyword("until")
@@ -230,8 +231,9 @@ fn is_match_statement(parser: &Parser) -> bool {
             }
             if depth == 0 && i < parser.tokens.len() {
                 let after = &parser.tokens[i];
-                return (after.kind == "name" || after.kind == "keyword")
-                    && matches!(after.value.as_str(), "case" | "default" | "end");
+                return ((after.kind == "name" || after.kind == "keyword")
+                    && matches!(after.value.as_str(), "case" | "default" | "end"))
+                    || (after.kind == "symbol" && after.value == "{");
             }
             return false;
         }
@@ -364,6 +366,7 @@ fn parse_return(parser: &mut Parser) -> Result<Stmt, String> {
 
     let expr = if !parser.is_eof()
         && !parser.check_keyword("end")
+        && !parser.check_symbol("}")
         && !parser.check_keyword("else")
         && !parser.check_keyword("elseif")
         && !parser.check_keyword("until")
@@ -607,8 +610,7 @@ pub fn parse_function(
         None
     };
 
-    let body = parse_block_until(parser, "end")?;
-    parser.expect_keyword_or_recover("end")?;
+    let body = parse_body(parser, None)?;
     Ok(Stmt::Function {
         id: NodeId::next(),
         name,
@@ -622,8 +624,7 @@ pub fn parse_function(
 
 pub fn parse_do(parser: &mut Parser) -> Result<Stmt, String> {
     parser.expect_keyword("do")?;
-    let body = parse_block_until(parser, "end")?;
-    parser.expect_keyword_or_recover("end")?;
+    let body = parse_body(parser, None)?;
     Ok(Stmt::if_stmt(
         Expr::bool(true),
         body,
@@ -636,6 +637,9 @@ pub fn parse_do(parser: &mut Parser) -> Result<Stmt, String> {
 pub fn parse_if(parser: &mut Parser) -> Result<Stmt, String> {
     parser.expect_keyword("if")?;
     let condition = parse_expr(parser)?;
+    if parser.check_symbol("{") {
+        return parse_brace_if_rest(parser, condition);
+    }
     parser.expect_keyword_or_recover("then")?;
 
     let then_branch = parse_block_until_any(parser, &["else", "elseif", "end"])?;
@@ -675,6 +679,38 @@ fn parse_if_rest(
     ))
 }
 
+/// The rest of an `if` whose branches are `{ ... }` blocks:
+/// `if c { } elseif d { } else { }`. `else if` nests the next `if`, which
+/// closes itself, so it reads like `elseif`.
+#[inline(never)]
+fn parse_brace_if_rest(parser: &mut Parser, condition: Expr) -> Result<Stmt, String> {
+    let then_branch = parse_brace_block(parser)?;
+    let mut else_if_branches = Vec::new();
+    let mut else_branch = None;
+
+    while parser.match_keyword("elseif") {
+        let next_condition = parse_expr(parser)?;
+        let next_branch = parse_brace_block(parser)?;
+        else_if_branches.push((next_condition, next_branch));
+    }
+
+    if parser.match_keyword("else") {
+        else_branch = Some(if parser.check_keyword("if") {
+            vec![parse_statement(parser)?]
+        } else {
+            parse_brace_block(parser)?
+        });
+    }
+
+    Ok(Stmt::if_stmt(
+        condition,
+        then_branch,
+        else_if_branches,
+        else_branch,
+        NodeId::next(),
+    ))
+}
+
 pub fn parse_for(parser: &mut Parser) -> Result<Stmt, String> {
     parser.expect_keyword("for")?;
     let first_name = parser.expect_name()?;
@@ -695,9 +731,7 @@ fn parse_numeric_for(parser: &mut Parser, var: String, start: Expr) -> Result<St
     } else {
         None
     };
-    parser.expect_keyword_or_recover("do")?;
-    let body = parse_block_until(parser, "end")?;
-    parser.expect_keyword_or_recover("end")?;
+    let body = parse_body(parser, Some("do"))?;
     Ok(Stmt::numeric_for(
         var,
         start,
@@ -716,9 +750,7 @@ fn parse_generic_for(parser: &mut Parser, first_name: String) -> Result<Stmt, St
     }
     parser.expect_keyword("in")?;
     let source = parse_expr(parser)?;
-    parser.expect_keyword_or_recover("do")?;
-    let body = parse_block_until(parser, "end")?;
-    parser.expect_keyword_or_recover("end")?;
+    let body = parse_body(parser, Some("do"))?;
     Ok(Stmt::For {
         id: NodeId::next(),
         vars,
@@ -730,9 +762,7 @@ fn parse_generic_for(parser: &mut Parser, first_name: String) -> Result<Stmt, St
 pub fn parse_while(parser: &mut Parser) -> Result<Stmt, String> {
     parser.expect_keyword("while")?;
     let condition = parse_expr(parser)?;
-    parser.expect_keyword_or_recover("do")?;
-    let body = parse_block_until(parser, "end")?;
-    parser.expect_keyword_or_recover("end")?;
+    let body = parse_body(parser, Some("do"))?;
     Ok(Stmt::While {
         id: NodeId::next(),
         condition,
@@ -742,7 +772,11 @@ pub fn parse_while(parser: &mut Parser) -> Result<Stmt, String> {
 
 pub fn parse_repeat(parser: &mut Parser) -> Result<Stmt, String> {
     parser.expect_keyword("repeat")?;
-    let body = parse_block_until(parser, "until")?;
+    let body = if parser.check_symbol("{") {
+        parse_brace_block(parser)?
+    } else {
+        parse_block_until(parser, "until")?
+    };
     let condition = if parser.recovering && !parser.check_keyword("until") {
         let msg = format!("[line {}] expected keyword \"until\"", parser.peek().line);
         parser.record_error_msg(&msg);
@@ -801,6 +835,40 @@ pub fn parse_param_list(parser: &mut Parser) -> Result<Vec<Param>, String> {
     Ok(params)
 }
 
+/// Parses a block body written either as `{ ... }` or as `opener ... end`,
+/// where `opener` is the `then`/`do` keyword the statement uses (none for
+/// function bodies). Braces are an alternative spelling, so both forms
+/// produce the same statements.
+pub fn parse_body(parser: &mut Parser, opener: Option<&str>) -> Result<Vec<Stmt>, String> {
+    if parser.check_symbol("{") {
+        return parse_brace_block(parser);
+    }
+    if let Some(opener) = opener {
+        parser.expect_keyword_or_recover(opener)?;
+    }
+    let body = parse_block_until(parser, "end")?;
+    parser.expect_keyword_or_recover("end")?;
+    Ok(body)
+}
+
+/// Parses `{ statements }`.
+pub fn parse_brace_block(parser: &mut Parser) -> Result<Vec<Stmt>, String> {
+    parser.expect_symbol("{")?;
+    let body = parse_block_until(parser, "}")?;
+    parser.expect_symbol_or_recover("}")?;
+    Ok(body)
+}
+
+/// Whether the parser is at `word`, the end of a block: a keyword such as
+/// `end`, or the `}` of a brace block.
+fn at_block_end(parser: &Parser, word: &str) -> bool {
+    if word == "}" {
+        parser.check_symbol("}")
+    } else {
+        parser.check_keyword(word)
+    }
+}
+
 pub fn parse_block_until(parser: &mut Parser, end_kw: &str) -> Result<Vec<Stmt>, String> {
     parse_block_until_any(parser, &[end_kw])
 }
@@ -812,14 +880,7 @@ pub fn parse_block_until_any(parser: &mut Parser, end_words: &[&str]) -> Result<
             parser.pos += 1;
             continue;
         }
-        let mut hit = false;
-        for &word in end_words {
-            if parser.check_keyword(word) {
-                hit = true;
-                break;
-            }
-        }
-        if hit {
+        if end_words.iter().any(|word| at_block_end(parser, word)) {
             break;
         }
         let stmt_start = parser.pos;
@@ -852,10 +913,13 @@ pub fn parse_enum(parser: &mut Parser) -> Result<Stmt, String> {
     parser.expect_word("enum")?;
     let enum_name = parser.expect_name()?;
     let mut table_entries = Vec::new();
+    // `enum E { A, B }` closes with `}`, `enum E A B end` with `end`.
+    let braced = parser.match_symbol("{");
+    let close = if braced { "}" } else { "end" };
 
-    while !parser.check_word("end") && !parser.is_eof() {
+    while !at_block_end(parser, close) && !parser.is_eof() {
         while parser.match_symbol(";") || parser.match_symbol(",") {}
-        if parser.check_word("end") {
+        if at_block_end(parser, close) {
             break;
         }
         let variant_name = parser.expect_name()?;
@@ -952,7 +1016,11 @@ pub fn parse_enum(parser: &mut Parser) -> Result<Stmt, String> {
         while parser.match_symbol(";") || parser.match_symbol(",") {}
     }
 
-    parser.expect_keyword_or_recover("end")?;
+    if braced {
+        parser.expect_symbol_or_recover("}")?;
+    } else {
+        parser.expect_keyword_or_recover("end")?;
+    }
 
     Ok(Stmt::Local {
         name: enum_name,
@@ -976,7 +1044,10 @@ fn find_case_colon(parser: &Parser) -> Option<usize> {
         if tok.kind == "symbol" {
             match tok.value.as_str() {
                 "(" | "[" | "{" => depth += 1,
-                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                // A closer with nothing open ends the enclosing block,
+                // such as the `}` of `match x { ... }`.
+                ")" | "]" | "}" if depth == 0 => break,
+                ")" | "]" | "}" => depth -= 1,
                 ":" if depth == 0 => {
                     last_colon = Some(i);
                 }
@@ -1003,14 +1074,17 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
 
     let mut cases: Vec<(Expr, Vec<Stmt>)> = Vec::new();
     let mut default_body: Option<Vec<Stmt>> = None;
+    // `match x { case ... }` closes with `}`, `match x case ... end` with `end`.
+    let braced = parser.match_symbol("{");
+    let close = if braced { "}" } else { "end" };
 
-    while !parser.check_word("end") && !parser.is_eof() {
+    while !at_block_end(parser, close) && !parser.is_eof() {
         if parser.match_word("default") {
             parser.expect_symbol(":")?;
             let mut stmts = Vec::new();
             while !parser.check_word("case")
                 && !parser.check_word("default")
-                && !parser.check_word("end")
+                && !at_block_end(parser, close)
                 && !parser.is_eof()
             {
                 stmts.push(parse_statement(parser)?);
@@ -1022,7 +1096,7 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
                 let mut stmts = Vec::new();
                 while !parser.check_word("case")
                     && !parser.check_word("default")
-                    && !parser.check_word("end")
+                    && !at_block_end(parser, close)
                     && !parser.is_eof()
                 {
                     stmts.push(parse_statement(parser)?);
@@ -1072,7 +1146,7 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
                 let mut body = Vec::new();
                 while !parser.check_word("case")
                     && !parser.check_word("default")
-                    && !parser.check_word("end")
+                    && !at_block_end(parser, close)
                     && !parser.is_eof()
                 {
                     body.push(parse_statement(parser)?);
@@ -1082,13 +1156,18 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
             }
         } else {
             return Err(format!(
-                "[line {}] expected 'case', 'default', or 'end' in match statement",
-                parser.peek().line
+                "[line {}] expected 'case', 'default', or '{}' in match statement",
+                parser.peek().line,
+                close
             ));
         }
     }
 
-    parser.expect_keyword_or_recover("end")?;
+    if braced {
+        parser.expect_symbol_or_recover("}")?;
+    } else {
+        parser.expect_keyword_or_recover("end")?;
+    }
 
     let inner_if = if cases.is_empty() {
         if let Some(def) = default_body {

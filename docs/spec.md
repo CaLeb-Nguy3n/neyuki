@@ -50,6 +50,7 @@ Statement       ::= BindingStmt
                   | IfStmt
                   | ForStmt
                   | WhileStmt
+                  | DoStmt
                   | RepeatStmt
                   | MatchStmt
                   | EnumStmt
@@ -82,8 +83,12 @@ IncrementStmt   ::= AssignTarget ( "++" | "--" )
 
 FunctionStmt    ::= [ "const" ] "function" [ IDENTIFIER [ "." IDENTIFIER | ":" IDENTIFIER ] ]
                     "(" [ ParamList ] ")" [ ":" TypeExpr ]
-                    StatementList
-                    "end"
+                    ( StatementList "end" | BraceBlock )
+
+BraceBlock      ::= "{" StatementList "}"
+                    (* a "{" right after a header (a condition, a loop range, a parameter
+                       list or return type, "do", "repeat", "else") opens a block, never a
+                       table: no expression or type ends where a table could begin. *)
 
 ParamList       ::= Param { "," Param } [ "," VarargParam ] | VarargParam
 Param           ::= IDENTIFIER [ ":" TypeExpr ]
@@ -94,28 +99,27 @@ IfStmt          ::= "if" Expr "then"
                     { "elseif" Expr "then" StatementList }
                     [ "else" StatementList ]
                     "end"
+                  | "if" Expr BraceBlock
+                    { "elseif" Expr BraceBlock }
+                    [ "else" ( BraceBlock | IfStmt ) ]
 
-ForStmt         ::= "for" IDENTIFIER "=" Expr "," Expr [ "," Expr ] "do"
-                    StatementList
-                    "end"
-                  | "for" NameList "in" ExprList "do"
-                    StatementList
-                    "end"
+ForStmt         ::= "for" IDENTIFIER "=" Expr "," Expr [ "," Expr ] LoopBody
+                  | "for" NameList "in" ExprList LoopBody
+LoopBody        ::= "do" StatementList "end" | BraceBlock
 
 NameList        ::= IDENTIFIER { "," IDENTIFIER }
 
-WhileStmt       ::= "while" Expr "do"
-                    StatementList
-                    "end"
+WhileStmt       ::= "while" Expr LoopBody
+
+DoStmt          ::= "do" ( StatementList "end" | BraceBlock )
 
 RepeatStmt      ::= "repeat"
-                    StatementList
+                    ( StatementList | BraceBlock )
                     "until" Expr
 
 MatchStmt       ::= "match" Expr
-                    { MatchCase }
-                    [ MatchDefault ]
-                    "end"
+                    ( MatchCases "end" | "{" MatchCases "}" )
+MatchCases      ::= { MatchCase } [ MatchDefault ]
 MatchCase       ::= "case" Pattern [ "if" Expr ] ":" StatementList
 MatchDefault    ::= "default" ":" StatementList
                   | "case" "_" ":" StatementList
@@ -131,8 +135,8 @@ WildcardPattern ::= "_"
 PatternList     ::= Pattern { "," Pattern }
 
 EnumStmt        ::= "enum" IDENTIFIER
-                    EnumVariant { "," EnumVariant } [ "," ]
-                    "end"
+                    ( EnumVariants "end" | "{" EnumVariants "}" )
+EnumVariants    ::= EnumVariant { "," EnumVariant } [ "," ]
 EnumVariant     ::= IDENTIFIER [ "(" EnumFieldList ")" ]
 EnumFieldList   ::= IDENTIFIER { "," IDENTIFIER }
 
