@@ -110,6 +110,41 @@ fn count_unmatched(s: &str, open: char, close: char) -> usize {
     depth
 }
 
+/// Scans a stripped line's delimiters in source order. Returns the closers
+/// that match nothing earlier on the line (they close frames opened on
+/// previous lines), and the openers still unclosed at the end of the line,
+/// both in the order they appear.
+fn scan_delimiters(s: &str) -> (Vec<char>, Vec<char>) {
+    let mut closers = Vec::new();
+    let mut openers: Vec<char> = Vec::new();
+    for c in s.chars() {
+        let open = match c {
+            '(' | '{' | '[' => {
+                openers.push(c);
+                continue;
+            }
+            ')' => '(',
+            '}' => '{',
+            ']' => '[',
+            _ => continue,
+        };
+        if openers.last() == Some(&open) {
+            openers.pop();
+        } else if openers.is_empty() {
+            closers.push(c);
+        }
+    }
+    (closers, openers)
+}
+
+fn delimiter_frame(open: char, adds_indent: bool) -> BlockKind {
+    match open {
+        '(' => BlockKind::Paren { adds_indent },
+        '[' => BlockKind::Bracket { adds_indent },
+        _ => BlockKind::Brace { adds_indent },
+    }
+}
+
 /// Formats a Neyuki source string.
 pub fn format_source(source: &str) -> Result<String, String> {
     // 1. Verify syntax before attempting to format
@@ -292,53 +327,30 @@ pub fn format_source(source: &str) -> Result<String, String> {
                 indent_level = indent_level.saturating_sub(1);
             }
 
-            // 3. Delimiters closed on this line
-            let open_braces = stripped.chars().filter(|&c| c == '{').count();
-            let close_braces = stripped.chars().filter(|&c| c == '}').count();
-            if close_braces > open_braces {
-                for _ in 0..(close_braces - open_braces) {
-                    match block_stack.last() {
-                        Some(BlockKind::Brace { adds_indent }) => {
-                            if *adds_indent {
-                                indent_level = indent_level.saturating_sub(1);
-                            }
-                            block_stack.pop();
+            // 3. Delimiters closed on this line, in source order, so `})`
+            // closes the `{` before the `(` it sits inside.
+            let (closers, mut openers) = scan_delimiters(&stripped);
+            for closer in closers {
+                match (closer, block_stack.last()) {
+                    ('}', Some(BlockKind::Brace { adds_indent }))
+                    | (')', Some(BlockKind::Paren { adds_indent }))
+                    | (']', Some(BlockKind::Bracket { adds_indent })) => {
+                        if *adds_indent {
+                            indent_level = indent_level.saturating_sub(1);
                         }
+                        block_stack.pop();
+                    }
+                    (
+                        '}',
                         Some(BlockKind::Match {
                             has_case,
                             braced: true,
-                        }) => {
-                            indent_level = indent_level.saturating_sub(1 + usize::from(*has_case));
-                            block_stack.pop();
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            let open_parens = stripped.chars().filter(|&c| c == '(').count();
-            let close_parens = stripped.chars().filter(|&c| c == ')').count();
-            if close_parens > open_parens {
-                for _ in 0..(close_parens - open_parens) {
-                    if let Some(BlockKind::Paren { adds_indent }) = block_stack.last() {
-                        if *adds_indent {
-                            indent_level = indent_level.saturating_sub(1);
-                        }
+                        }),
+                    ) => {
+                        indent_level = indent_level.saturating_sub(1 + usize::from(*has_case));
                         block_stack.pop();
                     }
-                }
-            }
-
-            let open_brackets = stripped.chars().filter(|&c| c == '[').count();
-            let close_brackets = stripped.chars().filter(|&c| c == ']').count();
-            if close_brackets > open_brackets {
-                for _ in 0..(close_brackets - open_brackets) {
-                    if let Some(BlockKind::Bracket { adds_indent }) = block_stack.last() {
-                        if *adds_indent {
-                            indent_level = indent_level.saturating_sub(1);
-                        }
-                        block_stack.pop();
-                    }
+                    _ => {}
                 }
             }
 
@@ -375,19 +387,10 @@ pub fn format_source(source: &str) -> Result<String, String> {
                 if opens_fn {
                     let fn_pos = fn_opt.expect("opens_fn implies a `function` keyword");
                     let before_fn = &stripped[..fn_pos];
-                    let parens_before = count_unmatched(before_fn, '(', ')');
-                    let braces_before = count_unmatched(before_fn, '{', '}');
-                    let brackets_before = count_unmatched(before_fn, '[', ']');
-
-                    // Push enclosing delimiters before callback (no extra indent)
-                    for _ in 0..braces_before {
-                        block_stack.push(BlockKind::Brace { adds_indent: false });
-                    }
-                    for _ in 0..parens_before {
-                        block_stack.push(BlockKind::Paren { adds_indent: false });
-                    }
-                    for _ in 0..brackets_before {
-                        block_stack.push(BlockKind::Bracket { adds_indent: false });
+                    // Push enclosing delimiters before callback (no extra
+                    // indent), innermost last.
+                    for open in scan_delimiters(before_fn).1 {
+                        block_stack.push(delimiter_frame(open, false));
                     }
 
                     // Push function block; a brace body is pushed with the
@@ -398,21 +401,8 @@ pub fn format_source(source: &str) -> Result<String, String> {
                     }
 
                     // Delimiters opened after function
-                    let after_fn = &stripped[fn_pos + 8..];
-                    let parens_after = count_unmatched(after_fn, '(', ')');
-                    let braces_after = count_unmatched(after_fn, '{', '}');
-                    let brackets_after = count_unmatched(after_fn, '[', ']');
-
-                    for _ in 0..braces_after {
-                        block_stack.push(BlockKind::Brace { adds_indent: true });
-                        indent_level += 1;
-                    }
-                    for _ in 0..parens_after {
-                        block_stack.push(BlockKind::Paren { adds_indent: true });
-                        indent_level += 1;
-                    }
-                    for _ in 0..brackets_after {
-                        block_stack.push(BlockKind::Bracket { adds_indent: true });
+                    for open in scan_delimiters(&stripped[fn_pos + 8..]).1 {
+                        block_stack.push(delimiter_frame(open, true));
                         indent_level += 1;
                     }
                 } else {
@@ -435,14 +425,13 @@ pub fn format_source(source: &str) -> Result<String, String> {
                         && !trimmed["match".len()..].trim_start().starts_with('=')
                         && !has_word(&stripped, "end");
 
-                    let mut open_braces = open_braces;
                     if is_match_block && opens_brace_block {
                         block_stack.push(BlockKind::Match {
                             has_case: false,
                             braced: true,
                         });
                         indent_level += 1;
-                        open_braces -= 1;
+                        openers.pop();
                     } else if is_match_block && !has_block_brace {
                         block_stack.push(BlockKind::Match {
                             has_case: false,
@@ -454,23 +443,14 @@ pub fn format_source(source: &str) -> Result<String, String> {
                         indent_level += 1;
                     }
 
-                    if open_braces > close_braces {
-                        for _ in 0..(open_braces - close_braces) {
-                            block_stack.push(BlockKind::Brace { adds_indent: true });
-                            indent_level += 1;
-                        }
-                    }
-                    if open_parens > close_parens {
-                        for _ in 0..(open_parens - close_parens) {
-                            block_stack.push(BlockKind::Paren { adds_indent: true });
-                            indent_level += 1;
-                        }
-                    }
-                    if open_brackets > close_brackets {
-                        for _ in 0..(open_brackets - close_brackets) {
-                            block_stack.push(BlockKind::Bracket { adds_indent: true });
-                            indent_level += 1;
-                        }
+                    // Several delimiters left open on one line (`f(t, {`)
+                    // indent their contents once: only the innermost adds a
+                    // level, and the outer ones close at the line's own level.
+                    let innermost = openers.len().saturating_sub(1);
+                    for (i, open) in openers.into_iter().enumerate() {
+                        let adds_indent = i == innermost;
+                        block_stack.push(delimiter_frame(open, adds_indent));
+                        indent_level += usize::from(adds_indent);
                     }
                 }
             }
@@ -847,6 +827,22 @@ mod tests {
         let input = "local res = call(\narg1,\narg2\n)\n";
         let formatted = format_source(input).unwrap();
         let expected = "local res = call(\n    arg1,\n    arg2\n)\n";
+        assert_eq!(formatted, expected);
+    }
+
+    #[test]
+    fn test_format_source_table_as_last_call_argument() {
+        let input = "local t = {}\ntable.insert(t, {\na = 1,\n})\nreturn t\n";
+        let formatted = format_source(input).unwrap();
+        let expected = "local t = {}\ntable.insert(t, {\n    a = 1,\n})\nreturn t\n";
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+
+        // Closers on separate lines, and nested tables inside a call.
+        let input = "f({\na = 1,\n}\n)\nlocal x = g({{\nb = 2,\n}, {\nc = 3,\n}})\nreturn x\n";
+        let formatted = format_source(input).unwrap();
+        let expected =
+            "f({\n    a = 1,\n}\n)\nlocal x = g({{\n    b = 2,\n}, {\n    c = 3,\n}})\nreturn x\n";
         assert_eq!(formatted, expected);
     }
 
