@@ -894,6 +894,33 @@ mod tests {
         import_proto.emit(Instruction::Return { base: 0, count: 1 }, 1);
         let err = deserialize(&serialize(&import_proto)).unwrap_err();
         assert!(err.contains("import cache site"), "{}", err);
+
+        let mut dup_site = Proto::new(Some("dup_import_site".to_string()), 0, false);
+        dup_site.max_registers = 1;
+        let k_math = dup_site.add_constant(Constant::String("math".to_string()));
+        let k_sin = dup_site.add_constant(Constant::String("sin".to_string()));
+        let k_cos = dup_site.add_constant(Constant::String("cos".to_string()));
+        dup_site.emit(
+            Instruction::GetImport {
+                dst: 0,
+                mod_k: k_math,
+                field_k: k_sin,
+                site: 0,
+            },
+            1,
+        );
+        dup_site.emit(
+            Instruction::GetImport {
+                dst: 0,
+                mod_k: k_math,
+                field_k: k_cos,
+                site: 0,
+            },
+            1,
+        );
+        dup_site.emit(Instruction::Return { base: 0, count: 1 }, 1);
+        let err = deserialize(&serialize(&dup_site)).unwrap_err();
+        assert!(err.contains("conflicting"), "{}", err);
     }
 
     #[test]

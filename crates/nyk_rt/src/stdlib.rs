@@ -1,10 +1,10 @@
 //! The standard library of native builds: the `math`, `string`, `table`,
-//! `buffer`, `os`, `coroutine`, `task`, `bit` (also `bit32`) and `utf8`
+//! `buffer`, `os`, `coroutine`, `task`, `bit` (also `bit32`), `utf8` and `json`
 //! libraries, which are globals and what `require("math")`
 //! or `require("@neyuki/math")` return, as in the VM; and the natives
-//! (`__io_*`, `__fs_*`) that the bundled `lib/io.nyk` and `lib/fs.nyk`
-//! modules are written on, which the compiler builds in like any other
-//! module when a script requires `@neyuki/io` or `@neyuki/fs`.
+//! (`__io_*`, `__fs_*`, `__net_*`) that the bundled `lib/io.nyk`,
+//! `lib/fs.nyk` and `lib/net.nyk` modules are written on, which the compiler
+//! builds in like any other module when a script requires them.
 //!
 //! Every function here is a native (tag `TAG_NATIVE`) whose index follows
 //! the core builtins (see `native_entry`). A library is a frozen table of
@@ -17,7 +17,8 @@ use std::collections::HashMap;
 use crate::args::{set_field, table_of};
 use crate::{Func, NATIVES, NativeEntry, NykVal, Table};
 use crate::{
-    bitlib, bufferlib, corolib, fslib, iolib, mathlib, oslib, strlib, tablelib, tasklib, utf8lib,
+    bitlib, bufferlib, corolib, fslib, iolib, jsonlib, mathlib, netlib, oslib, strlib, tablelib,
+    tasklib, utf8lib,
 };
 
 /// A library function: `"<lib>.<name>"` goes into that library's table.
@@ -77,6 +78,11 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     lib!("utf8.sub", utf8lib::sub),
     lib!("utf8 codes iterator", utf8lib::codes_step),
     lib!("utf8 chars iterator", utf8lib::chars_step),
+    // json
+    lib!("json.encode", jsonlib::encode),
+    lib!("json.decode", jsonlib::decode),
+    lib!("json.array", jsonlib::json_array),
+    lib!("json null tostring", jsonlib::null_tostring),
     // task
     lib!("task.spawn", tasklib::spawn),
     lib!("task.defer", tasklib::defer),
@@ -241,6 +247,35 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     intrinsic!("__io_write", iolib::write),
     intrinsic!("__io_flush", iolib::flush),
     intrinsic!("__io_isatty", iolib::isatty),
+    // @neyuki/net & os.spawn
+    intrinsic!("__net_connect", netlib::connect),
+    intrinsic!("__net_connect_pipe", netlib::connect_pipe_native),
+    intrinsic!("__net_connect_unix", netlib::connect_unix_native),
+    intrinsic!("__net_websocket", netlib::websocket),
+    intrinsic!("__net_ws_listen", netlib::ws_listen),
+    intrinsic!("__net_udp", netlib::udp),
+    lib!("net.read", netlib::conn_read),
+    lib!("net.readAvailable", netlib::conn_read_available),
+    lib!("net.write", netlib::conn_write),
+    lib!("net.atEof", netlib::conn_at_eof),
+    lib!("net.close", netlib::conn_close),
+    lib!("net.isOpen", netlib::conn_is_open),
+    lib!("net.ws.send", netlib::ws_send),
+    lib!("net.ws.receive", netlib::ws_receive),
+    lib!("net.ws.accept", netlib::ws_server_accept),
+    lib!("net.ws.close", netlib::ws_server_close),
+    lib!("net.ws.isOpen", netlib::ws_server_is_open),
+    lib!("net.udp.send", netlib::udp_send),
+    lib!("net.udp.sendTo", netlib::udp_send_to),
+    lib!("net.udp.receive", netlib::udp_receive),
+    lib!("net.udp.connect", netlib::udp_connect),
+    lib!("net.udp.joinMulticast", netlib::udp_join_multicast),
+    lib!("net.udp.leaveMulticast", netlib::udp_leave_multicast),
+    lib!("net.udp.close", netlib::udp_close),
+    lib!("net.udp.isOpen", netlib::udp_is_open),
+    lib!("process.wait", netlib::process_wait),
+    lib!("process.kill", netlib::process_kill),
+    lib!("process.isRunning", netlib::process_is_running),
 ];
 
 /// The libraries this runtime has, as `require` and the globals name them.
@@ -254,6 +289,7 @@ pub(crate) const LIBRARIES: &[&str] = &[
     "task",
     "bit",
     "utf8",
+    "json",
 ];
 
 /// The native index of the library function or intrinsic `name`.
@@ -302,6 +338,8 @@ pub(crate) fn library(name: &[u8]) -> Option<NykVal> {
         ] {
             set_field(&mut table, key, NykVal::float(value));
         }
+    } else if name == "json" {
+        set_field(&mut table, c"null", jsonlib::null_sentinel());
     }
     table.frozen = true;
     let value = table_of(table);
