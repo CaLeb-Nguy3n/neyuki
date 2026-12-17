@@ -248,32 +248,14 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     intrinsic!("__io_write", iolib::write),
     intrinsic!("__io_flush", iolib::flush),
     intrinsic!("__io_isatty", iolib::isatty),
-    // @neyuki/net & os.spawn
-    intrinsic!("__net_connect", netlib::connect),
-    intrinsic!("__net_connect_pipe", netlib::connect_pipe_native),
-    intrinsic!("__net_connect_unix", netlib::connect_unix_native),
-    intrinsic!("__net_websocket", netlib::websocket),
-    intrinsic!("__net_ws_listen", netlib::ws_listen),
-    intrinsic!("__net_udp", netlib::udp),
+    // os.spawn & stream connection methods (TLS-free; full @neyuki/net and
+    // @neyuki/http natives register on demand via __nyk_init_net / __nyk_init_http)
     lib!("net.read", netlib::conn_read),
     lib!("net.readAvailable", netlib::conn_read_available),
     lib!("net.write", netlib::conn_write),
     lib!("net.atEof", netlib::conn_at_eof),
     lib!("net.close", netlib::conn_close),
     lib!("net.isOpen", netlib::conn_is_open),
-    lib!("net.ws.send", netlib::ws_send),
-    lib!("net.ws.receive", netlib::ws_receive),
-    lib!("net.ws.accept", netlib::ws_server_accept),
-    lib!("net.ws.close", netlib::ws_server_close),
-    lib!("net.ws.isOpen", netlib::ws_server_is_open),
-    lib!("net.udp.send", netlib::udp_send),
-    lib!("net.udp.sendTo", netlib::udp_send_to),
-    lib!("net.udp.receive", netlib::udp_receive),
-    lib!("net.udp.connect", netlib::udp_connect),
-    lib!("net.udp.joinMulticast", netlib::udp_join_multicast),
-    lib!("net.udp.leaveMulticast", netlib::udp_leave_multicast),
-    lib!("net.udp.close", netlib::udp_close),
-    lib!("net.udp.isOpen", netlib::udp_is_open),
     lib!("process.wait", netlib::process_wait),
     lib!("process.kill", netlib::process_kill),
     lib!("process.isRunning", netlib::process_is_running),
@@ -300,7 +282,31 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     intrinsic!("__crypto_uuid", cryptolib::uuid),
     intrinsic!("__crypto_encode", cryptolib::encode),
     intrinsic!("__crypto_decode", cryptolib::decode),
-    // @neyuki/http
+];
+
+static NET_NATIVES: &[NativeEntry] = &[
+    intrinsic!("__net_connect", netlib::connect),
+    intrinsic!("__net_connect_pipe", netlib::connect_pipe_native),
+    intrinsic!("__net_connect_unix", netlib::connect_unix_native),
+    intrinsic!("__net_websocket", netlib::websocket),
+    intrinsic!("__net_ws_listen", netlib::ws_listen),
+    intrinsic!("__net_udp", netlib::udp),
+    lib!("net.ws.send", netlib::ws_send),
+    lib!("net.ws.receive", netlib::ws_receive),
+    lib!("net.ws.accept", netlib::ws_server_accept),
+    lib!("net.ws.close", netlib::ws_server_close),
+    lib!("net.ws.isOpen", netlib::ws_server_is_open),
+    lib!("net.udp.send", netlib::udp_send),
+    lib!("net.udp.sendTo", netlib::udp_send_to),
+    lib!("net.udp.receive", netlib::udp_receive),
+    lib!("net.udp.connect", netlib::udp_connect),
+    lib!("net.udp.joinMulticast", netlib::udp_join_multicast),
+    lib!("net.udp.leaveMulticast", netlib::udp_leave_multicast),
+    lib!("net.udp.close", netlib::udp_close),
+    lib!("net.udp.isOpen", netlib::udp_is_open),
+];
+
+static HTTP_NATIVES: &[NativeEntry] = &[
     intrinsic!("__http_request", httplib::request),
     intrinsic!("__http_read", httplib::read),
     intrinsic!("__http_end", httplib::end),
@@ -321,6 +327,61 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     intrinsic!("__http_parse_multipart", httplib::parse_multipart),
 ];
 
+thread_local! {
+    static EXTRA_NATIVES: RefCell<Vec<&'static [NativeEntry]>> = const { RefCell::new(Vec::new()) };
+}
+
+fn register_natives(entries: &'static [NativeEntry]) {
+    EXTRA_NATIVES.with(|extra| {
+        let mut extra = extra.borrow_mut();
+        if !extra.iter().any(|&slice| std::ptr::eq(slice, entries)) {
+            extra.push(entries);
+        }
+    });
+}
+
+/// Registers the `@neyuki/net` natives when the program uses `@neyuki/net`, so
+/// programs that do not use it drop the TLS dependency at link time.
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn __nyk_init_net() {
+    register_natives(NET_NATIVES);
+}
+
+/// Registers the `@neyuki/http` natives when the program uses `@neyuki/http`,
+/// so programs that do not use it drop the TLS dependency at link time.
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn __nyk_init_http() {
+    register_natives(HTTP_NATIVES);
+}
+
+pub(crate) fn extra_entry(mut offset: usize) -> Option<&'static NativeEntry> {
+    EXTRA_NATIVES.with(|extra| {
+        for &slice in extra.borrow().iter() {
+            if offset < slice.len() {
+                return Some(&slice[offset]);
+            }
+            offset -= slice.len();
+        }
+        None
+    })
+}
+
+pub(crate) fn extra_global(name: &[u8]) -> Option<usize> {
+    EXTRA_NATIVES.with(|extra| {
+        let mut base = NATIVES.len() + LIB_NATIVES.len();
+        for &slice in extra.borrow().iter() {
+            if let Some(pos) = slice
+                .iter()
+                .position(|entry| entry.global && entry.name.as_bytes() == name)
+            {
+                return Some(base + pos);
+            }
+            base += slice.len();
+        }
+        None
+    })
+}
+
 /// The libraries this runtime has, as `require` and the globals name them.
 pub(crate) const LIBRARIES: &[&str] = &[
     "math",
@@ -337,10 +398,19 @@ pub(crate) const LIBRARIES: &[&str] = &[
 
 /// The native index of the library function or intrinsic `name`.
 pub(crate) fn native_index(name: &str) -> Option<usize> {
-    LIB_NATIVES
-        .iter()
-        .position(|entry| entry.name == name)
-        .map(|i| i + NATIVES.len())
+    if let Some(i) = LIB_NATIVES.iter().position(|entry| entry.name == name) {
+        return Some(i + NATIVES.len());
+    }
+    EXTRA_NATIVES.with(|extra| {
+        let mut base = NATIVES.len() + LIB_NATIVES.len();
+        for &slice in extra.borrow().iter() {
+            if let Some(pos) = slice.iter().position(|entry| entry.name == name) {
+                return Some(base + pos);
+            }
+            base += slice.len();
+        }
+        None
+    })
 }
 
 thread_local! {

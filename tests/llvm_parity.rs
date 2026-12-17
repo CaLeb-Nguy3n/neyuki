@@ -3278,6 +3278,12 @@ print(json.encode({ 1, 2, 3 }), json.encode({}), json.encode(json.array()))
 print(json.encode({ b = 1, a = 2, c = { x = true, y = json.null } }))
 print(json.encode({ b = 1, a = 2 }, { indent = 2 }))
 print(json.encode({ 1, 2 }, { indent = \"\\t\" }))
+print(json.encode({ a = { b = { 1, 2 }, c = {} }, d = json.array() }, { indent = 2 }))
+print(json.encode({ a = { 1, { x = true } } }, { indent = \"\\t\" }))
+print(json.encode({ only = 1 }, { sortKeys = false }))
+local unsorted = json.encode({ b = 1, a = 2 }, { sortKeys = false })
+local decoded_unsorted = json.decode(unsorted)
+print(decoded_unsorted.a, decoded_unsorted.b, #unsorted)
 
 local t = json.decode('{\"a\":1,\"b\":[true,false,null,\"hi\\\\uD83D\\\\uDE00\"],\"c\":null}')
 print(t.a, t.b[1], t.b[2], t.b[3], t.b[4], t.c)
@@ -3287,12 +3293,20 @@ print(kept.k == json.null, tostring(json.null), getmetatable(json.null), json.en
 local obj = setmetatable({ v = 7 }, { __tojson = function(self) return { wrapped = self.v } end })
 print(json.encode(obj))
 
+local deep = {}
+local cur = deep
+for i = 1, 257 do
+    cur[1] = {}
+    cur = cur[1]
+end
+
 local cyc = {}
 cyc.self = cyc
 local bad_tojson = setmetatable({}, { __tojson = function(self) return self end })
 local function err(...) print(select(2, pcall(...))) end
 err(json.encode, cyc)
 err(json.encode, bad_tojson)
+err(json.encode, deep)
 err(json.encode, 0 / 0)
 err(json.encode, 1 / 0)
 err(json.encode, print)
@@ -3302,6 +3316,7 @@ err(json.decode)
 err(json.decode, 123)
 err(json.decode, \"01\")
 err(json.decode, \"{bad}\")
+err(json.decode, string.rep(\"[\", 257) .. string.rep(\"]\", 257))
 err(json.array, json.null)
 err(json.array, 42)
 ",
