@@ -10,7 +10,7 @@
 //! `tonumber`, `int`, `float`, `assert`, `error`, `pcall`, `xpcall`, `try`,
 //! `warn`, `select`, `setmetatable`, `getmetatable`, `rawequal`, `rawget`,
 //! `rawset`, `rawlen`), metatables, the `math`, `string`, `table`,
-//! `buffer`, `os`, `coroutine`, `task`, `bit` and `utf8` libraries (see
+//! `buffer`, `os`, `coroutine`, `task`, `bit`, `utf8` and `json` libraries (see
 //! `stdlib.rs`), the natives that the bundled `@neyuki/io` and
 //! `@neyuki/fs` modules are written on, assets embedded in the executable
 //! (see `fslib.rs`), `require` of the modules the program was built with
@@ -82,6 +82,7 @@ mod corolib;
 mod extlib;
 mod fslib;
 mod iolib;
+mod jsonlib;
 mod mathlib;
 mod oslib;
 mod stdlib;
@@ -659,7 +660,7 @@ fn native_require(args: &[NykVal]) -> Cow<'_, [NykVal]> {
             "cannot find module '{}': it is not compiled into this executable (a native build \
              has the modules that require() names with a constant string or a constant start, \
              the native packages it requires, the math, string, table, buffer, os, \
-             coroutine, task, bit and utf8 libraries, @neyuki/io and @neyuki/fs, but no other \
+             coroutine, task, bit, utf8 and json libraries, @neyuki/io and @neyuki/fs, but no other \
              standard library modules yet)",
             String::from_utf8_lossy(name_bytes)
         ));

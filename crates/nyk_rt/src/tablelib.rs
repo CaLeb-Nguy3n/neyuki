@@ -35,7 +35,7 @@ pub(crate) fn values_equal(a: NykVal, b: NykVal) -> bool {
 
 /// Every key and value of a table in iteration order: the array part, then
 /// the other keys sorted.
-fn entries(table: &Table) -> Vec<(NykVal, NykVal)> {
+pub(crate) fn entries(table: &Table) -> Vec<(NykVal, NykVal)> {
     let mut out = Vec::with_capacity(table.array.len() + table.hash.len());
     for (i, &v) in table.array.iter().enumerate() {
         if v.tag != TAG_NIL {
