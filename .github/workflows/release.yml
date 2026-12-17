@@ -24,8 +24,10 @@ jobs:
           - { os: ubuntu-22.04,     target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
           # macos-latest is Apple Silicon; the Apple SDK there also targets x86_64.
-          - { os: macos-latest,     target: aarch64-apple-darwin }
-          - { os: macos-latest,     target: x86_64-apple-darwin }
+          # TODO: re-enable once GitHub's ARM64 macOS runners have capacity
+          # again; jobs were queueing for ~1h. Both targets build on that runner.
+          # - { os: macos-latest,     target: aarch64-apple-darwin }
+          # - { os: macos-latest,     target: x86_64-apple-darwin }
           # MSVC ships an ARM64 cross toolchain, so both build on the x64 runner.
           - { os: windows-latest,   target: x86_64-pc-windows-msvc }
           - { os: windows-latest,   target: aarch64-pc-windows-msvc }
