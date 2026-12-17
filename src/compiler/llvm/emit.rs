@@ -93,6 +93,25 @@ pub fn emit_llvm_modules(
     emit_llvm_program(units, &[], &[], opt_level, options)
 }
 
+/// Which optional TLS-backed bundled modules (`@neyuki/net`, `@neyuki/http`)
+/// a set of compiled module units includes. Both IR emission (which calls
+/// `__nyk_init_net` / `__nyk_init_http`) and native linking (which adds
+/// platform TLS libraries) share this check so they cannot drift apart.
+pub(crate) fn tls_modules(units: &[ModuleUnit]) -> (bool, bool) {
+    let mut net = false;
+    let mut http = false;
+    for unit in units.iter().skip(1) {
+        for name in unit.names {
+            match name.strip_prefix("@neyuki/").unwrap_or(name.as_str()) {
+                "net" => net = true,
+                "http" => http = true,
+                _ => {}
+            }
+        }
+    }
+    (net, http)
+}
+
 /// Like [`emit_llvm_modules`], with `assets` and the libraries of native
 /// packages (`natives`) embedded in the module: each is a constant that
 /// `main` registers with the runtime (`__nyk_asset`, `__nyk_native_module`)
@@ -116,6 +135,7 @@ pub fn emit_llvm_program(
     }
 
     let mut registrations = String::new();
+    let (init_net, init_http) = tls_modules(units);
     for (module, unit) in units.iter().enumerate().skip(1) {
         for name in unit.names {
             let (sym, _) = collector.intern_string(name);
@@ -134,6 +154,12 @@ pub fn emit_llvm_program(
                 main_symbol(module)
             ));
         }
+    }
+    if init_net {
+        registrations.push_str("  call void @__nyk_init_net()\n");
+    }
+    if init_http {
+        registrations.push_str("  call void @__nyk_init_http()\n");
     }
 
     let mut asset_data = String::new();
