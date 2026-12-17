@@ -17,18 +17,61 @@
 //! waiting. A task that ends in an error is reported on stderr as
 //! `task error: <message>` and the others go on; the program then fails.
 //!
-//! Unlike the VM there is no background work (no native of this runtime
-//! hands work to a worker thread), so no task ever waits for a completion.
+//! Blocking native work (`@neyuki/net`, `os.spawn`) runs on the worker pool
+//! in `background.rs` while only the calling task suspends, and resumes it on
+//! the main thread once done.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::args::{number, table_of};
-use crate::{NykVal, Table, corolib, fail, is_callable};
+use crate::{NykVal, Table, background, corolib, fail, is_callable};
 
 type Res = Result<Vec<NykVal>, String>;
+
+/// Shared completion queue that background workers push into and the
+/// scheduler drains on the main thread.
+#[derive(Default)]
+pub(crate) struct Inbox {
+    done: Mutex<VecDeque<background::Completion>>,
+    wake: Condvar,
+}
+
+impl Inbox {
+    pub(crate) fn push(&self, completion: background::Completion) {
+        self.done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(completion);
+        self.wake.notify_all();
+    }
+
+    fn drain(&self) -> Vec<background::Completion> {
+        self.done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    fn wait_timeout(&self, wait: Duration) {
+        let guard = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.is_empty() {
+            return;
+        }
+        let _ = self.wake.wait_timeout(guard, wait);
+    }
+}
 
 /// What a parked task is resumed with when it wakes up.
 enum Wake {
@@ -38,6 +81,8 @@ enum Wake {
     Args(Vec<NykVal>),
     /// A poller whose pump failed: this error is raised in the task.
     Fail(String),
+    /// A background job finished: run on the main thread to produce results.
+    Completion(background::Finish),
 }
 
 /// Pumps an event loop for up to the given time (it may return sooner) and
@@ -62,6 +107,10 @@ struct Scheduler {
     /// Coroutine ids of the threads started by `spawn`, `defer` or `delay`:
     /// only these park in extension calls.
     task_ids: HashSet<usize>,
+    /// Tasks waiting on a background worker completion, keyed by job id.
+    waiting: HashMap<u64, NykVal>,
+    next_job_id: u64,
+    inbox: Arc<Inbox>,
     /// How many tasks ended in an error.
     failed: usize,
 }
@@ -90,6 +139,7 @@ impl Scheduler {
         self.sleeping.retain(|_, (t, _)| !same(t));
         self.pollers.retain(|(t, _)| !same(t));
         self.ready.retain(|(t, _)| !same(t));
+        self.waiting.retain(|_, t| !same(t));
         if let Some(id) = corolib::handle_id(thread) {
             self.task_ids.remove(&id);
         }
@@ -100,6 +150,9 @@ thread_local! {
     static SCHEDULER: RefCell<Scheduler> = RefCell::new(Scheduler::default());
     /// The error a failing pump raises in the poller resumed next.
     static WAKE_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The completion closure run on the main thread when a background-waiting
+    /// task resumes.
+    static WAKE_COMPLETION: RefCell<Option<background::Finish>> = const { RefCell::new(None) };
 }
 
 /// The thread for a `spawn`/`defer`/`delay` argument: a function becomes a
@@ -172,9 +225,14 @@ fn resume_with(thread: NykVal, wake: Wake) {
                 WAKE_ERROR.set(Some(message));
                 Vec::new()
             }
+            Wake::Completion(finish) => {
+                WAKE_COMPLETION.set(Some(finish));
+                Vec::new()
+            }
         };
         let outcome = corolib::resume(thread, args);
         WAKE_ERROR.take();
+        WAKE_COMPLETION.take();
         if let Err(message) = outcome {
             crate::flush_all();
             eprintln!("task error: {}", String::from_utf8_lossy(&message));
@@ -272,6 +330,27 @@ pub(crate) fn park_poller(thread: NykVal, deadline: Instant, pump: PumpHook) -> 
     }
 }
 
+/// Registers `thread` as waiting on a background worker job and returns the
+/// job id plus the shared completion inbox.
+pub(crate) fn expect_completion(thread: NykVal) -> (u64, Arc<Inbox>) {
+    SCHEDULER.with_borrow_mut(|s| {
+        let id = s.next_job_id;
+        s.next_job_id += 1;
+        s.waiting.insert(id, thread);
+        (id, s.inbox.clone())
+    })
+}
+
+/// Suspends the calling task until its background worker job completes, then
+/// runs the job's `finish` closure on the main thread.
+pub(crate) fn wait_for_completion() -> Res {
+    let _ = corolib::suspend(Vec::new())?;
+    match WAKE_COMPLETION.take() {
+        Some(finish) => finish(),
+        None => Err("background work did not deliver a result".to_string()),
+    }
+}
+
 // ---- scheduling ---------------------------------------------------------------
 
 fn empty_events() -> NykVal {
@@ -340,6 +419,12 @@ fn run_pass(budget: Option<Duration>) -> bool {
     let start = Instant::now();
     service_pollers(Duration::ZERO);
     let due = SCHEDULER.with_borrow_mut(|s| {
+        for completion in s.inbox.drain() {
+            if let Some(thread) = s.waiting.remove(&completion.id) {
+                s.ready
+                    .push_back((thread, Wake::Completion(completion.finish)));
+            }
+        }
         let deferred = std::mem::take(&mut s.deferred);
         s.ready.extend(
             deferred
@@ -382,18 +467,36 @@ fn run_until(until: Option<Instant>) {
         if ran {
             continue;
         }
-        let (next, polling) =
-            SCHEDULER.with_borrow(|s| (s.earliest_deadline(), !s.pollers.is_empty()));
+        let (next, polling, has_waiting, inbox) = SCHEDULER.with_borrow(|s| {
+            (
+                s.earliest_deadline(),
+                !s.pollers.is_empty(),
+                !s.waiting.is_empty(),
+                s.inbox.clone(),
+            )
+        });
         let wake = match (next, until) {
-            (Some(n), Some(u)) => n.min(u),
-            (Some(n), None) => n,
-            (None, Some(u)) => u,
-            // A poller has a deadline, so none is parked.
+            (Some(n), Some(u)) => Some(n.min(u)),
+            (Some(n), None) => Some(n),
+            (None, Some(u)) => Some(u),
+            (None, None) if has_waiting => None,
+            // A poller has a deadline, so none is parked and no background
+            // job is waiting.
             (None, None) => return,
         };
-        let wait = wake.saturating_duration_since(Instant::now());
+        let wait = match wake {
+            Some(w) => w.saturating_duration_since(Instant::now()),
+            None => Duration::from_millis(200),
+        };
         if polling {
-            service_pollers(wait);
+            let cap = if has_waiting {
+                wait.min(Duration::from_millis(10))
+            } else {
+                wait
+            };
+            service_pollers(cap);
+        } else if has_waiting {
+            inbox.wait_timeout(wait);
         } else if !wait.is_zero() {
             std::thread::sleep(wait);
         }
@@ -411,7 +514,7 @@ pub(crate) fn run_for(budget: Duration) {
 /// waiting (`api->next_due`).
 pub(crate) fn next_due() -> Option<Instant> {
     SCHEDULER.with_borrow(|s| {
-        if !s.deferred.is_empty() || !s.ready.is_empty() {
+        if !s.deferred.is_empty() || !s.ready.is_empty() || !s.inbox.is_empty() {
             Some(Instant::now())
         } else {
             s.earliest_deadline()

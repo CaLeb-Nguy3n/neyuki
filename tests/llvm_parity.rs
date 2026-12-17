@@ -3308,3 +3308,75 @@ err(json.array, 42)
         Expect::SameAsVm,
     );
 }
+
+#[test]
+fn net_and_spawn_match_the_vm() {
+    check_extern_case(
+        "net_spawn",
+        "\
+local net = require(\"@neyuki/net\")
+
+-- UDP sendTo / receive / connect / send
+local a = net.udp({ host = \"127.0.0.1\", port = 0 })
+local b = net.udp({ host = \"127.0.0.1\", port = 0 })
+print(a:isOpen(), b:isOpen())
+print(a:sendTo(\"ping\", \"127.0.0.1\", b.port))
+local data, host, port = b:receive(2)
+print(buffer.tostring(data), host, port == a.port)
+a:connect(\"127.0.0.1\", b.port)
+print(a:send(buffer.fromstring(\"pong\")))
+local data2 = b:receive(2)
+print(buffer.tostring(data2))
+print(b:receive(0))
+a:close()
+b:close()
+print(a:isOpen(), b:isOpen())
+
+-- WebSocket server + client running cooperatively on task.spawn
+local srv = net.listenWebSocket({ host = \"127.0.0.1\", port = 0 })
+local log = {}
+local done = false
+task.spawn(function()
+    local peer = srv:accept(5)
+    log.path = peer.path
+    log.hdr = peer.headers[\"x-test\"]
+    local msg, kind = peer:receive()
+    log.s1 = msg .. \":\" .. kind
+    peer:send(\"echo:\" .. msg)
+    local bin, bkind = peer:receive()
+    log.s2 = buffer.tostring(bin) .. \":\" .. bkind
+    peer:send(\"bye\")
+    peer:close()
+end)
+task.spawn(function()
+    local cli = net.websocket(srv.url .. \"/chat\", { headers = { [\"X-Test\"] = \"ok\" } })
+    cli:send(\"hello\")
+    local reply, rkind = cli:receive()
+    log.c1 = reply .. \":\" .. rkind
+    cli:send(buffer.fromstring(\"bin42\"))
+    local fin, fkind = cli:receive()
+    log.c2 = fin .. \":\" .. fkind
+    cli:close()
+    done = true
+end)
+while not done do
+    task.wait(0.01)
+end
+srv:close()
+print(log.path, log.hdr, log.s1, log.c1, log.s2, log.c2, srv:isOpen())
+
+-- os.spawn & net.spawn piped stdout + wait
+local p = net.spawn(\"echo spawned_ok\", { stdout = \"pipe\" })
+local out = p.stdout:read(64)
+local code = p:wait()
+print(string.trim(buffer.tostring(out)), code, p:isRunning())
+
+-- Argument & closed-state errors
+local function err(...) print(select(2, pcall(...))) end
+err(net.connect, 123, 80)
+err(net.websocket, \"http://example.com\")
+err(a.send, a, \"x\")
+",
+        Expect::SameAsVm,
+    );
+}

@@ -530,8 +530,8 @@ pub(crate) fn cache_dir(args: &[NykVal]) -> Res {
 
 // ---- not available yet ---------------------------------------------------------
 
-pub(crate) fn spawn(_args: &[NykVal]) -> Res {
-    Err("os.spawn is not available in native builds yet".to_string())
+pub(crate) fn spawn(args: &[NykVal]) -> Res {
+    crate::netlib::os_spawn(args)
 }
 
 pub(crate) fn protect(_args: &[NykVal]) -> Res {
