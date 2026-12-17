@@ -25,18 +25,17 @@ fn parse_precedence_chain(parser: &mut Parser, min_prec: u8) -> Result<Expr, Str
             break;
         }
 
-        let Some((op, prec)) = peek_binary_op(parser) else {
+        let Some((op, (l_bp, r_bp))) = peek_binary_op(parser) else {
             break;
         };
-        if prec < min_prec {
+        if l_bp < min_prec {
             break;
         }
         parser.pos += 1;
-        // Each operator adds a level to the left-deep tree; the depth is
+        // Each operator adds a level to the tree; the depth is
         // restored once the whole chain is parsed.
         parser.enter()?;
-        let next_min = prec + 1;
-        let right = parse_precedence(parser, next_min)?;
+        let right = parse_precedence(parser, r_bp)?;
         let bin_op = BinOp::parse_str(&op).ok_or_else(|| {
             format!(
                 "[line {}] unknown binary operator '{}'",
@@ -136,8 +135,9 @@ pub fn parse_prefix_inner(parser: &mut Parser) -> Result<Expr, String> {
         None
     };
     if let Some(op) = maybe_unary {
+        let r_bp = ActionHelper::prefix_binding_power(&tok.value).unwrap_or(23);
         parser.pos += 1;
-        let inner = parse_prefix(parser)?;
+        let inner = parse_precedence(parser, r_bp)?;
         let expr = Expr::Unary {
             id: NodeId::next(),
             op,
@@ -258,13 +258,6 @@ pub fn parse_postfix(parser: &mut Parser, mut expr: Expr) -> Result<Expr, String
             parser.record_span(node.node_id(), start);
             expr = node;
         } else if parser.match_symbol("[") {
-            if parser.peek().kind == "name" && parser.peek().value == "cite" {
-                while !parser.is_eof() && !parser.check_symbol("]") {
-                    parser.pos += 1;
-                }
-                parser.expect_symbol("]")?;
-                continue;
-            }
             let field = parse_expr(parser)?;
             parser.expect_symbol("]")?;
             let node = Expr::Index {
@@ -365,14 +358,14 @@ pub fn parse_call_args(parser: &mut Parser) -> Result<Vec<Expr>, String> {
     Ok(args)
 }
 
-pub fn peek_binary_op(parser: &Parser) -> Option<(String, u8)> {
+pub fn peek_binary_op(parser: &Parser) -> Option<(String, (u8, u8))> {
     if parser.peek().kind != "symbol" && parser.peek().kind != "keyword" {
         return None;
     }
 
     let value = parser.peek().value.clone();
-    let prec = ActionHelper::binary_precedence(&value)?;
-    Some((value, prec))
+    let bp = ActionHelper::infix_binding_power(&value)?;
+    Some((value, bp))
 }
 
 pub fn check_method_call(parser: &Parser) -> bool {

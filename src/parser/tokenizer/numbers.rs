@@ -44,7 +44,7 @@ impl NumberEngine {
             {
                 scanner.advance();
             }
-            if scanner.peek() == '.' {
+            if scanner.peek() == '.' && scanner.peek_next() != Some('.') {
                 is_float = true;
                 scanner.advance();
                 while !scanner.is_at_end()
