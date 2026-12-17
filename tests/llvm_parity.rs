@@ -3265,3 +3265,152 @@ err(utf8.offset, s, 1, 3); err(utf8.len); err(utf8.sub, 5); err(utf8.offset, s)
         Expect::SameAsVm,
     );
 }
+
+#[test]
+fn json_matches_the_vm() {
+    check_extern_case(
+        "json",
+        "\
+print(json == require(\"@neyuki/json\"), json == require(\"json\"))
+print(json.encode(nil), json.encode(true), json.encode(false), json.encode(42), json.encode(2.5))
+print(json.encode(\"a\\\"b\\\\c\\n\\t\\r\"))
+print(json.encode({ 1, 2, 3 }), json.encode({}), json.encode(json.array()))
+print(json.encode({ b = 1, a = 2, c = { x = true, y = json.null } }))
+print(json.encode({ b = 1, a = 2 }, { indent = 2 }))
+print(json.encode({ 1, 2 }, { indent = \"\\t\" }))
+
+local t = json.decode('{\"a\":1,\"b\":[true,false,null,\"hi\\\\uD83D\\\\uDE00\"],\"c\":null}')
+print(t.a, t.b[1], t.b[2], t.b[3], t.b[4], t.c)
+local kept = json.decode('{\"k\":null}', { keepNull = true })
+print(kept.k == json.null, tostring(json.null), getmetatable(json.null), json.encode(kept))
+
+local obj = setmetatable({ v = 7 }, { __tojson = function(self) return { wrapped = self.v } end })
+print(json.encode(obj))
+
+local cyc = {}
+cyc.self = cyc
+local bad_tojson = setmetatable({}, { __tojson = function(self) return self end })
+local function err(...) print(select(2, pcall(...))) end
+err(json.encode, cyc)
+err(json.encode, bad_tojson)
+err(json.encode, 0 / 0)
+err(json.encode, 1 / 0)
+err(json.encode, print)
+err(json.encode, 1, \"bad\")
+err(json.encode, 1, { indent = 99 })
+err(json.decode)
+err(json.decode, 123)
+err(json.decode, \"01\")
+err(json.decode, \"{bad}\")
+err(json.array, json.null)
+err(json.array, 42)
+",
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
+fn net_and_spawn_match_the_vm() {
+    check_extern_case(
+        "net_spawn",
+        "\
+local net = require(\"@neyuki/net\")
+
+-- UDP sendTo / receive / connect / send
+local a = net.udp({ host = \"127.0.0.1\", port = 0 })
+local b = net.udp({ host = \"127.0.0.1\", port = 0 })
+print(a:isOpen(), b:isOpen())
+print(a:sendTo(\"ping\", \"127.0.0.1\", b.port))
+local data, host, port = b:receive(2)
+print(buffer.tostring(data), host, port == a.port)
+a:connect(\"127.0.0.1\", b.port)
+print(a:send(buffer.fromstring(\"pong\")))
+local data2 = b:receive(2)
+print(buffer.tostring(data2))
+print(b:receive(0))
+a:close()
+b:close()
+print(a:isOpen(), b:isOpen())
+
+-- WebSocket server + client running cooperatively on task.spawn
+local srv = net.listenWebSocket({ host = \"127.0.0.1\", port = 0 })
+local log = {}
+local done = false
+task.spawn(function()
+    local peer = srv:accept(5)
+    log.path = peer.path
+    log.hdr = peer.headers[\"x-test\"]
+    local msg, kind = peer:receive()
+    log.s1 = msg .. \":\" .. kind
+    peer:send(\"echo:\" .. msg)
+    local bin, bkind = peer:receive()
+    log.s2 = buffer.tostring(bin) .. \":\" .. bkind
+    peer:send(\"bye\")
+    peer:close()
+end)
+task.spawn(function()
+    local cli = net.websocket(srv.url .. \"/chat\", { headers = { [\"X-Test\"] = \"ok\" } })
+    cli:send(\"hello\")
+    local reply, rkind = cli:receive()
+    log.c1 = reply .. \":\" .. rkind
+    cli:send(buffer.fromstring(\"bin42\"))
+    local fin, fkind = cli:receive()
+    log.c2 = fin .. \":\" .. fkind
+    cli:close()
+    done = true
+end)
+while not done do
+    task.wait(0.01)
+end
+srv:close()
+print(log.path, log.hdr, log.s1, log.c1, log.s2, log.c2, srv:isOpen())
+
+-- os.spawn & net.spawn piped stdout + wait
+local p = net.spawn(\"echo spawned_ok\", { stdout = \"pipe\" })
+local out = p.stdout:read(64)
+local code = p:wait()
+print(string.trim(buffer.tostring(out)), code, p:isRunning())
+
+-- Argument & closed-state errors
+local function err(...) print(select(2, pcall(...))) end
+err(net.connect, 123, 80)
+err(net.websocket, \"http://example.com\")
+err(a.send, a, \"x\")
+",
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
+fn crypto_matches_the_vm() {
+    check_extern_case(
+        "crypto",
+        "\
+local crypto = require(\"@neyuki/crypto\")
+print(crypto.hash(\"hello\", \"sha256\"))
+print(crypto.hmac(\"hello\", \"secret\", \"sha256\", \"base64url\"))
+print(crypto.equals(\"abc\", \"abc\"), crypto.equals(\"abc\", \"abd\"))
+print(crypto.pbkdf2(\"pass\", \"salt\", { iterations = 100, length = 16 }))
+print(crypto.hkdf(crypto.encode(\"secretkey\", \"hex\"), { salt = \"salt\", info = \"info\", length = 16, encoding = \"hex\" }))
+print(crypto.encode(\"hello\", \"base64\"), crypto.decode(crypto.encode(\"hello\", \"base64\"), \"base64\"))
+print(crypto.encode(\"hi\", \"hex\"), crypto.decode(\"6869\", \"hex\"))
+
+local key = crypto.generateKey(\"aes-256-gcm\")
+local ct = crypto.encrypt(\"payload\", key, { algorithm = \"aes-256-gcm\", aad = \"aad\" })
+print(crypto.decrypt(ct, key, { algorithm = \"aes-256-gcm\", aad = \"aad\" }))
+
+local kp = crypto.generateKeyPair(\"ed25519\")
+local sig = crypto.sign(\"msg\", kp.privateKey)
+print(crypto.verify(\"msg\", sig, kp.publicKey), crypto.verify(\"msg2\", sig, kp.publicKey))
+
+local a = crypto.generateKeyPair(\"x25519\")
+local b = crypto.generateKeyPair(\"x25519\")
+print(crypto.sharedSecret(a.privateKey, b.publicKey) == crypto.sharedSecret(b.privateKey, a.publicKey))
+
+local id = crypto.uuid()
+print(#id, string.sub(id, 15, 15))
+print(crypto.randomInt(10, 10))
+",
+        Expect::SameAsVm,
+    );
+}

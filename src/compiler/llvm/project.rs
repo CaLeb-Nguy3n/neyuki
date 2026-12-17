@@ -53,11 +53,12 @@ pub const RUNTIME_LIBRARIES: &[&str] = &[
     "bit",
     "bit32",
     "utf8",
+    "json",
 ];
 
 /// The bundled `lib/*.nyk` modules a native build compiles in: those whose
 /// natives `libnyk_rt` has.
-pub const BUNDLED_IN_NATIVE: &[&str] = &["io", "fs"];
+pub const BUNDLED_IN_NATIVE: &[&str] = &["io", "fs", "net", "crypto"];
 
 /// One module of a project, compiled.
 pub struct ProjectModule {

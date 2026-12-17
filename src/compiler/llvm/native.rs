@@ -37,8 +37,8 @@ the entry script requires with a constant string is compiled in, every
 project file under the constant start of a built name (require(`dir/{x}`))
 too, the libraries of the native packages it requires (for the target)
 are embedded, and so are
-the standard libraries math, string, table, buffer, os, coroutine, task, bit, utf8, @neyuki/io
-and @neyuki/fs. The project's assets ([app] assets in neyuki.toml, else the
+the standard libraries math, string, table, buffer, os, coroutine, task, bit, utf8, json,
+@neyuki/io, @neyuki/fs, @neyuki/net and @neyuki/crypto. The project's assets ([app] assets in neyuki.toml, else the
 assets directory if there is one, plus every --asset) are embedded in the
 executable, where fs.read and fs.readBuffer find them.
 
@@ -226,7 +226,15 @@ fn native_libs(triple: &str) -> Vec<String> {
         return libs.split_whitespace().map(str::to_string).collect();
     }
     let libs: &[&str] = if triple.contains("apple") {
-        &["-lSystem", "-lc", "-lm"]
+        &[
+            "-lSystem",
+            "-lc",
+            "-lm",
+            "-framework",
+            "Security",
+            "-framework",
+            "CoreFoundation",
+        ]
     } else if triple.contains("windows") && triple.contains("gnu") {
         &[
             "-lkernel32",
@@ -236,6 +244,9 @@ fn native_libs(triple: &str) -> Vec<String> {
             "-lws2_32",
             "-ldbghelp",
             "-lsynchronization",
+            "-lsecur32",
+            "-lcrypt32",
+            "-lncrypt",
             "-lmingwex",
             "-lmsvcrt",
         ]
@@ -248,13 +259,18 @@ fn native_libs(triple: &str) -> Vec<String> {
             "-lws2_32",
             "-ldbghelp",
             "-lsynchronization",
+            "-lsecur32",
+            "-lcrypt32",
+            "-lncrypt",
         ]
     } else if triple.contains("android") {
         &["-ldl", "-llog", "-lm", "-lc"]
     } else if triple.contains("musl") {
-        &["-lc", "-lm"]
+        &["-lssl", "-lcrypto", "-lc", "-lm"]
     } else {
         &[
+            "-lssl",
+            "-lcrypto",
             "-lgcc_s",
             "-lutil",
             "-lrt",
