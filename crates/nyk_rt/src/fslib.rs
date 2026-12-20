@@ -20,9 +20,9 @@ use std::io::Write;
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
-use crate::args::{array, bool_arg, set_field, str_arg, table_of, text_arg};
-use crate::bufferlib::new_buffer;
-use crate::{NykVal, Table};
+use crate::args::{arg, array, bool_arg, set_field, str_arg, table_of, text_arg};
+use crate::bufferlib::{bytes as buffer_bytes, new_buffer};
+use crate::{NykVal, TAG_BUFFER, TAG_NIL, Table, background};
 
 type Res = Result<Vec<NykVal>, String>;
 
@@ -177,22 +177,52 @@ pub(crate) fn read_buffer(args: &[NykVal]) -> Res {
     Ok(vec![new_buffer(bytes)])
 }
 
+fn write_bytes(path: &str, data: &[u8], append: bool) -> Result<(), String> {
+    let result = if append {
+        OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(data))
+    } else {
+        fs::write(path, data)
+    };
+    result.map_err(|err| io_error("write", path, err))
+}
+
 pub(crate) fn write(args: &[NykVal]) -> Res {
     let path = text_arg(args, 0, "path")?;
     let data = str_arg(args, 1, "text")?;
     let append = bool_arg(args, 2, "append")?;
     check_writable(&path)?;
-    let result = if append {
-        OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&path)
-            .and_then(|mut file| file.write_all(data))
-    } else {
-        fs::write(&path, data)
-    };
-    result.map_err(|err| io_error("write", &path, err))?;
+    write_bytes(&path, data, append)?;
     Ok(vec![NykVal::NIL])
+}
+
+/// Buffers at least this large are written on a worker thread when called
+/// inside a task, matching `src/vm/libs/fs.rs`.
+const BACKGROUND_WRITE: usize = 1024 * 1024;
+
+pub(crate) fn write_buffer(args: &[NykVal]) -> Res {
+    let path = text_arg(args, 0, "path")?;
+    let val = arg(args, 1);
+    let data = match val.tag {
+        // SAFETY: buffer values come from this runtime.
+        TAG_BUFFER => unsafe { buffer_bytes(val) }.as_slice(),
+        TAG_NIL => return Err("data must be provided".to_string()),
+        _ => return Err(format!("data must be a buffer, got {}", val.type_name())),
+    };
+    let append = bool_arg(args, 2, "append")?;
+    check_writable(&path)?;
+    if data.len() < BACKGROUND_WRITE {
+        write_bytes(&path, data, append)?;
+        return Ok(vec![NykVal::NIL]);
+    }
+    let owned = data.to_vec();
+    background::run(
+        move || write_bytes(&path, &owned, append),
+        |()| Ok(vec![NykVal::NIL]),
+    )
 }
 
 pub(crate) fn exists(args: &[NykVal]) -> Res {

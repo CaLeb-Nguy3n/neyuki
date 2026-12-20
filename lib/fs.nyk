@@ -141,6 +141,15 @@ function fs.write(path: string, text: string): ()
     __fs_write(path, text, false)
 end
 
+-- Replaces the contents of a file with the bytes of a buffer, creating it if
+-- needed.
+function fs.writeBuffer(path: string, data: buffer): ()
+    checkString(path, "path")
+    if (data == nil) then error("data must be provided") end
+    if (type(data) != "buffer") then error("data must be a buffer") end
+    __fs_write_buffer(path, data, false)
+end
+
 -- Adds text to the end of a file, creating it if needed.
 function fs.append(path: string, text: string): ()
     checkString(path, "path")
