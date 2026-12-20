@@ -31,6 +31,17 @@ print(buffer.readstring(png, 1, 3)) --> PNG
 
 Replaces the contents of a file, creating it if needed.
 
+## fs.writeBuffer(path: string, data: buffer): ()
+
+Replaces the contents of a file with the raw bytes of a [buffer](buffer.md), creating it if needed. Like `fs.write`, it checks the sandbox and refuses to overwrite a built app's bundled files; buffers of 1 MiB or more are written without blocking other tasks.
+
+```lua
+local buf = buffer.create(4)
+buffer.writeu8(buf, 0, 0x89)
+buffer.writestring(buf, 1, "PNG")
+fs.writeBuffer("out.bin", buf)
+```
+
 ## fs.append(path: string, text: string): ()
 
 Adds text to the end of a file, creating it if needed.
