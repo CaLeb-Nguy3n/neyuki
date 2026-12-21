@@ -230,6 +230,7 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     intrinsic!("__fs_read", fslib::read),
     intrinsic!("__fs_read_buffer", fslib::read_buffer),
     intrinsic!("__fs_write", fslib::write),
+    intrinsic!("__fs_write_buffer", fslib::write_buffer),
     intrinsic!("__fs_exists", fslib::exists),
     intrinsic!("__fs_remove", fslib::remove),
     intrinsic!("__fs_rename", fslib::rename),
