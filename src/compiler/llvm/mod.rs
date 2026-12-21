@@ -140,6 +140,8 @@ print(y, v, bump(), va(1))";
             "module",
             "module_path",
             "native_module",
+            "init_net",
+            "init_http",
             "print_val",
             "asset",
             "arith_mm",
@@ -154,7 +156,7 @@ print(y, v, bump(), va(1))";
                 name
             );
         }
-        assert_eq!(declared.len(), 26, "{:?}", declared);
+        assert_eq!(declared.len(), 28, "{:?}", declared);
         // The small helpers stay defined, so they still inline.
         for helper in ["mk_int", "truthy", "as_f64", "add", "idiv", "eq", "lt"] {
             assert!(
