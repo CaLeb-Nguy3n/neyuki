@@ -443,6 +443,13 @@ impl VM {
         self.frames.len() + self.frames_below
     }
 
+    /// True when execution must unwind past `pcall`/`try`/`xpcall`/`coroutine`
+    /// boundaries (an execution limit tripped or the DAP client terminated).
+    #[inline]
+    pub(crate) fn must_unwind(&self) -> bool {
+        self.limits.is_tripped() || self.dap.as_ref().is_some_and(|d| d.is_terminated())
+    }
+
     pub fn set_global(&mut self, name: &str, value: Value) {
         self.globals.insert(StrRef::from(name), value);
         self.globals_epoch = self.globals_epoch.wrapping_add(1);

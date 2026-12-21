@@ -81,6 +81,11 @@ impl DapSession {
         )
     }
 
+    /// Whether the debug client has terminated or disconnected the session.
+    pub fn is_terminated(&self) -> bool {
+        self.terminated
+    }
+
     /// Whether the VM has to report every new line.
     pub fn wants_lines(&self) -> bool {
         self.step.is_some() || self.line_breakpoints.values().any(|l| !l.is_empty())
@@ -877,5 +882,33 @@ mod tests {
         assert!(output.contains("index a nil value"), "{}", output);
         let exited = dap_json::render_json(find(&messages, "event", "exited")[0]);
         assert!(exited.contains("\"exitCode\":1"), "{}", exited);
+    }
+
+    #[test]
+    fn disconnect_inside_pcall_terminates_instead_of_being_caught() {
+        let path = script(
+            "pcall_term",
+            "local function inner()\n  local x = 1\n  return x\nend\nlocal ok, err = pcall(inner)\nprint(\"swallowed\", ok, err)\n",
+        );
+        let messages = converse(&[
+            r#"{"seq":1,"type":"request","command":"initialize","arguments":{}}"#.to_string(),
+            format!(
+                r#"{{"seq":2,"type":"request","command":"launch","arguments":{{"program":"{}"}}}}"#,
+                path
+            ),
+            r#"{"seq":3,"type":"request","command":"setFunctionBreakpoints","arguments":{"breakpoints":[{"name":"inner"}]}}"#
+                .to_string(),
+            r#"{"seq":4,"type":"request","command":"configurationDone"}"#.to_string(),
+            r#"{"seq":5,"type":"request","command":"disconnect"}"#.to_string(),
+        ]);
+        assert_eq!(find(&messages, "event", "stopped").len(), 1);
+        for out in find(&messages, "event", "output") {
+            let rendered = dap_json::render_json(out);
+            assert!(
+                !rendered.contains("swallowed"),
+                "pcall must not catch DAP termination: {}",
+                rendered
+            );
+        }
     }
 }

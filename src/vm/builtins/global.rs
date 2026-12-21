@@ -295,7 +295,7 @@ pub fn builtin_pcall(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> 
             Ok(res)
         }
         Err(err) => {
-            if vm.limits.is_tripped() {
+            if vm.must_unwind() {
                 return Err(err);
             }
             vm.error_trace = None;
@@ -316,7 +316,7 @@ pub fn builtin_try(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
             Ok(res)
         }
         Err(err) => {
-            if vm.limits.is_tripped() {
+            if vm.must_unwind() {
                 return Err(err);
             }
             vm.error_trace = None;
@@ -339,7 +339,7 @@ pub fn builtin_xpcall(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String>
             Ok(res)
         }
         Err(err) => {
-            if vm.limits.is_tripped() {
+            if vm.must_unwind() {
                 return Err(err);
             }
             vm.error_trace = None;
@@ -350,7 +350,7 @@ pub fn builtin_xpcall(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String>
                     Ok(vec![Value::FALSE, ret])
                 }
                 Err(h_err) => {
-                    if vm.limits.is_tripped() {
+                    if vm.must_unwind() {
                         return Err(h_err);
                     }
                     Ok(vec![

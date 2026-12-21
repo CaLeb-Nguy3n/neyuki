@@ -5,7 +5,12 @@
 // surrogate pairs, numbers, booleans, null). Malformed input is always a
 // recoverable `Err`, never a panic.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
+
+const MAX_JSON_DEPTH: usize = 128;
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HEADER_LINES: usize = 64;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
@@ -61,11 +66,16 @@ impl std::error::Error for ParseError {}
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+        Self {
+            bytes,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     fn err<T>(&self, msg: &str) -> Result<T, ParseError> {
@@ -199,6 +209,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<Json, ParseError> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return self.err("nesting depth limit exceeded");
+        }
+        self.depth += 1;
+        let res = self.parse_array_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_array_inner(&mut self) -> Result<Json, ParseError> {
         self.eat(); // '['
         let mut items = Vec::new();
         self.skip_ws();
@@ -224,6 +244,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<Json, ParseError> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return self.err("nesting depth limit exceeded");
+        }
+        self.depth += 1;
+        let res = self.parse_object_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_object_inner(&mut self) -> Result<Json, ParseError> {
         self.eat(); // '{'
         let mut pairs = Vec::new();
         self.skip_ws();
@@ -263,16 +293,29 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        let mut digits = 0;
-        while matches!(self.peek(), Some(b) if b.is_ascii_digit()) {
-            self.pos += 1;
-            digits += 1;
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b) if b.is_ascii_digit()) {
+                    return self.err("leading zero in number");
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b) if b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return self.err("bad number"),
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
+            let mut frac_digits = 0;
             while matches!(self.peek(), Some(b) if b.is_ascii_digit()) {
                 self.pos += 1;
-                digits += 1;
+                frac_digits += 1;
+            }
+            if frac_digits == 0 {
+                return self.err("bad fraction");
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
@@ -288,9 +331,6 @@ impl<'a> Parser<'a> {
             if exp_digits == 0 {
                 return self.err("bad exponent");
             }
-        }
-        if digits == 0 {
-            return self.err("bad number");
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| ParseError("bad number".to_string()))?;
@@ -348,7 +388,12 @@ fn render_into(out: &mut String, val: &Json) {
         Json::Bool(true) => out.push_str("true"),
         Json::Bool(false) => out.push_str("false"),
         Json::Num(n) => {
-            if n.fract() == 0.0 && n.is_finite() && n.abs() < 1e21 {
+            if !n.is_finite() {
+                out.push_str("null");
+            } else if n.fract() == 0.0
+                && *n >= -9_223_372_036_854_775_808.0
+                && *n < 9_223_372_036_854_775_808.0
+            {
                 out.push_str(&format!("{}", *n as i64));
             } else {
                 out.push_str(&format!("{}", n));
@@ -389,18 +434,52 @@ fn render_into(out: &mut String, val: &Json) {
 /// Returns `Ok(None)` on clean EOF before any header byte.
 pub fn read_message<R: BufRead>(input: &mut R) -> io::Result<Option<Vec<u8>>> {
     let mut content_length: Option<usize> = None;
+    let mut header_lines = 0usize;
     loop {
+        header_lines += 1;
+        if header_lines > MAX_HEADER_LINES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many headers",
+            ));
+        }
         let mut line = String::new();
-        let n = input.read_line(&mut line)?;
+        let n = input
+            .by_ref()
+            .take((MAX_HEADER_LINE_BYTES + 1) as u64)
+            .read_line(&mut line)?;
         if n == 0 {
             return Ok(None);
+        }
+        if n > MAX_HEADER_LINE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "header line too long",
+            ));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
         }
-        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
-            content_length = rest.trim().parse::<usize>().ok();
+        if let Some((name, val)) = trimmed.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            let parsed = val.trim().parse::<usize>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length")
+            })?;
+            if parsed > MAX_MESSAGE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Content-Length exceeds limit",
+                ));
+            }
+            if content_length.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate Content-Length",
+                ));
+            }
+            content_length = Some(parsed);
         }
     }
     let len = content_length
@@ -508,6 +587,34 @@ mod tests {
     fn framing_missing_length_errors() {
         let raw = b"X-Other: 1\r\n\r\n{}";
         let mut cursor = io::Cursor::new(raw.to_vec());
+        assert!(read_message(&mut cursor).is_err());
+    }
+
+    #[test]
+    fn json_hardening_depth_numbers_and_framing_limits() {
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        assert!(parse_json(deep.as_bytes()).is_err());
+
+        for bad in [".5", "-.5", "1.", "01", "-01", "1e"] {
+            assert!(parse_json(bad.as_bytes()).is_err(), "bad num: {}", bad);
+        }
+
+        // Large floats >= 2^63 must not saturate to i64::MAX, and non-finite renders as null.
+        assert_eq!(render_json(&Json::Num(f64::NAN)), "null");
+        assert_eq!(render_json(&Json::Num(f64::INFINITY)), "null");
+        assert_ne!(render_json(&Json::Num(1e20)), i64::MAX.to_string());
+
+        // Case-insensitive header works; huge Content-Length is rejected without OOM.
+        let ok_raw = b"content-length: 2\r\n\r\n{}";
+        let mut cursor = io::Cursor::new(ok_raw.to_vec());
+        assert_eq!(read_message(&mut cursor).unwrap().unwrap(), b"{}");
+
+        let huge_raw = b"Content-Length: 999999999999\r\n\r\n";
+        let mut cursor = io::Cursor::new(huge_raw.to_vec());
+        assert!(read_message(&mut cursor).is_err());
+
+        let dup_raw = b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+        let mut cursor = io::Cursor::new(dup_raw.to_vec());
         assert!(read_message(&mut cursor).is_err());
     }
 }
