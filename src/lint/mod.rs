@@ -279,6 +279,33 @@ print(area(Shape.Circle(1)))";
     }
 
     #[test]
+    fn functions_in_match_guards_use_the_names_they_read() {
+        let source = "\
+local r = 0
+local function area(s)
+    match s
+        case Shape.Circle(r) if (function() return r end)() > 3: return 1
+        case Shape.Rect(w, h) if (function(w) return w end)(1) > 3: return 2
+        default: return r
+    end
+end
+print(area(Shape.Circle(1)))";
+        let source = format!("enum Shape {{ Circle(r), Rect(w, h) }}\n{source}");
+        let diags = lint_source(&source);
+        assert!(
+            diags.iter().all(|d| d.code != Some(ErrorCode::E0001)),
+            "{diags:?}"
+        );
+        let at = |name: &str, line, col| (format!("unused variable '{name}'"), line, col);
+        assert_eq!(unused(&source), [at("h", 6, 28), at("w", 6, 25)]);
+        // `r` hides the outer `r` once, however many locals it is lowered to.
+        let shadowed = diags
+            .iter()
+            .filter(|d| d.code == Some(ErrorCode::W0003) && d.message.contains("'r'"));
+        assert_eq!(shadowed.count(), 1);
+    }
+
+    #[test]
     fn unused_pattern_names_are_reported_where_they_are() {
         let source = "\
 enum Shape { Circle(r), Rect(w, h) }

@@ -359,6 +359,28 @@ describe("parser constructs", function()
         expect(guard.left.__variant):toBe("Index")
     end)
 
+    it("declares the pattern names a function in a guard uses", function()
+        local function guard_body(fn: string)
+            local program = parse(`match x\ncase Shape.Circle(r) if f({fn}):\n  print(1)\nend`)
+            local chain = program[1].data.then_branch[2]
+            return chain.data.condition.right.args[1].body
+        end
+        for _, fn in ipairs({
+            "function() return r end",
+            "function() r = 1 end",
+            "function() r++ end",
+            "function() a, r = 1, 2 end",
+            "function() while true do g(function() return { [r] = 1 } end) end end",
+        }) do
+            local body = guard_body(fn)
+            expect(#body):toBe(2)
+            expect(body[1].name):toBe("r")
+            expect(body[1].initializer.__variant):toBe("Index")
+        end
+        expect(#guard_body("function(r) return r end")):toBe(1)
+        expect(#guard_body("function() return s.r end")):toBe(1)
+    end)
+
     it("keeps match, enum and type as ordinary names", function()
         local program = parse("local match = 1\nmatch = 2\nenum.x = 1\ntype(x)\nexport = 1")
         expect(program[2].__variant):toBe("Assign")

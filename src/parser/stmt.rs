@@ -1199,7 +1199,7 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
                             id,
                             ..
                         } = b
-                            && substitute_expr(&mut guard, name, init)
+                            && substitute_expr(&mut guard, name, init, *id)
                         {
                             parser.match_pool.mark_used_in_guard(*id);
                         }
@@ -1575,9 +1575,56 @@ fn name_span(start: SourceLocation, name: &str) -> Span {
     Span::new(start, end)
 }
 
+/// Finds out whether statements read or assign a variable called `name`,
+/// whichever scope it belongs to.
+struct Mentions<'a> {
+    name: &'a str,
+    found: bool,
+}
+
+impl Mentions<'_> {
+    fn check_target(&mut self, target: &AssignTarget) {
+        self.found |= matches!(target, AssignTarget::Variable(name) if name == self.name);
+    }
+}
+
+impl AstVisitor for Mentions<'_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Assign { target, .. } | Stmt::Increment { target, .. } => {
+                self.check_target(target);
+            }
+            Stmt::AssignMany { targets, .. } => {
+                for target in targets {
+                    self.check_target(target);
+                }
+            }
+            _ => {}
+        }
+        walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        self.found |= matches!(expr, Expr::Variable { name, .. } if name == self.name);
+        walk_expr(self, expr);
+    }
+}
+
+fn mentions(body: &[Stmt], name: &str) -> bool {
+    let mut mentions = Mentions { name, found: false };
+    for stmt in body {
+        mentions.visit_stmt(stmt);
+    }
+    mentions.found
+}
+
 /// Replaces the variable `from` with `to` throughout `expr`. Returns whether
-/// `expr` read it.
-fn substitute_expr(expr: &mut Expr, from: &str, to: &Expr) -> bool {
+/// `expr` used it.
+///
+/// A function gets a local `from` at the top of its body instead, so that its
+/// own declarations of that name and assignments to it work as usual. `id` is
+/// the id of the local that `from` is in the case body.
+fn substitute_expr(expr: &mut Expr, from: &str, to: &Expr, id: NodeId) -> bool {
     if let Expr::Variable { name, .. } = expr
         && name == from
     {
@@ -1587,45 +1634,59 @@ fn substitute_expr(expr: &mut Expr, from: &str, to: &Expr) -> bool {
     let mut found = false;
     match expr {
         Expr::Paren { expr: inner, .. } | Expr::Unary { expr: inner, .. } => {
-            found |= substitute_expr(inner, from, to);
+            found |= substitute_expr(inner, from, to, id);
         }
         Expr::Interp { parts, .. } => {
             for part in parts {
                 if let InterpPart::Expr(e) = part {
-                    found |= substitute_expr(e, from, to);
+                    found |= substitute_expr(e, from, to, id);
                 }
             }
         }
         Expr::Binary { left, right, .. } => {
-            found |= substitute_expr(left, from, to);
-            found |= substitute_expr(right, from, to);
+            found |= substitute_expr(left, from, to, id);
+            found |= substitute_expr(right, from, to, id);
         }
         Expr::Call { callee, args, .. } => {
-            found |= substitute_expr(callee, from, to);
+            found |= substitute_expr(callee, from, to, id);
             for arg in args {
-                found |= substitute_expr(arg, from, to);
+                found |= substitute_expr(arg, from, to, id);
             }
         }
         Expr::MethodCall { object, args, .. } => {
-            found |= substitute_expr(object, from, to);
+            found |= substitute_expr(object, from, to, id);
             for arg in args {
-                found |= substitute_expr(arg, from, to);
+                found |= substitute_expr(arg, from, to, id);
             }
         }
-        Expr::Member { object, .. } => found |= substitute_expr(object, from, to),
+        Expr::Member { object, .. } => found |= substitute_expr(object, from, to, id),
         Expr::Index { object, index, .. } => {
-            found |= substitute_expr(object, from, to);
-            found |= substitute_expr(index, from, to);
+            found |= substitute_expr(object, from, to, id);
+            found |= substitute_expr(index, from, to, id);
         }
         Expr::Table { entries, .. } => {
             for entry in entries {
                 if let Some(comp) = &mut entry.computed {
-                    found |= substitute_expr(comp, from, to);
+                    found |= substitute_expr(comp, from, to, id);
                 }
-                found |= substitute_expr(&mut entry.value, from, to);
+                found |= substitute_expr(&mut entry.value, from, to, id);
             }
         }
-        _ => {}
+        Expr::Function { params, body, .. } => {
+            if params.iter().all(|p| p.name != from) && mentions(body, from) {
+                let local = Stmt::Local {
+                    name: from.to_string(),
+                    is_const: false,
+                    is_global: false,
+                    type_name: None,
+                    initializer: Some(to.clone()),
+                    id,
+                };
+                body.insert(0, local);
+                found = true;
+            }
+        }
+        Expr::Literal { .. } | Expr::Variable { .. } | Expr::Vararg { .. } => {}
     }
     found
 }

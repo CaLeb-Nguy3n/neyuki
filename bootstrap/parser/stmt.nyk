@@ -833,54 +833,88 @@ local function parse_pattern_test(parser, match_var_name: string)
     return ExprM.bool(true), { binding }
 end
 
+-- Whether statements read or assign a variable called `name`, whichever
+-- scope it belongs to. Rust uses its visitor; there is none here, so this goes
+-- through every table in the tree, without recursing.
+local function mentions(body: {any}, name: string): boolean
+    local pending = { body }
+    while #pending > 0 do
+        local node = table.remove(pending)
+        local v = node.__variant
+        -- An `Expr` or an `AssignTarget`.
+        if v == "Variable" and node.name == name then return true end
+        for key, value in pairs(node) do
+            -- Nodes hold every field by name and by position (see `ast/expr`).
+            if type(value) == "table" and (v == nil or type(key) == "string") then
+                table.insert(pending, value)
+            end
+        end
+    end
+    return false
+end
+
 -- `expr` with each variable `from` replaced by `to`. Nodes are not changed
 -- in place (see `ast/expr`), so the parts that change are rebuilt.
-local function substitute_expr(expr, from: string, to)
+--
+-- A function gets a local `from` at the top of its body instead, so that its
+-- own declarations of that name and assignments to it work as usual. `id` is
+-- the id of the local that `from` is in the case body.
+local function substitute_expr(expr, from: string, to, id: int)
     local v = expr.__variant
     if v == "Variable" then
         if expr.name == from then return to end
         return expr
     elseif v == "Paren" then
-        return Expr.Paren(substitute_expr(expr.expr, from, to), expr.id)
+        return Expr.Paren(substitute_expr(expr.expr, from, to, id), expr.id)
     elseif v == "Interp" then
         local parts = {}
         for i, part in ipairs(expr.parts) do
             if part.__variant == "Expr" then
-                part = InterpPart.Expr(substitute_expr(part.expr, from, to))
+                part = InterpPart.Expr(substitute_expr(part.expr, from, to, id))
             end
             parts[i] = part
         end
         return Expr.Interp(parts, expr.id)
     elseif v == "Unary" then
-        return Expr.Unary(expr.op, substitute_expr(expr.expr, from, to), expr.id)
+        return Expr.Unary(expr.op, substitute_expr(expr.expr, from, to, id), expr.id)
     elseif v == "Binary" then
-        return Expr.Binary(substitute_expr(expr.left, from, to), expr.op, substitute_expr(expr.right, from, to), expr.id)
+        return Expr.Binary(substitute_expr(expr.left, from, to, id), expr.op, substitute_expr(expr.right, from, to, id), expr.id)
     elseif v == "Call" then
         local args = {}
         for i, arg in ipairs(expr.args) do
-            args[i] = substitute_expr(arg, from, to)
+            args[i] = substitute_expr(arg, from, to, id)
         end
-        return Expr.Call(substitute_expr(expr.callee, from, to), args, expr.id)
+        return Expr.Call(substitute_expr(expr.callee, from, to, id), args, expr.id)
     elseif v == "MethodCall" then
         local args = {}
         for i, arg in ipairs(expr.args) do
-            args[i] = substitute_expr(arg, from, to)
+            args[i] = substitute_expr(arg, from, to, id)
         end
-        return Expr.MethodCall(substitute_expr(expr.object, from, to), expr.method, args, expr.id)
+        return Expr.MethodCall(substitute_expr(expr.object, from, to, id), expr.method, args, expr.id)
     elseif v == "Member" then
-        return Expr.Member(substitute_expr(expr.object, from, to), expr.field, expr.id)
+        return Expr.Member(substitute_expr(expr.object, from, to, id), expr.field, expr.id)
     elseif v == "Index" then
-        return Expr.Index(substitute_expr(expr.object, from, to), substitute_expr(expr.index, from, to), expr.id)
+        return Expr.Index(substitute_expr(expr.object, from, to, id), substitute_expr(expr.index, from, to, id), expr.id)
     elseif v == "Table" then
         local entries = {}
         for i, entry in ipairs(expr.entries) do
             local computed = entry.computed
             if computed != nil then
-                computed = substitute_expr(computed, from, to)
+                computed = substitute_expr(computed, from, to, id)
             end
-            entries[i] = ExprM.table_entry(entry.key, computed, substitute_expr(entry.value, from, to))
+            entries[i] = ExprM.table_entry(entry.key, computed, substitute_expr(entry.value, from, to, id))
         end
         return Expr.Table(entries, expr.id)
+    elseif v == "Function" then
+        for _, param in ipairs(expr.params) do
+            if param.name == from then return expr end
+        end
+        if not mentions(expr.body, from) then return expr end
+        local body = { Stmt.Local(from, false, false, nil, to, id) }
+        for _, stmt in ipairs(expr.body) do
+            table.insert(body, stmt)
+        end
+        return Expr.Function(expr.params, body, expr.id)
     end
     return expr
 end
@@ -904,7 +938,7 @@ local function parse_case_head(parser, match_var_name: string)
         local guard = parse_expr(parser)
         for _, b in ipairs(bindings) do
             if b.__variant == "Local" and b.initializer != nil then
-                guard = substitute_expr(guard, b.name, b.initializer)
+                guard = substitute_expr(guard, b.name, b.initializer, b.id)
             end
         end
         condition = binary(condition, BinOp.And, guard)

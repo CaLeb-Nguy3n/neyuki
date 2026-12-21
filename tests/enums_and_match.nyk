@@ -202,5 +202,31 @@ local function uncovered(v)
 end
 assert(uncovered(Ring.Circle(1)) == "fell through", "non-exhaustive match")
 
+-- Test 13: a function inside a guard sees the names of the pattern
+enum Figure { Circle(r), Rect(w, h) }
+local function call(f, ...) return f(...) end
+local function guarded(v)
+    match v {
+        case Figure.Circle(r) if (function() return r end)() > 3: return "big"
+        case Figure.Circle(r) if call(function() return call(function() return r end) end) == 3: return "nested"
+        case Figure.Circle(r) if call(function(r) return r end, 7) == r + 5: return "param"
+        case Figure.Circle(r) if call(function() r = r + 10; return r end) == 11: return `assigned {r}`
+        case Figure.Rect(w, h) if call(function() local w = 1; return w + h end) == 3: return "own local"
+        case Figure.Rect(w, h) if call(function() return w * h end) > w + h: return "both"
+        case other if call(function() return type(other) end) == "number": return other
+        default: return "none"
+    }
+end
+assert(guarded(Figure.Circle(4)) == "big", "function in a guard")
+assert(guarded(Figure.Circle(3)) == "nested", "nested functions in a guard")
+assert(guarded(Figure.Circle(2)) == "param", "a parameter hides the pattern name")
+local one = Figure.Circle(1)
+assert(guarded(one) == "assigned 1", "the case body has the matched value")
+assert(one.r == 1 and one[1] == 1, "assigning a pattern name leaves the value alone")
+assert(guarded(Figure.Rect(9, 2)) == "own local", "a local hides the pattern name")
+assert(guarded(Figure.Rect(3, 4)) == "both", "two pattern names")
+assert(guarded(5) == 5, "a name that takes any value")
+assert(guarded(Figure.Rect(1, 1)) == "none", "no guard holds")
+
 print("[pass] all enum and match tests passed")
 
