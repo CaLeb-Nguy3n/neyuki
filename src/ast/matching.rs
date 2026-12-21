@@ -72,12 +72,22 @@ pub struct MatchDecl {
     pub defaults: Vec<Span>,
 }
 
+/// A name a pattern binds. The parser lowers it to a local at the top of the
+/// case body and replaces it in the guard, so neither says where the name is
+/// written or that the guard reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatternBinding {
+    pub span: Span,
+    pub used_in_guard: bool,
+}
+
 /// Side table from the statements `enum` and `match` were lowered to, to what
 /// they declared, mirroring `AttributePool`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MatchPool {
     enums: HashMap<NodeId, Rc<EnumDecl>>,
     matches: HashMap<NodeId, MatchDecl>,
+    bindings: HashMap<NodeId, PatternBinding>,
 }
 
 impl MatchPool {
@@ -89,11 +99,30 @@ impl MatchPool {
         self.matches.insert(id, decl);
     }
 
+    pub fn insert_binding(&mut self, id: NodeId, span: Span) {
+        let binding = PatternBinding {
+            span,
+            used_in_guard: false,
+        };
+        self.bindings.insert(id, binding);
+    }
+
+    pub fn mark_used_in_guard(&mut self, id: NodeId) {
+        if let Some(binding) = self.bindings.get_mut(&id) {
+            binding.used_in_guard = true;
+        }
+    }
+
     pub fn get_enum(&self, id: NodeId) -> Option<&Rc<EnumDecl>> {
         self.enums.get(&id)
     }
 
     pub fn get_match(&self, id: NodeId) -> Option<&MatchDecl> {
         self.matches.get(&id)
+    }
+
+    /// The pattern name that the local `id` was lowered from.
+    pub fn get_binding(&self, id: NodeId) -> Option<&PatternBinding> {
+        self.bindings.get(&id)
     }
 }

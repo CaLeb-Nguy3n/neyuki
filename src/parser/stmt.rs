@@ -1196,10 +1196,12 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
                         if let Stmt::Local {
                             name,
                             initializer: Some(init),
+                            id,
                             ..
                         } = b
+                            && substitute_expr(&mut guard, name, init)
                         {
-                            substitute_expr(&mut guard, name, init);
+                            parser.match_pool.mark_used_in_guard(*id);
                         }
                     }
                     Expr::Binary {
@@ -1334,6 +1336,7 @@ fn parse_pattern_test(
         return Ok((cond, Vec::new(), pattern));
     }
 
+    let name_start = parser.current_loc();
     let first_name = parser.expect_name()?;
     if parser.match_symbol(".") {
         let second_name = parser.expect_name()?;
@@ -1414,13 +1417,17 @@ fn parse_pattern_test(
         parse_variant_pattern_args(parser, match_var_name, None, &first_name)
     } else {
         let cond = Expr::bool(true);
+        let id = NodeId::next();
+        parser
+            .match_pool
+            .insert_binding(id, name_span(name_start, &first_name));
         let binding = Stmt::Local {
             name: first_name.clone(),
             is_const: false,
             is_global: false,
             type_name: None,
             initializer: Some(match_var()),
-            id: NodeId::next(),
+            id,
         };
         Ok((cond, vec![binding], Pattern::Binding(first_name)))
     }
@@ -1525,6 +1532,7 @@ fn parse_variant_pattern_args(
                     id: NodeId::next(),
                 };
             } else {
+                let name_start = parser.current_loc();
                 let var_name = parser.expect_name()?;
                 args.push(PatternArg::Any);
                 let field_access = Expr::Index {
@@ -1532,13 +1540,17 @@ fn parse_variant_pattern_args(
                     index: Box::new(Expr::int(arg_idx as i64)),
                     id: NodeId::next(),
                 };
+                let id = NodeId::next();
+                parser
+                    .match_pool
+                    .insert_binding(id, name_span(name_start, &var_name));
                 bindings.push(Stmt::Local {
                     name: var_name,
                     is_const: false,
                     is_global: false,
                     type_name: None,
                     initializer: Some(field_access),
-                    id: NodeId::next(),
+                    id,
                 });
             }
             arg_idx += 1;
@@ -1557,53 +1569,63 @@ fn parse_variant_pattern_args(
     Ok((condition, bindings, pattern))
 }
 
-fn substitute_expr(expr: &mut Expr, from: &str, to: &Expr) {
+/// The span of `name`, which starts at `start`.
+fn name_span(start: SourceLocation, name: &str) -> Span {
+    let end = SourceLocation::new(start.line, start.column + name.chars().count() as u32);
+    Span::new(start, end)
+}
+
+/// Replaces the variable `from` with `to` throughout `expr`. Returns whether
+/// `expr` read it.
+fn substitute_expr(expr: &mut Expr, from: &str, to: &Expr) -> bool {
     if let Expr::Variable { name, .. } = expr
         && name == from
     {
         *expr = to.clone();
-        return;
+        return true;
     }
+    let mut found = false;
     match expr {
         Expr::Paren { expr: inner, .. } | Expr::Unary { expr: inner, .. } => {
-            substitute_expr(inner, from, to)
+            found |= substitute_expr(inner, from, to);
         }
         Expr::Interp { parts, .. } => {
             for part in parts {
                 if let InterpPart::Expr(e) = part {
-                    substitute_expr(e, from, to);
+                    found |= substitute_expr(e, from, to);
                 }
             }
         }
         Expr::Binary { left, right, .. } => {
-            substitute_expr(left, from, to);
-            substitute_expr(right, from, to);
+            found |= substitute_expr(left, from, to);
+            found |= substitute_expr(right, from, to);
         }
         Expr::Call { callee, args, .. } => {
-            substitute_expr(callee, from, to);
+            found |= substitute_expr(callee, from, to);
             for arg in args {
-                substitute_expr(arg, from, to);
+                found |= substitute_expr(arg, from, to);
             }
         }
         Expr::MethodCall { object, args, .. } => {
-            substitute_expr(object, from, to);
+            found |= substitute_expr(object, from, to);
             for arg in args {
-                substitute_expr(arg, from, to);
+                found |= substitute_expr(arg, from, to);
             }
         }
-        Expr::Member { object, .. } => substitute_expr(object, from, to),
+        Expr::Member { object, .. } => found |= substitute_expr(object, from, to),
         Expr::Index { object, index, .. } => {
-            substitute_expr(object, from, to);
-            substitute_expr(index, from, to);
+            found |= substitute_expr(object, from, to);
+            found |= substitute_expr(index, from, to);
         }
         Expr::Table { entries, .. } => {
             for entry in entries {
                 if let Some(comp) = &mut entry.computed {
-                    substitute_expr(comp, from, to);
+                    found |= substitute_expr(comp, from, to);
                 }
-                substitute_expr(&mut entry.value, from, to);
+                found |= substitute_expr(&mut entry.value, from, to);
             }
         }
         _ => {}
     }
+    found
 }

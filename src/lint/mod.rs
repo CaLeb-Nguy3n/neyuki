@@ -246,6 +246,63 @@ local b = "\x89""#,
         assert!(lint_source("local x = 10\nreturn x + 1").is_empty());
     }
 
+    /// Names of the unused variables reported, with their line and column.
+    fn unused(source: &str) -> Vec<(String, u32, u32)> {
+        let mut unused: Vec<_> = lint_source(source)
+            .iter()
+            .filter(|d| d.code == Some(ErrorCode::W0001))
+            .map(|d| {
+                let span = d.primary_label.as_ref().unwrap().span;
+                (d.message.clone(), span.start.line, span.start.column)
+            })
+            .collect();
+        unused.sort();
+        unused
+    }
+
+    #[test]
+    fn match_guards_use_the_names_they_read() {
+        let source = "\
+enum Shape { Circle(r), Rect(w, h) }
+local function area(s)
+    match s
+        case Shape.Rect(w, h) if w == h: return w ^ 2
+        case Shape.Circle(r) if `{t[(r)]}` == \"1\": return 1
+        case Shape.Circle(r) if f({ [r] = 1 }) or t:m(-r): return 2
+        case other if other.x > 7: return 3
+        default: return 0
+    end
+end
+print(area(Shape.Circle(1)))";
+        let source = format!("local t, f = {{}}, print\n{source}");
+        assert_eq!(unused(&source), []);
+    }
+
+    #[test]
+    fn unused_pattern_names_are_reported_where_they_are() {
+        let source = "\
+enum Shape { Circle(r), Rect(w, h) }
+match Shape.Circle(1)
+    case Shape.Circle(r) if 1 > 0: print(1)
+    case Shape.Rect(w, h) if w > 1: print(2)
+    case Shape.Rect(
+        a,
+        b
+    ): print(a)
+    case s: print(3)
+end";
+        let at = |name: &str, line, col| (format!("unused variable '{name}'"), line, col);
+        assert_eq!(
+            unused(source),
+            [
+                at("b", 7, 9),
+                at("h", 4, 24),
+                at("r", 3, 23),
+                at("s", 9, 10)
+            ]
+        );
+    }
+
     #[test]
     fn reports_unused_locals_where_they_are() {
         let diags = lint_source("local a = 1\nlocal unused = 42\nreturn a");

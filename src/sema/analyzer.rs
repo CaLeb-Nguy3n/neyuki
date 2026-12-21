@@ -288,8 +288,17 @@ impl<'a> SemanticAnalyzer<'a> {
                 initializer,
                 ..
             } => {
+                // A name bound by a `match` pattern knows where it is written,
+                // and its guard no longer reads it (see `PatternBinding`).
+                let binding = self.matches.and_then(|m| m.get_binding(stmt.node_id()));
+                let span = match binding {
+                    Some(binding) => self.diagnostic_span(binding.span),
+                    None => self.find_ident_span(name),
+                };
+                let allow_unused = allow_unused || binding.is_some_and(|b| b.used_in_guard);
                 self.analyze_local(
                     name,
+                    span,
                     *is_const,
                     *is_global,
                     type_name.as_deref(),
@@ -654,6 +663,7 @@ impl<'a> SemanticAnalyzer<'a> {
     fn analyze_local(
         &mut self,
         name: &str,
+        span: Span,
         is_const: bool,
         is_global: bool,
         type_name: Option<&str>,
@@ -662,7 +672,6 @@ impl<'a> SemanticAnalyzer<'a> {
         allow_shadow: bool,
         deprecated: Option<String>,
     ) {
-        let span = self.find_ident_span(name);
         if !is_global && !allow_shadow {
             self.check_shadowing(name, span);
         }
