@@ -1,0 +1,125 @@
+-- Ports of the tests in src/parser/tokenizer/mod.rs and src/lexer.rs.
+-- Run from bootstrap/: `neyuki test`.
+
+local test = require("@neyuki/test")
+local describe, it, expect = test.describe, test.it, test.expect
+
+local Tokenizer = require("parser/tokenizer/mod")
+local Lexer = require("lexer")
+
+local function tokenize(source: string): {any}
+    local tokens, err = Tokenizer.new(source):tokenize()
+    if tokens == nil then error(err) end
+    return tokens
+end
+
+describe("tokenizer", function()
+    it("reads numbers and symbols", function()
+        local tokens = tokenize("0x1A + 0b101 * 3.14e-2")
+        expect(tokens[1].kind):toBe("number")
+        expect(tokens[1].value):toBe("0x1A")
+        expect(tokens[2].kind):toBe("symbol")
+        expect(tokens[2].value):toBe("+")
+        expect(tokens[3].value):toBe("0b101")
+        expect(tokens[4].value):toBe("*")
+        expect(tokens[5].kind):toBe("number")
+        expect(tokens[5].value):toBe("3.14e-2")
+    end)
+
+    it("collects doc comments", function()
+        local source = "---@param name string\nlocal name = \"neyuki\""
+        local tokens, docs = Tokenizer.new(source):tokenize_with_comments()
+        expect(#docs):toBe(1)
+        expect(docs[1].tag):toBe("@param")
+        expect(tokens[1].kind):toBe("keyword")
+        expect(tokens[1].value):toBe("local")
+    end)
+
+    it("encodes interpolated strings", function()
+        local tokens = tokenize("`hello {user}!`")
+        expect(tokens[1].kind):toBe("interp")
+        expect(tokens[1].value):toBe("L6:hello E4:userL1:!")
+    end)
+
+    it("reads multi-character symbols longest first", function()
+        local tokens = tokenize("a <<<= b ??= c ... d //= e -> f")
+        expect(tokens[2].value):toBe("<<<=")
+        expect(tokens[4].value):toBe("??=")
+        expect(tokens[6].value):toBe("...")
+        expect(tokens[8].value):toBe("//=")
+        expect(tokens[10].value):toBe("->")
+    end)
+
+    it("skips long bracket comments", function()
+        local tokens = tokenize("--[[ a\nb ]] x")
+        expect(tokens[1].value):toBe("x")
+        expect(tokens[1].line):toBe(2)
+    end)
+
+    it("ends with an eof token", function()
+        local tokens = tokenize("x")
+        expect(tokens[#tokens].kind):toBe("eof")
+    end)
+end)
+
+describe("lexer", function()
+    it("tokenizes keywords, numbers and strings", function()
+        local tokens = Lexer.new("local x = 42\nif x != 0 then\n  print(\"ok\")\nend"):tokenize()
+        local expected = {
+            { "keyword", "local" }, { "name", "x" }, { "symbol", "=" }, { "number", "42" },
+            { "keyword", "if" }, { "name", "x" }, { "symbol", "!=" }, { "number", "0" },
+            { "keyword", "then" },
+        }
+        for i, pair in ipairs(expected) do
+            expect(tokens[i].kind):toBe(pair[1])
+            expect(tokens[i].value):toBe(pair[2])
+        end
+        expect(tokens[12].kind):toBe("string")
+        expect(tokens[12].value):toBe("ok")
+    end)
+
+    it("reads long bracket strings", function()
+        local tokens = Lexer.new("local s = [[hello\nworld]]"):tokenize()
+        expect(tokens[4].kind):toBe("string")
+        expect(tokens[4].value):toBe("hello\nworld")
+    end)
+
+    it("tracks line and column", function()
+        local tokens = Lexer.new("local x = 42\nif"):tokenize()
+        expect(tokens[1].line):toBe(1)
+        expect(tokens[1].col):toBe(1)
+        expect(tokens[2].col):toBe(7)
+        expect(tokens[3].col):toBe(9)
+        expect(tokens[4].col):toBe(11)
+        expect(tokens[5].line):toBe(2)
+        expect(tokens[5].col):toBe(1)
+    end)
+
+    it("reports malformed input as errors", function()
+        local cases = {
+            { "local s = \"abc", "unfinished string literal" },
+            { "local s = [[abc", "unfinished long bracket" },
+            { "local s = `abc", "unfinished interpolated string" },
+            { "local s = \"\\u{110000}\"", "not a Unicode scalar value" },
+            { "local s = \"\\u{41", "unfinished escape" },
+            { "local s = \"\\xZZ\"", "expected two hex digits" },
+        }
+        for _, case in ipairs(cases) do
+            local tokens, err = Lexer.new(case[1]):tokenize()
+            expect(tokens):toBe(nil)
+            expect(err:find(case[2], 1, true) != nil):toBe(true)
+        end
+        local tokens = Lexer.new("\"\\u{1F600}\\x41\""):tokenize()
+        expect(tokens[1].value):toBe("\u{1F600}A")
+    end)
+
+    it("decodes escapes above ASCII as code points and warns", function()
+        local engine = Tokenizer.new("\"\\x89\\200\"")
+        local tokens = engine:tokenize()
+        expect(tokens[1].value):toBe("\u{89}\u{C8}")
+        local warnings = engine:take_escape_warnings()
+        expect(#warnings):toBe(2)
+        expect(warnings[1].escape):toBe("\\x89")
+        expect(warnings[2].escape):toBe("\\200")
+    end)
+end)

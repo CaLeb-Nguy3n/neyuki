@@ -1,0 +1,131 @@
+-- Tests for the self-hosted compiler in compiler/. That its bytecode
+-- matches the Rust compiler's byte for byte is checked by
+-- tests/bootstrap.rs; these cover the pieces on their own.
+-- Run from bootstrap/: `neyuki test`.
+
+local test = require("@neyuki/test")
+local describe, it, expect = test.describe, test.it, test.expect
+
+local CompilerM = require("compiler/mod")
+local ProtoM = require("compiler/proto")
+local ImportAllM = require("compiler/import_all")
+
+local function compile(source: string, opt_level: string)
+    local proto, err = CompilerM.compile_program(source, "test.nyk", opt_level)
+    if proto == nil then error(err) end
+    return proto
+end
+
+local function ops(proto): {string}
+    local out = {}
+    for i, inst in ipairs(proto.instructions) do
+        out[i] = inst.op
+    end
+    return out
+end
+
+local function has_op(proto, op: string): boolean
+    for _, inst in ipairs(proto.instructions) do
+        if inst.op == op then return true end
+    end
+    return false
+end
+
+describe("constant folding", function()
+    it("folds arithmetic at O1", function()
+        local proto = compile("local x = 2 * 3 + 1\nprint(x)", "O1")
+        expect(has_op(proto, "Mul")):toBe(false)
+        expect(has_op(proto, "Add")):toBe(false)
+        local found = false
+        for _, inst in ipairs(proto.instructions) do
+            if inst.op == "LoadInt" and inst.val == 7 then found = true end
+        end
+        expect(found):toBe(true)
+    end)
+
+    it("keeps arithmetic at O0", function()
+        local proto = compile("local a = 2\nlocal b = a * 3\nprint(b)", "O0")
+        expect(has_op(proto, "Mul") or has_op(proto, "MulK") or has_op(proto, "MulI")):toBe(true)
+    end)
+
+    it("does not fold a shadowed library call", function()
+        local proto = compile("local math = { abs = function(x) return x end }\nprint(math.abs(-1))", "O1")
+        expect(has_op(proto, "Call")):toBe(true)
+    end)
+end)
+
+describe("code generation", function()
+    it("ends the main chunk with a return", function()
+        local list = ops(compile("print(1)", "O1"))
+        expect(list[#list]):toBe("Return")
+    end)
+
+    it("compiles nested functions into child protos", function()
+        local proto = compile("local function f(a, b) return a + b end\nprint(f(1, 2))", "O0")
+        expect(#proto.protos):toBe(1)
+        expect(proto.protos[1].num_params):toBe(2)
+    end)
+
+    it("records the chunk name in every proto", function()
+        local proto = compile("local function f() end\nf()", "O0")
+        expect(proto.source):toBe("test.nyk")
+        expect(proto.protos[1].source):toBe("test.nyk")
+    end)
+
+    it("deduplicates constants", function()
+        local proto = ProtoM.new(nil, 0, false)
+        expect(ProtoM.add_constant(proto, ProtoM.str("a"))):toBe(0)
+        expect(ProtoM.add_constant(proto, ProtoM.str("b"))):toBe(1)
+        expect(ProtoM.add_constant(proto, ProtoM.str("a"))):toBe(0)
+    end)
+end)
+
+describe("serialization", function()
+    it("writes the header", function()
+        local bytes, err = CompilerM.compile_to_bytecode("print('hi')", "test.nyk", "O1")
+        expect(err):toBe(nil)
+        expect(buffer.readstring(bytes, 0, 7)):toBe(ProtoM.MAGIC)
+        expect(buffer.readu8(bytes, 7)):toBe(ProtoM.BYTECODE_VERSION)
+    end)
+
+    it("is deterministic", function()
+        local source = "local t = { a = 1, b = 2 }\nfor k, v in pairs(t) do print(k, v) end"
+        local a = CompilerM.compile_to_bytecode(source, "test.nyk", "O1")
+        local b = CompilerM.compile_to_bytecode(source, "test.nyk", "O1")
+        expect(buffer.tostring(a)):toBe(buffer.tostring(b))
+    end)
+end)
+
+describe("errors", function()
+    it("reports syntax errors with the chunk and position", function()
+        local proto, err = CompilerM.compile_program("local = 1", "bad.nyk", "O1")
+        expect(proto):toBe(nil)
+        expect(err:sub(1, 10)):toBe("bad.nyk:1:")
+    end)
+end)
+
+describe("--!importall", function()
+    local function imports(body: string): string
+        return ImportAllM.imports((CompilerM.parse(body, "test.nyk")))
+    end
+
+    it("must come before code", function()
+        expect(ImportAllM.has_import_all("-- about\n\n--!importall\nprint(1)")):toBe(true)
+        expect(ImportAllM.has_import_all("print(1)\n--!importall")):toBe(false)
+        expect(ImportAllM.has_import_all("--!importall now\nprint(1)")):toBe(false)
+    end)
+
+    it("imports the undeclared modules used, in order", function()
+        expect(imports("print(http, fs)\nlocal csv = 1\nprint(csv, x.toml)"))
+            :toBe("local fs = require(\"@neyuki/fs\")\nlocal http = require(\"@neyuki/http\")\n")
+    end)
+
+    it("follows the checker's scopes", function()
+        expect(imports("local fs = fs")):toBe("")
+        expect(imports("print(log())\nfunction log() end")):toBe("")
+        expect(imports("local function f(io) return io end")):toBe("")
+        expect(imports("do return 1 print(io) end")):toBe("")
+        expect(imports("do local io = 1 end\nprint(io)")):toBe("local io = require(\"@neyuki/io\")\n")
+        expect(imports("function net.f() end")):toBe("local net = require(\"@neyuki/net\")\n")
+    end)
+end)

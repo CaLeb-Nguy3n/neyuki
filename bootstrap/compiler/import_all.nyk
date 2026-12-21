@@ -1,0 +1,226 @@
+-- `--!importall`: one `local name = require("@neyuki/name")` for each bundled
+-- module the program uses without declaring it.
+--
+-- Rust finds those names with the semantic checker (`undeclared_names` in
+-- `src/sema/mod.rs`). This walks the tree with the checker's scope rules but
+-- looks only for the bundled names, which is all the directive needs.
+
+local ImportAllM = {}
+
+-- `BUNDLED_LIBRARIES` in `src/vm/libs/mod.rs`: every file in `lib/`, sorted.
+-- `tests/bootstrap.rs` fails when this list falls behind.
+local BUNDLED = {
+    "crypto", "csv", "ffi", "fs", "http", "io", "log", "net", "profile", "test", "toml", "yaml",
+}
+
+local IS_BUNDLED = {}
+for _, name in ipairs(BUNDLED) do
+    IS_BUNDLED[name] = true
+end
+
+-- Whether a `--!importall` line comes before the first line of code.
+function ImportAllM.has_import_all(source: string): boolean
+    for line in (source .. "\n"):gmatch("([^\n]*)\n") do
+        local trimmed = line:trim()
+        if trimmed != "" and trimmed:sub(1, 2) != "--" then return false end
+        if trimmed == "--!importall" then return true end
+    end
+    return false
+end
+
+-- The walk ------------------------------------------------------------------
+
+-- `scopes` is a stack of name sets, the first one global. A name counts as
+-- undeclared when no open scope holds it where it is read.
+local Walker = {}
+Walker.__index = Walker
+
+function Walker:enter()
+    table.insert(self.scopes, {})
+end
+
+function Walker:leave()
+    table.remove(self.scopes)
+end
+
+function Walker:define(name: string, is_global: boolean)
+    local scope = is_global and self.scopes[1] or self.scopes[#self.scopes]
+    scope[name] = true
+end
+
+function Walker:read(name: string)
+    if not IS_BUNDLED[name] then return end
+    for i = #self.scopes, 1, -1 do
+        if self.scopes[i][name] then return end
+    end
+    self.undeclared[name] = true
+end
+
+function Walker:exprs(list: {any})
+    for _, e in ipairs(list) do
+        self:expr(e)
+    end
+end
+
+function Walker:func(params: {any}, body: {any})
+    self:enter()
+    for _, param in ipairs(params) do
+        self:define(param.name, false)
+    end
+    self:block(body)
+    self:leave()
+end
+
+function Walker:expr(e)
+    local v = e.__variant
+    if v == "Variable" then
+        self:read(e.name)
+    elseif v == "Call" then
+        self:expr(e.callee)
+        self:exprs(e.args)
+    elseif v == "MethodCall" then
+        self:expr(e.object)
+        self:exprs(e.args)
+    elseif v == "Member" then
+        self:expr(e.object)
+    elseif v == "Index" then
+        self:expr(e.object)
+        self:expr(e.index)
+    elseif v == "Unary" or v == "Paren" then
+        self:expr(e.expr)
+    elseif v == "Binary" then
+        self:expr(e.left)
+        self:expr(e.right)
+    elseif v == "Table" then
+        for _, entry in ipairs(e.entries) do
+            if entry.computed != nil then self:expr(entry.computed) end
+            self:expr(entry.value)
+        end
+    elseif v == "Function" then
+        self:func(e.params, e.body)
+    elseif v == "Interp" then
+        for _, part in ipairs(e.parts) do
+            if part.__variant == "Expr" then self:expr(part.expr) end
+        end
+    end
+end
+
+function Walker:target(t)
+    local v = t.__variant
+    if v == "Variable" then
+        self:read(t.name)
+    else
+        self:expr(t.object)
+        if v == "Index" then self:expr(t.index) end
+    end
+end
+
+function Walker:scoped(body: {any})
+    self:enter()
+    self:block(body)
+    self:leave()
+end
+
+function Walker:stmt(s)
+    local v = s.__variant
+    if v == "Local" then
+        -- As in the checker, the name exists before its initializer runs, so
+        -- `local fs = fs` imports nothing.
+        self:define(s.name, s.is_global)
+        if s.initializer != nil then self:expr(s.initializer) end
+    elseif v == "LocalMany" then
+        for _, name in ipairs(s.names) do
+            self:define(name, s.is_global)
+        end
+        self:exprs(s.initializers)
+    elseif v == "Assign" then
+        self:expr(s.value)
+        self:target(s.target)
+    elseif v == "AssignMany" then
+        self:exprs(s.values)
+        for _, target in ipairs(s.targets) do
+            self:target(target)
+        end
+    elseif v == "Increment" then
+        self:target(s.target)
+    elseif v == "Function" then
+        if s.name != nil then
+            -- `function t.f()` reads `t` and declares nothing.
+            local dot = s.name:find(".", 1, true)
+            if dot != nil then
+                self:read(s.name:sub(1, dot - 1))
+            else
+                self:define(s.name, s.is_global)
+            end
+        end
+        self:func(s.params, s.body)
+    elseif v == "If" then
+        local data = s.data
+        self:expr(data.condition)
+        self:scoped(data.then_branch)
+        for _, branch in ipairs(data.else_if_branches) do
+            self:expr(branch.condition)
+            self:scoped(branch.body)
+        end
+        if data.else_branch != nil then self:scoped(data.else_branch) end
+    elseif v == "While" then
+        self:expr(s.condition)
+        self:scoped(s.body)
+    elseif v == "Repeat" then
+        self:enter()
+        self:block(s.body)
+        self:expr(s.condition)
+        self:leave()
+    elseif v == "NumericFor" then
+        local data = s.data
+        self:expr(data.start)
+        self:expr(data.end)
+        if data.step != nil then self:expr(data.step) end
+        self:enter()
+        self:define(data.var, false)
+        self:block(data.body)
+        self:leave()
+    elseif v == "For" then
+        self:expr(s.source)
+        self:enter()
+        for _, name in ipairs(s.vars) do
+            self:define(name, false)
+        end
+        self:block(s.body)
+        self:leave()
+    elseif v == "Return" then
+        self:exprs(s.values)
+    elseif v == "Expr" then
+        self:expr(s.expr)
+    end
+end
+
+function Walker:block(stmts: {any})
+    -- Functions are visible in their whole block.
+    for _, s in ipairs(stmts) do
+        if s.__variant == "Function" and s.name != nil and not s.name:find(".", 1, true) then
+            self:define(s.name, s.is_global)
+        end
+    end
+    for _, s in ipairs(stmts) do
+        self:stmt(s)
+        -- The checker skips code that cannot run.
+        local v = s.__variant
+        if v == "Return" or v == "Break" or v == "Continue" then break end
+    end
+end
+
+-- The source of the imports `stmts` needs, or "" for none.
+function ImportAllM.imports(stmts: {any}): string
+    local walker = setmetatable({ scopes = { {} }, undeclared = {} }, Walker)
+    walker:block(stmts)
+    local lines = {}
+    for _, name in ipairs(BUNDLED) do
+        if walker.undeclared[name] then
+            table.insert(lines, `local {name} = require("@neyuki/{name}")\n`)
+        end
+    end
+    return table.concat(lines)
+end
+
+return ImportAllM

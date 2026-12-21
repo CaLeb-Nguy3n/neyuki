@@ -1,0 +1,147 @@
+-- Unary and binary operators.
+--
+-- Unit variants are one shared table each, so `op == BinOp.Add` works.
+
+enum BinOp
+    -- Arithmetic
+    Add, Sub, Mul, Div, IDiv, Mod, Pow,
+    -- Bitwise
+    BitAnd, BitOr, BitXor, Shl, Shr, LShl, LShr,
+    -- String
+    Concat,
+    -- Comparison
+    Eq, Ne, Lt, Le, Gt, Ge,
+    -- Logical
+    And, Or,
+    -- Nil-coalescing
+    Coalesce,
+end
+
+enum UnOp
+    Neg,
+    Not,
+    BitNot,
+    Len,
+end
+
+enum CompoundOp
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Concat,
+end
+
+enum AssignOp
+    Assign,
+    Compound(op),
+end
+
+local BINOP_BY_TEXT = {
+    ["+"] = BinOp.Add,
+    ["-"] = BinOp.Sub,
+    ["*"] = BinOp.Mul,
+    ["/"] = BinOp.Div,
+    ["//"] = BinOp.IDiv,
+    ["%"] = BinOp.Mod,
+    ["^"] = BinOp.Pow,
+    ["&"] = BinOp.BitAnd,
+    ["|"] = BinOp.BitOr,
+    ["~"] = BinOp.BitXor,
+    ["<<"] = BinOp.Shl,
+    [">>"] = BinOp.Shr,
+    ["<<<"] = BinOp.LShl,
+    [">>>"] = BinOp.LShr,
+    [".."] = BinOp.Concat,
+    ["=="] = BinOp.Eq,
+    ["!="] = BinOp.Ne,
+    ["~="] = BinOp.Ne,
+    ["<"] = BinOp.Lt,
+    ["<="] = BinOp.Le,
+    [">"] = BinOp.Gt,
+    [">="] = BinOp.Ge,
+    ["and"] = BinOp.And,
+    ["&&"] = BinOp.And,
+    ["or"] = BinOp.Or,
+    ["||"] = BinOp.Or,
+    ["??"] = BinOp.Coalesce,
+}
+
+local BINOP_TEXT = {
+    Add = "+", Sub = "-", Mul = "*", Div = "/", IDiv = "//", Mod = "%", Pow = "^",
+    BitAnd = "&", BitOr = "|", BitXor = "~", Shl = "<<", Shr = ">>", LShl = "<<<", LShr = ">>>",
+    Concat = "..",
+    Eq = "==", Ne = "!=", Lt = "<", Le = "<=", Gt = ">", Ge = ">=",
+    And = "and", Or = "or",
+    Coalesce = "??",
+}
+
+local COMPARISON = { Eq = true, Ne = true, Lt = true, Le = true, Gt = true, Ge = true }
+local ARITHMETIC = { Add = true, Sub = true, Mul = true, Div = true, IDiv = true, Mod = true, Pow = true }
+local BITWISE = { BitAnd = true, BitOr = true, BitXor = true, Shl = true, Shr = true, LShl = true, LShr = true }
+
+local UNOP_BY_TEXT = {
+    ["-"] = UnOp.Neg,
+    ["not"] = UnOp.Not,
+    ["!"] = UnOp.Not,
+    ["~"] = UnOp.BitNot,
+    ["#"] = UnOp.Len,
+}
+
+local UNOP_TEXT = { Neg = "-", Not = "not", BitNot = "~", Len = "#" }
+
+local COMPOUND_BY_TEXT = {
+    ["+="] = CompoundOp.Add,
+    ["-="] = CompoundOp.Sub,
+    ["*="] = CompoundOp.Mul,
+    ["/="] = CompoundOp.Div,
+    ["%="] = CompoundOp.Mod,
+    ["..="] = CompoundOp.Concat,
+}
+
+local OpM = {
+    BinOp = BinOp,
+    UnOp = UnOp,
+    CompoundOp = CompoundOp,
+    AssignOp = AssignOp,
+}
+
+function OpM.binop_parse_str(s: string)
+    return BINOP_BY_TEXT[s]
+end
+
+function OpM.binop_as_str(op): string
+    return BINOP_TEXT[op.__variant]
+end
+
+function OpM.binop_is_comparison(op): boolean
+    return COMPARISON[op.__variant] == true
+end
+
+function OpM.binop_is_arithmetic(op): boolean
+    return ARITHMETIC[op.__variant] == true
+end
+
+function OpM.binop_is_bitwise(op): boolean
+    return BITWISE[op.__variant] == true
+end
+
+function OpM.unop_parse_str(s: string)
+    return UNOP_BY_TEXT[s]
+end
+
+function OpM.unop_as_str(op): string
+    return UNOP_TEXT[op.__variant]
+end
+
+function OpM.compound_parse_str(s: string)
+    return COMPOUND_BY_TEXT[s]
+end
+
+-- The `BinOp` a `CompoundOp` applies; the variants share their names.
+function OpM.compound_to_binop(op)
+    return BinOp[op.__variant]
+end
+
+return OpM

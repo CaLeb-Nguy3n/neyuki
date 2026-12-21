@@ -1,0 +1,499 @@
+-- What a variable is known to hold, and the passes built on it: value
+-- tracking (constant propagation) and strength reduction. Ported from
+-- `src/compiler/value_tracking.rs` and `ir/opt/strength_reduce.rs`.
+--
+-- A tracked value is `{ t = "Const", c }`, `{ t = "Range", min, max }`,
+-- `{ t = "Type", ty }` with `ty` one of "Boolean", "String", "Int", "Float"
+-- and "Number", or BOTTOM. Rust's `Top` and `NonNil` never reach these
+-- per-block passes.
+
+local IntM = require("compiler/int")
+local Mir = require("compiler/mir/mod")
+local InstM = require("compiler/ir/inst")
+local AnalysisM = require("compiler/ir/analysis")
+
+local for_each_def = InstM.for_each_def
+
+local TrackM = {}
+
+local BOTTOM = { t = "Bottom" }
+local I64_MIN, I64_MAX = IntM.I64_MIN, IntM.I64_MAX
+
+local function const_v(c)
+    return { t = "Const", c = c }
+end
+
+local function range(min: int, max: int)
+    return { t = "Range", min = min, max = max }
+end
+
+local TYPES = {}
+for _, name in ipairs({ "Boolean", "String", "Int", "Float", "Number" }) do
+    TYPES[name] = { t = "Type", ty = name }
+end
+
+local BOOL_TRUE = const_v(Mir.TRUE)
+local BOOL_FALSE = const_v(Mir.FALSE)
+
+local function bool_v(b: boolean)
+    return b and BOOL_TRUE or BOOL_FALSE
+end
+
+local function as_range(v): (int?, int?)
+    if v.t == "Range" then return v.min, v.max end
+    if v.t == "Const" and v.c.c == "Int" then
+        local i = IntM.to_i64(v.c.v)
+        if i != nil then return i, i end
+    end
+    return nil, nil
+end
+
+local TRUTHY_TYPES = { Number = true, Int = true, Float = true, String = true }
+
+local function is_truthy(v): boolean?
+    if v.t == "Const" then
+        local c = v.c
+        if c.c == "Nil" or (c.c == "Bool" and c.v == false) then return false end
+        return true
+    end
+    if v.t == "Range" then return true end
+    if v.t == "Type" and TRUTHY_TYPES[v.ty] then return true end
+    return nil
+end
+
+local function checked(n: int): int?
+    if n < I64_MIN or n > I64_MAX then return nil end
+    return n
+end
+
+-- `i64` negation wraps at the minimum in release builds.
+local function wrapping_neg(n: int): int
+    if n == I64_MIN then return I64_MIN end
+    return -n
+end
+
+local function fold_const_binop(op: string, l, r)
+    local lc, rc = l.c, r.c
+    if lc == "Int" and rc == "Int" then
+        local a, b = l.v, r.v
+        if op == "Add" then return Mir.int(a + b) end
+        if op == "Sub" then return Mir.int(a - b) end
+        if op == "Mul" then return Mir.int(a * b) end
+        if op == "Eq" then return Mir.bool(a == b) end
+        if op == "Ne" then return Mir.bool(a != b) end
+        if op == "Lt" then return Mir.bool(a < b) end
+        if op == "Le" then return Mir.bool(a <= b) end
+        if op == "Gt" then return Mir.bool(a > b) end
+        if op == "Ge" then return Mir.bool(a >= b) end
+        if op == "BitAnd" then return Mir.int(a & b) end
+        if op == "BitOr" then return Mir.int(a | b) end
+        if op == "BitXor" then return Mir.int(a ~ b) end
+        return nil
+    elseif lc == "Float" and rc == "Float" then
+        local a, b = l.v, r.v
+        if op == "Add" then return Mir.float(a + b) end
+        if op == "Sub" then return Mir.float(a - b) end
+        if op == "Mul" then return Mir.float(a * b) end
+        if op == "Div" then return Mir.float(a / b) end
+        if op == "Eq" then return Mir.bool(a == b) end
+        if op == "Ne" then return Mir.bool(a != b) end
+        if op == "Lt" then return Mir.bool(a < b) end
+        if op == "Le" then return Mir.bool(a <= b) end
+        if op == "Gt" then return Mir.bool(a > b) end
+        if op == "Ge" then return Mir.bool(a >= b) end
+        return nil
+    elseif lc == "String" and rc == "String" then
+        if op == "Concat" then return Mir.str(l.v .. r.v) end
+        if op == "Eq" then return Mir.bool(l.v == r.v) end
+        if op == "Ne" then return Mir.bool(l.v != r.v) end
+        return nil
+    elseif lc == "Bool" and rc == "Bool" then
+        if op == "Eq" then return Mir.bool(l.v == r.v) end
+        if op == "Ne" then return Mir.bool(l.v != r.v) end
+        return nil
+    elseif lc == "Nil" then
+        if op == "Coalesce" then return r end
+        if op == "Eq" then return Mir.bool(rc == "Nil") end
+        if op == "Ne" then return Mir.bool(rc != "Nil") end
+        return nil
+    end
+    if op == "Coalesce" then return l end
+    return nil
+end
+
+local function fold_const_unop(op: string, c)
+    if op == "Not" then
+        return Mir.bool(c.c == "Nil" or (c.c == "Bool" and c.v == false))
+    elseif op == "Neg" then
+        if c.c == "Int" then return Mir.int(-c.v) end
+        if c.c == "Float" then return Mir.float(-c.v) end
+    elseif op == "Len" then
+        if c.c == "String" then return Mir.int(#c.v) end
+    elseif op == "BitNot" then
+        if c.c == "Int" then return Mir.int(~c.v) end
+    end
+    return nil
+end
+
+local CONCAT_CONSTS = { String = true, Int = true, Float = true }
+local CONCAT_TYPES = { String = true, Int = true, Float = true, Number = true }
+
+local function concats_natively(v): boolean
+    if v.t == "Const" then return CONCAT_CONSTS[v.c.c] == true end
+    if v.t == "Range" then return true end
+    if v.t == "Type" then return CONCAT_TYPES[v.ty] == true end
+    return false
+end
+
+local COMPARISONS = { Eq = true, Ne = true, Lt = true, Le = true, Gt = true, Ge = true }
+local INT_RESULTS = {
+    BitAnd = true,
+    BitOr = true,
+    BitXor = true,
+    Shl = true,
+    Shr = true,
+    LShl = true,
+    LShr = true,
+    IDiv = true,
+    Mod = true,
+}
+
+local function range_binop(op: string, min1: int, max1: int, min2: int, max2: int)
+    if op == "Add" then
+        local lo, hi = checked(min1 + min2), checked(max1 + max2)
+        if lo != nil and hi != nil then return range(lo, hi) end
+    elseif op == "Sub" then
+        local lo, hi = checked(min1 - max2), checked(max1 - min2)
+        if lo != nil and hi != nil then return range(lo, hi) end
+    elseif op == "Mul" then
+        local a, b = checked(min1 * min2), checked(min1 * max2)
+        local c, d = checked(max1 * min2), checked(max1 * max2)
+        if a != nil and b != nil and c != nil and d != nil then
+            return range(math.min(a, b, c, d), math.max(a, b, c, d))
+        end
+    elseif op == "Lt" then
+        if max1 < min2 then return BOOL_TRUE end
+        if min1 >= max2 then return BOOL_FALSE end
+    elseif op == "Le" then
+        if max1 <= min2 then return BOOL_TRUE end
+        if min1 > max2 then return BOOL_FALSE end
+    elseif op == "Gt" then
+        if min1 > max2 then return BOOL_TRUE end
+        if max1 <= min2 then return BOOL_FALSE end
+    elseif op == "Ge" then
+        if min1 >= max2 then return BOOL_TRUE end
+        if max1 < min2 then return BOOL_FALSE end
+    elseif op == "Eq" then
+        if max1 < min2 or min1 > max2 then return BOOL_FALSE end
+        if min1 == max1 and min2 == max2 and min1 == min2 then return BOOL_TRUE end
+    elseif op == "Ne" then
+        if max1 < min2 or min1 > max2 then return BOOL_TRUE end
+        if min1 == max1 and min2 == max2 and min1 == min2 then return BOOL_FALSE end
+    end
+    return nil
+end
+
+function TrackM.eval_binop(op: string, lhs, rhs)
+    if lhs.t == "Const" and rhs.t == "Const" then
+        local res = fold_const_binop(op, lhs.c, rhs.c)
+        if res != nil then return const_v(res) end
+    end
+    local min1, max1 = as_range(lhs)
+    local min2, max2 = as_range(rhs)
+    if min1 != nil and min2 != nil then
+        local res = range_binop(op, min1, max1, min2, max2)
+        if res != nil then return res end
+    end
+    if COMPARISONS[op] then return TYPES.Boolean end
+    if op == "Concat" then
+        if concats_natively(lhs) and concats_natively(rhs) then return TYPES.String end
+        return BOTTOM
+    end
+    if INT_RESULTS[op] then return TYPES.Int end
+    if op == "Div" then return TYPES.Float end
+    return BOTTOM
+end
+
+function TrackM.eval_unop(op: string, src)
+    if src.t == "Const" then
+        local res = fold_const_unop(op, src.c)
+        if res != nil then return const_v(res) end
+    end
+    if op == "Not" then
+        local truthy = is_truthy(src)
+        if truthy != nil then return bool_v(not truthy) end
+        return TYPES.Boolean
+    elseif op == "Neg" then
+        local min, max = as_range(src)
+        if min != nil then return range(wrapping_neg(max), wrapping_neg(min)) end
+        return TYPES.Number
+    end
+    return TYPES.Int
+end
+
+local eval_binop, eval_unop = TrackM.eval_binop, TrackM.eval_unop
+
+local SIDE_EFFECTS = {
+    Call = true,
+    Spread = true,
+    TForCall = true,
+    GetTable = true,
+    SetTable = true,
+    AppendArray = true,
+}
+
+local function forget_captured(state, captured)
+    for v, _ in pairs(captured) do
+        state[v] = nil
+    end
+end
+
+local function value_of(state, captured, v: int)
+    if captured[v] then return BOTTOM end
+    return state[v] ?? BOTTOM
+end
+
+-- Per-block constant propagation (`value_tracking_cfg_with`).
+function TrackM.value_tracking(cfg, captured): boolean
+    local changed = false
+    local has_captured = not AnalysisM.is_empty(captured)
+    for _, block in ipairs(cfg.blocks) do
+        local state = {}
+        local insts = block.instructions
+        for i, inst in ipairs(insts) do
+            local op = inst.op
+            if op == "LoadConst" then
+                state[inst.dst] = const_v(inst.val)
+            elseif op == "LoadNil" then
+                state[inst.dst] = const_v(Mir.NIL)
+            elseif op == "Move" then
+                local dst, src = inst.dst, inst.src
+                local sv = nil
+                if not captured[src] then sv = state[src] end
+                if not captured[dst] and not captured[src] and sv != nil and sv.t == "Const" then
+                    changed = true
+                    state[dst] = const_v(sv.c)
+                    insts[i] = { op = "LoadConst", dst = dst, val = sv.c }
+                else
+                    state[dst] = value_of(state, captured, src)
+                end
+            elseif op == "BinOp" then
+                local dst, lhs, rhs = inst.dst, inst.lhs, inst.rhs
+                local res = eval_binop(inst.bop, value_of(state, captured, lhs), value_of(state, captured, rhs))
+                if not captured[dst] and not captured[lhs] and not captured[rhs] and res.t == "Const" then
+                    changed = true
+                    state[dst] = res
+                    insts[i] = { op = "LoadConst", dst = dst, val = res.c }
+                else
+                    if has_captured then forget_captured(state, captured) end
+                    state[dst] = res
+                end
+            elseif op == "UnOp" then
+                local dst, src = inst.dst, inst.src
+                local res = eval_unop(inst.uop, value_of(state, captured, src))
+                if not captured[dst] and not captured[src] and res.t == "Const" then
+                    changed = true
+                    state[dst] = res
+                    insts[i] = { op = "LoadConst", dst = dst, val = res.c }
+                else
+                    if inst.uop != "Not" and has_captured then forget_captured(state, captured) end
+                    state[dst] = res
+                end
+            elseif SIDE_EFFECTS[op] then
+                if has_captured then forget_captured(state, captured) end
+                for_each_def(inst, function(d) state[d] = nil end)
+            else
+                for_each_def(inst, function(d) state[d] = nil end)
+            end
+        end
+    end
+    return changed
+end
+
+-- Strength reduction -----------------------------------------------------------
+
+local function is_known_int(v): boolean
+    return (v.t == "Const" and v.c.c == "Int") or v.t == "Range" or (v.t == "Type" and v.ty == "Int")
+end
+
+local function is_known_number(v): boolean
+    return is_known_int(v) or (v.t == "Const" and v.c.c == "Float")
+    or (v.t == "Type" and (v.ty == "Float" or v.ty == "Number"))
+end
+
+local function is_known_bool(v): boolean
+    return (v.t == "Const" and v.c.c == "Bool") or (v.t == "Type" and v.ty == "Boolean")
+end
+
+local function is_known_string(v): boolean
+    return (v.t == "Const" and v.c.c == "String") or (v.t == "Type" and v.ty == "String")
+end
+
+local function int_const_is(v, n: int): boolean
+    return v.t == "Const" and v.c.c == "Int" and v.c.v == n
+end
+
+local function is_empty_string(v): boolean
+    return v.t == "Const" and v.c.c == "String" and v.c.v == ""
+end
+
+local ZERO = Mir.int(0)
+
+local function move(dst: int, src: int)
+    return { op = "Move", dst = dst, src = src }
+end
+
+local function load(dst: int, c)
+    return { op = "LoadConst", dst = dst, val = c }
+end
+
+local function neg(dst: int, src: int)
+    return { op = "UnOp", dst = dst, uop = "Neg", src = src }
+end
+
+local function rewrite_binop(dst: int, op: string, lhs: int, rhs: int, l, r)
+    local l_int, r_int = is_known_int(l), is_known_int(r)
+    if op == "Add" then
+        if int_const_is(r, 0) and l_int then return move(dst, lhs) end
+        if int_const_is(l, 0) and r_int then return move(dst, rhs) end
+    elseif op == "Sub" then
+        if int_const_is(r, 0) and l_int then return move(dst, lhs) end
+        if int_const_is(l, 0) and r_int then return neg(dst, rhs) end
+        if lhs == rhs and l_int then return load(dst, ZERO) end
+    elseif op == "Mul" then
+        if (int_const_is(r, 0) and l_int) or (int_const_is(l, 0) and r_int) then return load(dst, ZERO) end
+        if int_const_is(r, 1) and l_int then return move(dst, lhs) end
+        if int_const_is(l, 1) and r_int then return move(dst, rhs) end
+        if int_const_is(r, -1) and l_int then return neg(dst, lhs) end
+        if int_const_is(l, -1) and r_int then return neg(dst, rhs) end
+    elseif op == "IDiv" then
+        if int_const_is(r, 1) and l_int then return move(dst, lhs) end
+        if int_const_is(r, -1) and l_int then return neg(dst, lhs) end
+    elseif op == "Mod" then
+        if (int_const_is(r, 1) or int_const_is(r, -1)) and l_int then return load(dst, ZERO) end
+    elseif op == "BitAnd" then
+        if (int_const_is(r, 0) and l_int) or (int_const_is(l, 0) and r_int) then return load(dst, ZERO) end
+        if int_const_is(r, -1) and l_int then return move(dst, lhs) end
+        if int_const_is(l, -1) and r_int then return move(dst, rhs) end
+        if lhs == rhs and l_int then return move(dst, lhs) end
+    elseif op == "BitOr" then
+        if int_const_is(r, 0) and l_int then return move(dst, lhs) end
+        if int_const_is(l, 0) and r_int then return move(dst, rhs) end
+        if lhs == rhs and l_int then return move(dst, lhs) end
+    elseif op == "BitXor" then
+        if int_const_is(r, 0) and l_int then return move(dst, lhs) end
+        if int_const_is(l, 0) and r_int then return move(dst, rhs) end
+        if lhs == rhs and l_int then return load(dst, ZERO) end
+    elseif op == "Shl" or op == "Shr" or op == "LShl" or op == "LShr" then
+        if int_const_is(r, 0) and l_int then return move(dst, lhs) end
+    elseif op == "Concat" then
+        if is_empty_string(r) and is_known_string(l) then return move(dst, lhs) end
+        if is_empty_string(l) and is_known_string(r) then return move(dst, rhs) end
+    elseif op == "Eq" or op == "Ne" then
+        if lhs == rhs and (l_int or is_known_string(l) or is_known_bool(l)) then
+            return load(dst, Mir.bool(op == "Eq"))
+        end
+    elseif op == "Lt" or op == "Gt" then
+        if lhs == rhs and l_int then return load(dst, Mir.FALSE) end
+    elseif op == "Le" or op == "Ge" then
+        if lhs == rhs and l_int then return load(dst, Mir.TRUE) end
+    end
+    return nil
+end
+
+local CANCELS = {
+    Not = is_known_bool,
+    Neg = is_known_number,
+    BitNot = is_known_int,
+}
+
+function TrackM.strength_reduction(cfg, captured): boolean
+    local changed = false
+    local has_captured = not AnalysisM.is_empty(captured)
+    for _, block in ipairs(cfg.blocks) do
+        local state = {}
+        -- origins[v] = { uop, inner } when v was computed as `uop inner`.
+        local origins = {}
+        local function forget_def(d: int)
+            state[d] = nil
+            origins[d] = nil
+            for v, o in pairs(origins) do
+                if o[2] == d then origins[v] = nil end
+            end
+        end
+        local function forget_captured_all()
+            if has_captured then
+                forget_captured(state, captured)
+                forget_captured(origins, captured)
+            end
+        end
+        local insts = block.instructions
+        for i, inst in ipairs(insts) do
+            local op = inst.op
+            if op == "LoadConst" then
+                state[inst.dst] = const_v(inst.val)
+                origins[inst.dst] = nil
+            elseif op == "LoadNil" then
+                state[inst.dst] = const_v(Mir.NIL)
+                origins[inst.dst] = nil
+            elseif op == "Move" then
+                state[inst.dst] = state[inst.src] ?? BOTTOM
+                origins[inst.dst] = origins[inst.src]
+            elseif op == "BinOp" then
+                local dst, lhs, rhs = inst.dst, inst.lhs, inst.rhs
+                local l = value_of(state, captured, lhs)
+                local r = value_of(state, captured, rhs)
+                local res = eval_binop(inst.bop, l, r)
+                local rewritten = nil
+                if not captured[dst] and not captured[lhs] and not captured[rhs] then
+                    rewritten = rewrite_binop(dst, inst.bop, lhs, rhs, l, r)
+                end
+                if rewritten != nil then
+                    changed = true
+                    if rewritten.op == "Move" then
+                        state[dst] = state[rewritten.src] ?? res
+                    elseif rewritten.op == "LoadConst" then
+                        state[dst] = const_v(rewritten.val)
+                    else
+                        state[dst] = res
+                    end
+                    origins[dst] = nil
+                    insts[i] = rewritten
+                else
+                    forget_captured_all()
+                    state[dst] = res
+                    origins[dst] = nil
+                end
+            elseif op == "UnOp" then
+                local dst, src, uop = inst.dst, inst.src, inst.uop
+                local res = eval_unop(uop, value_of(state, captured, src))
+                local inner = nil
+                if not captured[dst] and not captured[src] then
+                    local o = origins[src]
+                    if o != nil and o[1] == uop and CANCELS[uop] != nil and not captured[o[2]]
+                        and CANCELS[uop](state[o[2]] ?? BOTTOM) then
+                        inner = o[2]
+                    end
+                end
+                if inner != nil then
+                    changed = true
+                    state[dst] = state[inner] ?? res
+                    origins[dst] = nil
+                    insts[i] = move(dst, inner)
+                else
+                    if uop != "Not" then forget_captured_all() end
+                    state[dst] = res
+                    origins[dst] = { uop, src }
+                end
+            elseif SIDE_EFFECTS[op] then
+                forget_captured_all()
+                for_each_def(inst, forget_def)
+            else
+                for_each_def(inst, forget_def)
+            end
+        end
+    end
+    return changed
+end
+
+return TrackM

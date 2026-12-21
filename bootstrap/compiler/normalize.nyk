@@ -1,0 +1,254 @@
+-- The checks and rewrites every parsed program goes through before
+-- compiling, ported from `check_ast_sanity` (`src/ast/visitor.rs`) and
+-- `normalize_ast` (`src/ast/visitor_mut.rs`): an empty `else` becomes no
+-- `else`, and adjacent literal parts of an interpolated string merge.
+
+local Ast = require("ast/mod")
+
+local Expr, Stmt, StmtM = Ast.Expr, Ast.Stmt, Ast.stmt
+local AssignTarget, InterpPart = Ast.AssignTarget, Ast.InterpPart
+
+local NormalizeM = {}
+
+local MAX_AST_DEPTH = 512
+
+-- Depth -------------------------------------------------------------------------
+
+local depth_expr
+local depth_block
+
+local function depth_list(exprs: {any}): int
+    local max = 0
+    for _, e in ipairs(exprs) do
+        max = math.max(max, depth_expr(e))
+    end
+    return max
+end
+
+local function depth_target(t): int
+    local v = t.__variant
+    if v == "Member" then return depth_expr(t.object) end
+    if v == "Index" then return math.max(depth_expr(t.object), depth_expr(t.index)) end
+    return 0
+end
+
+-- The depth of the deepest node below and including `expr`, counting
+-- statements and expressions as the Rust visitor does.
+depth_expr = function(expr): int
+    local v = expr.__variant
+    local inner = 0
+    if v == "Interp" then
+        for _, p in ipairs(expr.parts) do
+            if p.__variant == "Expr" then inner = math.max(inner, depth_expr(p.expr)) end
+        end
+    elseif v == "Member" or v == "Unary" or v == "Paren" then
+        inner = depth_expr(v == "Member" and expr.object or expr.expr)
+    elseif v == "Index" then
+        inner = math.max(depth_expr(expr.object), depth_expr(expr.index))
+    elseif v == "Call" then
+        inner = math.max(depth_expr(expr.callee), depth_list(expr.args))
+    elseif v == "MethodCall" then
+        inner = math.max(depth_expr(expr.object), depth_list(expr.args))
+    elseif v == "Function" then
+        inner = depth_block(expr.body)
+    elseif v == "Binary" then
+        inner = math.max(depth_expr(expr.left), depth_expr(expr.right))
+    elseif v == "Table" then
+        for _, e in ipairs(expr.entries) do
+            if e.computed != nil then inner = math.max(inner, depth_expr(e.computed)) end
+            inner = math.max(inner, depth_expr(e.value))
+        end
+    end
+    return inner + 1
+end
+
+local function depth_stmt(stmt): int
+    local v = stmt.__variant
+    local inner = 0
+    if v == "Local" then
+        if stmt.initializer != nil then inner = depth_expr(stmt.initializer) end
+    elseif v == "LocalMany" then
+        inner = depth_list(stmt.initializers)
+    elseif v == "Assign" then
+        inner = math.max(depth_target(stmt.target), depth_expr(stmt.value))
+    elseif v == "AssignMany" then
+        for _, t in ipairs(stmt.targets) do
+            inner = math.max(inner, depth_target(t))
+        end
+        inner = math.max(inner, depth_list(stmt.values))
+    elseif v == "Increment" then
+        inner = depth_target(stmt.target)
+    elseif v == "Function" then
+        inner = depth_block(stmt.body)
+    elseif v == "If" then
+        local d = stmt.data
+        inner = math.max(depth_expr(d.condition), depth_block(d.then_branch))
+        for _, b in ipairs(d.else_if_branches) do
+            inner = math.max(inner, depth_expr(b.condition), depth_block(b.body))
+        end
+        if d.else_branch != nil then inner = math.max(inner, depth_block(d.else_branch)) end
+    elseif v == "For" then
+        inner = math.max(depth_expr(stmt.source), depth_block(stmt.body))
+    elseif v == "NumericFor" then
+        local d = stmt.data
+        inner = math.max(depth_expr(d.start), depth_expr(d["end"]), depth_block(d.body))
+        if d.step != nil then inner = math.max(inner, depth_expr(d.step)) end
+    elseif v == "While" then
+        inner = math.max(depth_expr(stmt.condition), depth_block(stmt.body))
+    elseif v == "Repeat" then
+        inner = math.max(depth_block(stmt.body), depth_expr(stmt.condition))
+    elseif v == "Return" then
+        inner = depth_list(stmt.values)
+    elseif v == "Expr" then
+        inner = depth_expr(stmt.expr)
+    end
+    return inner + 1
+end
+
+depth_block = function(stmts: {any}): int
+    local max = 0
+    for _, s in ipairs(stmts) do
+        max = math.max(max, depth_stmt(s))
+    end
+    return max
+end
+
+-- An error message when the tree is nested deeper than the compiler
+-- accepts, or nil.
+function NormalizeM.check_sanity(stmts: {any}): string?
+    if depth_block(stmts) > MAX_AST_DEPTH then
+        return "AST depth limit (" .. tostring(MAX_AST_DEPTH) .. ") exceeded"
+    end
+    return nil
+end
+
+-- Normalization ----------------------------------------------------------------
+
+local norm_expr
+local norm_block
+
+local function norm_list(exprs: {any}): {any}
+    local out = {}
+    for i, e in ipairs(exprs) do
+        out[i] = norm_expr(e)
+    end
+    return out
+end
+
+local function norm_target(t)
+    local v = t.__variant
+    if v == "Member" then return AssignTarget.Member(norm_expr(t.object), t.field) end
+    if v == "Index" then return AssignTarget.Index(norm_expr(t.object), norm_expr(t.index)) end
+    return t
+end
+
+norm_expr = function(expr)
+    local v = expr.__variant
+    if v == "Literal" or v == "Variable" or v == "Vararg" then
+        return expr
+    elseif v == "Interp" then
+        local parts = {}
+        for _, p in ipairs(expr.parts) do
+            local prev = parts[#parts]
+            if p.__variant == "Literal" and prev != nil and prev.__variant == "Literal" then
+                parts[#parts] = InterpPart.Literal(prev.value .. p.value)
+            elseif p.__variant == "Expr" then
+                table.insert(parts, InterpPart.Expr(norm_expr(p.expr)))
+            else
+                table.insert(parts, p)
+            end
+        end
+        return Expr.Interp(parts, expr.id)
+    elseif v == "Member" then
+        return Expr.Member(norm_expr(expr.object), expr.field, expr.id)
+    elseif v == "Index" then
+        return Expr.Index(norm_expr(expr.object), norm_expr(expr.index), expr.id)
+    elseif v == "Call" then
+        return Expr.Call(norm_expr(expr.callee), norm_list(expr.args), expr.id)
+    elseif v == "MethodCall" then
+        return Expr.MethodCall(norm_expr(expr.object), expr.method, norm_list(expr.args), expr.id)
+    elseif v == "Function" then
+        return Expr.Function(expr.params, norm_block(expr.body), expr.id)
+    elseif v == "Unary" then
+        return Expr.Unary(expr.op, norm_expr(expr.expr), expr.id)
+    elseif v == "Paren" then
+        return Expr.Paren(norm_expr(expr.expr), expr.id)
+    elseif v == "Binary" then
+        return Expr.Binary(norm_expr(expr.left), expr.op, norm_expr(expr.right), expr.id)
+    end
+    local entries = {}
+    for i, e in ipairs(expr.entries) do
+        local computed = nil
+        if e.computed != nil then computed = norm_expr(e.computed) end
+        entries[i] = { key = e.key, computed = computed, value = norm_expr(e.value) }
+    end
+    return Expr.Table(entries, expr.id)
+end
+
+local function norm_stmt(stmt)
+    local v = stmt.__variant
+    if v == "Local" then
+        local init = nil
+        if stmt.initializer != nil then init = norm_expr(stmt.initializer) end
+        return Stmt.Local(stmt.name, stmt.is_const, stmt.is_global, stmt.type_name, init, stmt.id)
+    elseif v == "LocalMany" then
+        return Stmt.LocalMany(stmt.names, stmt.is_const, stmt.is_global, norm_list(stmt.initializers), stmt.id)
+    elseif v == "Assign" then
+        return Stmt.Assign(norm_target(stmt.target), norm_expr(stmt.value), stmt.is_const, stmt.id)
+    elseif v == "AssignMany" then
+        local targets = {}
+        for i, t in ipairs(stmt.targets) do
+            targets[i] = norm_target(t)
+        end
+        return Stmt.AssignMany(targets, norm_list(stmt.values), stmt.id)
+    elseif v == "Increment" then
+        return Stmt.Increment(norm_target(stmt.target), stmt.amount, stmt.id)
+    elseif v == "Function" then
+        return Stmt.Function(
+            stmt.name,
+            stmt.is_const,
+            stmt.is_global,
+            stmt.params,
+            stmt.return_type,
+            norm_block(stmt.body),
+            stmt.id
+        )
+    elseif v == "If" then
+        local d = stmt.data
+        local else_ifs = {}
+        for i, b in ipairs(d.else_if_branches) do
+            else_ifs[i] = { condition = norm_expr(b.condition), body = norm_block(b.body) }
+        end
+        local else_b = nil
+        if d.else_branch != nil and #d.else_branch > 0 then else_b = norm_block(d.else_branch) end
+        return StmtM.if_stmt(norm_expr(d.condition), norm_block(d.then_branch), else_ifs, else_b, stmt.id)
+    elseif v == "For" then
+        return Stmt.For(stmt.vars, norm_expr(stmt.source), norm_block(stmt.body), stmt.id)
+    elseif v == "NumericFor" then
+        local d = stmt.data
+        local step = nil
+        if d.step != nil then step = norm_expr(d.step) end
+        return StmtM.numeric_for(d.var, norm_expr(d.start), norm_expr(d["end"]), step, norm_block(d.body), stmt.id)
+    elseif v == "While" then
+        return Stmt.While(norm_expr(stmt.condition), norm_block(stmt.body), stmt.id)
+    elseif v == "Repeat" then
+        return Stmt.Repeat(norm_block(stmt.body), norm_expr(stmt.condition), stmt.id)
+    elseif v == "Return" then
+        return Stmt.Return(norm_list(stmt.values), stmt.id)
+    elseif v == "Expr" then
+        return Stmt.Expr(norm_expr(stmt.expr), stmt.id)
+    end
+    return stmt
+end
+
+norm_block = function(stmts: {any}): {any}
+    local out = {}
+    for i, s in ipairs(stmts) do
+        out[i] = norm_stmt(s)
+    end
+    return out
+end
+
+NormalizeM.normalize = norm_block
+
+return NormalizeM

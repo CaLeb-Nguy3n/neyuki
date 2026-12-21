@@ -1,0 +1,9 @@
+local Lexer = require("lexer")
+
+local l = Lexer.new("print('hello world!')")
+for x, y in l:tokenize() do
+    print(x, y)
+    for z, j in y do
+        print(z,j)
+    end
+end

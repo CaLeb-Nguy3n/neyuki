@@ -1,0 +1,159 @@
+-- The integer and float helpers the passes share: what Rust gets from
+-- `num_bigint`, `num_traits` and the primitive integer types.
+--
+-- Neyuki integers are exact at any size, like Rust's `BigInt`, so the
+-- arithmetic itself needs no help; these cover the conversions to fixed
+-- widths and the bit counts the folders check against the runtime's limits.
+
+local IntM = {}
+
+-- The runtime's integer size limit, `vm::ops::MAX_INT_BITS`.
+IntM.MAX_INT_BITS = 1 << 20
+
+IntM.I16_MIN = -32768
+IntM.I16_MAX = 32767
+IntM.I32_MIN = -2147483648
+IntM.I32_MAX = 2147483647
+IntM.I64_MIN = -9223372036854775808
+IntM.I64_MAX = 9223372036854775807
+IntM.U32_MAX = 4294967295
+IntM.U64_MAX = 18446744073709551615
+
+function IntM.is_int(v): boolean
+    return typeof(v) == "bigint"
+end
+
+function IntM.is_float(v): boolean
+    return typeof(v) == "float"
+end
+
+-- `BigInt::bits`: the bits in the magnitude, 0 for 0.
+function IntM.bits(n: int): int
+    if n < 0 then n = -n end
+    local count = 0
+    while n >= 4294967296 do
+        n = n >> 32
+        count += 32
+    end
+    while n > 0 do
+        n = n >> 1
+        count += 1
+    end
+    return count
+end
+
+function IntM.fits(n: int, min: int, max: int): boolean
+    return n >= min and n <= max
+end
+
+-- `n.to_i64()`, `n.to_i32()`, ...: the value, or nil when it does not fit.
+function IntM.to_i64(n: int): int?
+    if n >= IntM.I64_MIN and n <= IntM.I64_MAX then return n end
+    return nil
+end
+
+function IntM.to_i32(n: int): int?
+    if n >= IntM.I32_MIN and n <= IntM.I32_MAX then return n end
+    return nil
+end
+
+function IntM.to_i16(n: int): int?
+    if n >= IntM.I16_MIN and n <= IntM.I16_MAX then return n end
+    return nil
+end
+
+function IntM.to_u32(n: int): int?
+    if n >= 0 and n <= IntM.U32_MAX then return n end
+    return nil
+end
+
+function IntM.to_u64(n: int): int?
+    if n >= 0 and n <= IntM.U64_MAX then return n end
+    return nil
+end
+
+-- Whether `f` is neither infinite nor NaN.
+function IntM.is_finite(f: float): boolean
+    return f == f and f != math.huge and f != -math.huge
+end
+
+-- `f.floor()`, staying a float (`math.floor` returns an integer).
+function IntM.ffloor(f: float): float
+    if f == 0 or not IntM.is_finite(f) then return f end
+    return math.floor(f) + 0.0
+end
+
+-- `f.trunc()`, staying a float.
+function IntM.ftrunc(f: float): float
+    if f == 0 or not IntM.is_finite(f) then return f end
+    if f > 0 then return math.floor(f) + 0.0 end
+    return math.ceil(f) + 0.0
+end
+
+-- `BigInt::from_f64(f.trunc())`: the integer part, or nil for NaN and the
+-- infinities.
+function IntM.from_f64_trunc(f: float): int?
+    if not IntM.is_finite(f) then return nil end
+    if f >= 0 then return math.floor(f) end
+    return math.ceil(f)
+end
+
+-- Rust's `f as i64`: truncates, saturates at the ends, NaN gives 0.
+function IntM.f64_as_i64(f: float): int
+    if f != f then return 0 end
+    if f >= 9223372036854775807.0 then return IntM.I64_MAX end
+    if f <= -9223372036854775808.0 then return IntM.I64_MIN end
+    return IntM.from_f64_trunc(f) ?? 0
+end
+
+-- `BigInt::to_f64`: the nearest float.
+function IntM.to_f64(n: int): float
+    return n + 0.0
+end
+
+-- The magnitude of `n` as little-endian bytes, none for 0
+-- (`BigInt::to_bytes_le`).
+function IntM.magnitude_bytes_le(n: int): {int}
+    if n < 0 then n = -n end
+    local out = {}
+    while n > 0 do
+        table.insert(out, n & 0xFF)
+        n = n >> 8
+    end
+    return out
+end
+
+-- `i64::checked_add` and friends: the result, or nil when it leaves i64.
+function IntM.checked_i64(n: int): int?
+    return IntM.to_i64(n)
+end
+
+-- `n as i16`: the low 16 bits as a signed number.
+function IntM.wrap_i16(n: int): int
+    return ((n + 32768) & 0xFFFF) - 32768
+end
+
+-- `vm::ops::pow_result_bits`: an estimate of the bits in `base ^ exp`.
+function IntM.pow_result_bits(base: int, exp: int): int
+    if IntM.bits(base) <= 1 then
+        return 1
+    end
+    local f = base + 0.0
+    local log2
+    if IntM.is_finite(f) then
+        log2 = math.log2(math.abs(f))
+    else
+        log2 = IntM.bits(base) + 0.0
+    end
+    local estimate = log2 * (exp + 0.0)
+    if not IntM.is_finite(estimate) then
+        -- `as u64` saturates.
+        return estimate > 0 and IntM.U64_MAX or 0
+    end
+    local bits = math.ceil(estimate)
+    if bits < 0 then return 0 end
+    if bits > IntM.U64_MAX then return IntM.U64_MAX end
+    return bits
+end
+
+return IntM

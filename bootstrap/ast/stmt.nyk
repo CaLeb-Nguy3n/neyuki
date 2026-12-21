@@ -1,0 +1,79 @@
+-- Statement nodes.
+--
+-- As with `Expr`, fields come in Rust's order with the node id last.
+
+enum Stmt
+    Local(name, is_const, is_global, type_name, initializer, id),
+    LocalMany(names, is_const, is_global, initializers, id),
+    Assign(target, value, is_const, id),
+    AssignMany(targets, values, id),
+    Increment(target, amount, id),
+    Function(name, is_const, is_global, params, return_type, body, id),
+    If(data, id),
+    For(vars, source, body, id),
+    NumericFor(data, id),
+    While(condition, body, id),
+    Repeat(body, condition, id),
+    Return(values, id),
+    Break(id),
+    Continue(id),
+    Goto(label, id),
+    Label(name, id),
+    Expr(expr, id),
+    -- `type Name = ...` or `export type Name = ...`. Erased before code
+    -- generation: it exists for the checker and for tooling. `ty` is the
+    -- aliased type as source text, like every other annotation, and
+    -- `name_span` is where `name` is written.
+    TypeAlias(name, exported, ty, name_span, id),
+end
+
+-- Each `elseif` is a `{ condition, body }` record (a tuple in Rust).
+export type IfData = {
+    condition: Expr,
+    then_branch: {Stmt},
+    else_if_branches: {{ condition: Expr, body: {Stmt} }},
+    else_branch: {Stmt}?,
+}
+
+export type NumericForData = {
+    var: string,
+    start: Expr,
+    end: Expr,
+    step: Expr?,
+    body: {Stmt},
+}
+
+local StmtM = { Stmt = Stmt }
+
+function StmtM.if_stmt(condition, then_branch: {any}, else_if_branches: {any}, else_branch: {any}?, id: int)
+    local data: IfData = {
+        condition = condition,
+        then_branch = then_branch,
+        else_if_branches = else_if_branches,
+        else_branch = else_branch,
+    }
+    return Stmt.If(data, id)
+end
+
+function StmtM.numeric_for(var: string, start, finish, step, body: {any}, id: int)
+    local data: NumericForData = {
+        var = var,
+        start = start,
+        end = finish,
+        step = step,
+        body = body,
+    }
+    return Stmt.NumericFor(data, id)
+end
+
+function StmtM.node_id(stmt): int
+    return stmt.id
+end
+
+local TERMINATORS = { Return = true, Break = true, Continue = true, Goto = true }
+
+function StmtM.is_terminator(stmt): boolean
+    return TERMINATORS[stmt.__variant] == true
+end
+
+return StmtM

@@ -1,0 +1,24 @@
+-- The root node of one source file.
+
+local NodeId = require("ast/node_id")
+local SpanM = require("ast/span")
+
+export type Module = {
+    id: int,
+    path: string?,
+    statements: {Stmt},
+    span: Span,
+}
+
+local ModuleM = {}
+
+function ModuleM.new(path: string?, statements: {any}): Module
+    return {
+        id = NodeId.next(),
+        path = path,
+        statements = statements,
+        span = SpanM.dummy(),
+    }
+end
+
+return ModuleM

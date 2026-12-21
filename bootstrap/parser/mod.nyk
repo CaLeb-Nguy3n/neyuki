@@ -1,0 +1,508 @@
+-- The parser.
+--
+-- Errors: Rust threads `Result<_, String>` through every parse function
+-- with `?`. Here a parse function that fails calls `parser:fail(message)`,
+-- which raises the message as an error, and the few places that handle a
+-- failure (the program loops, recovery in blocks, `match` clauses) catch it
+-- with `parser:try`. The public entry points keep the tokenizer's
+-- convention and return `nil` and the message instead of raising.
+--
+-- Positions are 1-based: `pos` indexes `tokens` directly.
+
+local ActionHelper = require("parser/action_helper")
+local ParseErrorM = require("parser/error")
+local ExprP = require("parser/expr")
+local StmtP = require("parser/stmt")
+local Types = require("parser/types")
+local Tokenizer = require("parser/tokenizer/mod")
+local Attr = require("ast/attr")
+local SpanM = require("ast/span")
+local LiteralM = require("ast/literal")
+
+local debug_str = LiteralM.debug_str
+
+-- How deeply statements and expressions may nest. Every later pass (sema,
+-- folding, codegen, the IR builder) recurses over the tree, so this bounds
+-- their recursion too. Binary operator chains count one level per
+-- operator, since `a + b + c` builds a left-deep tree even though parsing
+-- it does not recurse.
+local MAX_PARSE_DEPTH = 120
+
+-- Marks an error raised by `fail`, so `try` can tell a parse error from a
+-- bug in the parser.
+local FAILURE = "\u{1}parse error\u{1}"
+
+export type ParserSnapshot = {
+    pos: int,
+    depth: int,
+}
+
+export type ParserStats = {
+    tokens_total: int,
+    statements_parsed: int,
+}
+
+export type Parser = {
+    tokens: {any},
+    lex_error: string?,
+    pos: int,
+    depth: int,
+    span_pool: SpanPool,
+    attribute_pool: AttributePool,
+    errors: {any},
+    recovering: boolean,
+    statements_count: int,
+    case_colon_pos: int?,
+    -- Set while the next statement is one of the file's own, so
+    -- `export type` can tell it from one nested in a block.
+    top_level_stmt: boolean,
+}
+
+local ParserMethods = {}
+ParserMethods.__index = ParserMethods
+
+local P = {
+    MAX_PARSE_DEPTH = MAX_PARSE_DEPTH,
+}
+
+local function eof_token()
+    return { kind = "eof", value = "", line = 1, col = 1 }
+end
+
+local function make(tokens: {any}, lex_error: string?): Parser
+    return setmetatable({
+        tokens = tokens,
+        lex_error = lex_error,
+        pos = 1,
+        depth = 0,
+        span_pool = SpanM.pool(),
+        attribute_pool = Attr.pool(),
+        errors = {},
+        recovering = false,
+        statements_count = 0,
+        case_colon_pos = nil,
+        top_level_stmt = false,
+    }, ParserMethods)
+end
+
+function P.new(source: string): Parser
+    local tokens, err = Tokenizer.new(source):tokenize()
+    if tokens == nil then
+        return make({ eof_token() }, err)
+    end
+    return make(tokens, nil)
+end
+
+-- A parser and the doc comments of `source`.
+function P.with_comments(source: string): (Parser, {any})
+    local tokens, comments, err = Tokenizer.new(source):tokenize_with_comments()
+    if tokens == nil then
+        return make({ eof_token() }, err), {}
+    end
+    return make(tokens, nil), comments
+end
+
+-- Errors ----------------------------------------------------------------------
+
+-- Raises a parse error; see the top of this file.
+function ParserMethods:fail(message: string)
+    error(FAILURE .. message, 0)
+end
+
+-- Calls `f(...)`. Returns `true` and its results, or `false` and the
+-- message if it failed with `fail`. Any other error is raised again.
+function ParserMethods:try(f, ...)
+    local results = { pcall(f, ...) }
+    if results[1] then
+        return table.unpack(results, 1, #results)
+    end
+    local err = results[2]
+    if type(err) == "string" and err:sub(1, #FAILURE) == FAILURE then
+        return false, err:sub(#FAILURE + 1)
+    end
+    error(err, 0)
+end
+
+function ParserMethods:record_error(err)
+    local prev = self.errors[#self.errors]
+    if prev != nil and prev.line == err.line and prev.col == err.col and prev.message == err.message then
+        return
+    end
+    table.insert(self.errors, err)
+end
+
+function ParserMethods:record_error_msg(msg: string)
+    self:record_error(ParseErrorM.from_parser_message(msg, self:peek()))
+end
+
+function ParserMethods:get_errors(): {any}
+    return self.errors
+end
+
+-- Nesting -----------------------------------------------------------------------
+
+-- Enters one nesting level, failing once `MAX_PARSE_DEPTH` is reached.
+-- Callers restore `depth` when the nested construct is done.
+function ParserMethods:enter()
+    if self.depth >= MAX_PARSE_DEPTH then
+        self:fail(`[line {self:peek().line}] parse recursion depth limit ({MAX_PARSE_DEPTH}) exceeded`)
+    end
+    self.depth += 1
+end
+
+function ParserMethods:snapshot(): ParserSnapshot
+    return { pos = self.pos, depth = self.depth }
+end
+
+function ParserMethods:rollback(snapshot: ParserSnapshot)
+    self.pos = snapshot.pos
+    self.depth = snapshot.depth
+end
+
+function ParserMethods:commit(_snapshot: ParserSnapshot)
+end
+
+-- Recovery ----------------------------------------------------------------------
+
+function ParserMethods:synchronize()
+    self:synchronize_from(self.pos + 1, {})
+end
+
+function ParserMethods:starts_statement_on_new_line(): boolean
+    local tok = self:peek()
+    if tok.kind == "name" then
+        return true
+    end
+    if tok.kind == "symbol" and tok.value == "#" then
+        local next_tok = self.tokens[self.pos + 1]
+        return next_tok != nil and next_tok.kind == "symbol" and next_tok.value == "["
+    end
+    return false
+end
+
+-- Skips to where a statement can start again after an error in the one
+-- that began at `stmt_start`, stopping before any of `stop_words`.
+function ParserMethods:synchronize_from(stmt_start: int, stop_words: {string})
+    local err_line = self:peek().line
+    while not self:is_eof() do
+        if self:check_symbol(";") then
+            self.pos += 1
+            return
+        end
+        for _, word in ipairs(stop_words) do
+            if self:check_word(word) or self:check_symbol(word) then return end
+        end
+        if self.pos > stmt_start
+            and (ActionHelper.is_statement_sync_token(self:peek())
+                or (self:peek().line > err_line and self:starts_statement_on_new_line())) then
+            return
+        end
+        self.pos += 1
+    end
+end
+
+function ParserMethods:expect_symbol_or_recover(value: string)
+    if not self.recovering then
+        self:expect_symbol(value)
+        return
+    end
+    if self:match_symbol(value) then
+        return
+    end
+    self:record_error_msg(`[line {self:peek().line}] expected symbol {debug_str(value)}`)
+end
+
+function ParserMethods:expect_keyword_or_recover(value: string)
+    if not self.recovering then
+        self:expect_keyword(value)
+        return
+    end
+    if self:match_keyword(value) then
+        return
+    end
+    local tok = self:peek()
+    self:record_error_msg(`[line {tok.line}] expected keyword {debug_str(value)}, got {debug_str(tok.value)}`)
+end
+
+-- Blocks ------------------------------------------------------------------------
+--
+-- A block body is written `{ ... }` or `opener ... end`, where `opener` is
+-- the `then`/`do` keyword the statement uses (nil for function bodies).
+-- Rust reads one with `parse_body`; here the caller parses the statements
+-- between `open_block` and `close_block` itself, to save a call frame per
+-- nested block (see `parser/stmt`).
+
+-- Consumes what opens a block and returns the word that closes it.
+function ParserMethods:open_block(opener: string?): string
+    if self:match_symbol("{") then
+        return "}"
+    end
+    if opener != nil then
+        self:expect_keyword_or_recover(opener)
+    end
+    return "end"
+end
+
+function ParserMethods:close_block(close: string)
+    if close == "}" then
+        self:expect_symbol_or_recover("}")
+    else
+        self:expect_keyword_or_recover(close)
+    end
+end
+
+-- Whether the parser is at `word`, the end of a block: a keyword such as
+-- `end`, or the `}` of a brace block.
+function ParserMethods:at_block_end(word: string): boolean
+    if word == "}" then
+        return self:check_symbol("}")
+    end
+    return self:check_keyword(word)
+end
+
+-- Pools and positions -------------------------------------------------------
+
+function ParserMethods:get_attribute_pool()
+    return self.attribute_pool
+end
+
+function ParserMethods:take_attribute_pool()
+    local pool = self.attribute_pool
+    self.attribute_pool = Attr.pool()
+    return pool
+end
+
+function ParserMethods:stats(): ParserStats
+    return { tokens_total = #self.tokens, statements_parsed = self.statements_count }
+end
+
+function ParserMethods:current_loc()
+    local tok = self.tokens[math.min(self.pos, #self.tokens)]
+    return SpanM.location(tok.line, tok.col)
+end
+
+function ParserMethods:record_span(id: int, start)
+    self.span_pool:insert(id, SpanM.new(start, self:current_loc()))
+end
+
+function ParserMethods:get_span_pool()
+    return self.span_pool
+end
+
+local function take_span_pool(self)
+    local pool = self.span_pool
+    self.span_pool = SpanM.pool()
+    return pool
+end
+
+-- Programs ----------------------------------------------------------------------
+
+local function at_stray_end(self): boolean
+    return self:check_keyword("end")
+        or self:check_keyword("else")
+        or self:check_keyword("elseif")
+        or self:check_keyword("until")
+end
+
+local function program_loop(self): {any}
+    local program = {}
+    while not self:is_eof() do
+        if at_stray_end(self) then
+            local tok = self:peek()
+            self:fail(`[line {tok.line}] unexpected '{tok.value}' outside block`)
+        end
+        if self:check_symbol(";") then
+            self.pos += 1
+            continue
+        end
+        self.top_level_stmt = true
+        table.insert(program, self:parse_statement())
+        self:consume_semicolon_if_any()
+    end
+    return program
+end
+
+-- Parses the whole program. Returns the statements and the span pool, or
+-- `nil` and the first error.
+function ParserMethods:parse_program(): ({any}?, any)
+    if self.lex_error != nil then
+        local err = self.lex_error
+        self.lex_error = nil
+        return nil, err
+    end
+    local ok, program = self:try(program_loop, self)
+    if not ok then
+        return nil, program
+    end
+    return program, take_span_pool(self)
+end
+
+-- Parses the full program, collecting syntax errors and recovering at
+-- statement and block boundaries so multiple errors and partial ASTs are
+-- returned together (used by `neyuki lint` and `neyuki lsp`). Returns the
+-- statements, the span pool, the attribute pool and the errors.
+function ParserMethods:parse_program_with_recovery(): ({any}, any, any, {any})
+    if self.lex_error != nil then
+        self:record_error_msg(self.lex_error)
+        self.lex_error = nil
+        local errors = self.errors
+        self.errors = {}
+        return {}, take_span_pool(self), self:take_attribute_pool(), errors
+    end
+
+    local prev_recovering = self.recovering
+    self.recovering = true
+    local program = {}
+    while not self:is_eof() do
+        if self:check_symbol(";") then
+            self.pos += 1
+            continue
+        end
+        if at_stray_end(self) or self:check_symbol("}") then
+            local tok = self:peek()
+            self:record_error_msg(`[line {tok.line}] unexpected '{tok.value}' outside block`)
+            self.pos += 1
+            continue
+        end
+
+        local stmt_start = self.pos
+        local depth = self.depth
+        self.top_level_stmt = true
+        local ok, stmt = self:try(self.parse_statement, self)
+        if ok then
+            table.insert(program, stmt)
+            self:consume_semicolon_if_any()
+        else
+            self.depth = depth
+            self:record_error_msg(stmt)
+            self:synchronize_from(stmt_start, {})
+        end
+    end
+    self.recovering = prev_recovering
+    local errors = self.errors
+    self.errors = {}
+    return program, take_span_pool(self), self:take_attribute_pool(), errors
+end
+
+-- Raises a parse error on failure, like the functions it calls.
+function ParserMethods:parse_statement()
+    local stmt = StmtP.parse_statement(self)
+    self.statements_count += 1
+    return stmt
+end
+
+-- Raises a parse error on failure.
+function ParserMethods:parse_expr()
+    return ExprP.parse_precedence(self, 0)
+end
+
+-- Raises a parse error on failure.
+function ParserMethods:parse_type_expr()
+    return Types.parse_type_expr(self)
+end
+
+-- For `parser/expr`, which cannot require `parser/stmt`.
+function ParserMethods:parse_block_until(end_kw: string): {any}
+    return StmtP.parse_block_until_any(self, { end_kw })
+end
+
+function ParserMethods:parse_param_list(): {any}
+    return StmtP.parse_param_list(self)
+end
+
+-- A new parser over `source`, for the expressions in interpolated strings.
+function ParserMethods:spawn(source: string): Parser
+    return P.new(source)
+end
+
+-- Tokens --------------------------------------------------------------------------
+
+function ParserMethods:peek()
+    return self.tokens[self.pos] ?? self.tokens[#self.tokens]
+end
+
+function ParserMethods:is_eof(): boolean
+    return self:peek().kind == "eof"
+end
+
+function ParserMethods:advance_token()
+    local token = self:peek()
+    self.pos += 1
+    return token
+end
+
+function ParserMethods:consume_semicolon_if_any()
+    while self:match_symbol(";") do end
+end
+
+function ParserMethods:check_symbol(value: string): boolean
+    local tok = self:peek()
+    return tok.kind == "symbol" and tok.value == value
+end
+
+function ParserMethods:match_symbol(value: string): boolean
+    if self:check_symbol(value) then
+        self.pos += 1
+        return true
+    end
+    return false
+end
+
+function ParserMethods:expect_symbol(value: string)
+    if not self:match_symbol(value) then
+        local tok = self:peek()
+        self:fail(`[line {tok.line}] expected symbol {debug_str(value)}, got {debug_str(tok.value)}`)
+    end
+end
+
+function ParserMethods:check_keyword(value: string): boolean
+    local tok = self:peek()
+    return tok.kind == "keyword" and tok.value == value
+end
+
+function ParserMethods:match_keyword(value: string): boolean
+    if self:check_keyword(value) then
+        self.pos += 1
+        return true
+    end
+    return false
+end
+
+function ParserMethods:expect_keyword(value: string)
+    if not self:match_keyword(value) then
+        local tok = self:peek()
+        self:fail(`[line {tok.line}] expected keyword {debug_str(value)}, got {debug_str(tok.value)}`)
+    end
+end
+
+-- A keyword or a name: `enum`, `match`, `case` and `default` are names
+-- to the tokenizer.
+function ParserMethods:check_word(value: string): boolean
+    local tok = self:peek()
+    return (tok.kind == "keyword" or tok.kind == "name") and tok.value == value
+end
+
+function ParserMethods:match_word(value: string): boolean
+    if self:check_word(value) then
+        self.pos += 1
+        return true
+    end
+    return false
+end
+
+function ParserMethods:expect_word(value: string)
+    if not self:match_word(value) then
+        self:fail(`[line {self:peek().line}] expected '{value}', got {debug_str(self:peek().value)}`)
+    end
+end
+
+function ParserMethods:expect_name(): string
+    local token = self:peek()
+    if token.kind == "name" or token.kind == "keyword" then
+        self.pos += 1
+        return token.value
+    end
+    self:fail(`[line {token.line}] expected name, got {debug_str(token.value)}`)
+end
+
+return P

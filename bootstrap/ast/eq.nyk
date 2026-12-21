@@ -1,0 +1,50 @@
+-- Structural equality of syntax trees, as Rust's `PartialEq` on the AST
+-- defines it: node ids are ignored, and so is a type alias's `name_span`.
+-- Floats are compared by their bits, so `NaN` equals itself and `0.0` does
+-- not equal `-0.0`.
+
+local IGNORED = { id = true, name_span = true }
+
+local function same_float(a: float, b: float): boolean
+    if a != a then return b != b end
+    if a != b then return false end
+    if a == 0 then return 1 / a == 1 / b end
+    return true
+end
+
+local EqM = {}
+
+function EqM.equal(a, b): boolean
+    if rawequal(a, b) then return true end
+    if type(a) != "table" or type(b) != "table" then
+        return a == b
+    end
+    if a.__enum != nil then
+        -- A node: its named fields hold everything; the positional copies
+        -- would carry the id along.
+        if a.__enum != b.__enum or a.__variant != b.__variant then return false end
+        if a.__enum == "Literal" and a.__variant == "Float" then
+            return same_float(a.value, b.value)
+        end
+        for key, value in pairs(a) do
+            if type(key) == "string" and not IGNORED[key] and not EqM.equal(value, b[key]) then
+                return false
+            end
+        end
+        for key, value in pairs(b) do
+            if type(key) == "string" and not IGNORED[key] and a[key] == nil and value != nil then
+                return false
+            end
+        end
+        return true
+    end
+    for key, value in pairs(a) do
+        if not EqM.equal(value, b[key]) then return false end
+    end
+    for key, _ in pairs(b) do
+        if a[key] == nil then return false end
+    end
+    return true
+end
+
+return EqM

@@ -1,0 +1,348 @@
+-- Inlines small straight-line leaf functions into their callers, ported
+-- from `src/compiler/ir/opt/inline.rs` and `src/compiler/cost_model.rs`.
+
+local InstM = require("compiler/ir/inst")
+
+local is_debug_marker = InstM.is_debug_marker
+local for_each_def = InstM.for_each_def
+local for_each_use = InstM.for_each_use
+
+local InlineM = {}
+
+local MAX_INLINE_INSTRUCTIONS = 32
+local MAX_INLINE_COST = 45
+
+local INST_COST = {
+    Move = 1,
+    BinOp = 2,
+    UnOp = 2,
+    LoadConst = 1,
+    LoadNil = 1,
+    NewTable = 12,
+    GetTable = 4,
+    SetTable = 4,
+    GetImport = 4,
+    GetGlobal = 4,
+    SetGlobal = 4,
+}
+
+local function inst_cost(inst): int
+    local c = INST_COST[inst.op]
+    if c != nil then return c end
+    if is_debug_marker(inst) then return 0 end
+    return 2
+end
+
+local function should_inline(func): boolean
+    if func.is_vararg or #func.protos > 0 then return false end
+    local size = 0
+    local cost = 0
+    for _, inst in ipairs(func.instructions) do
+        if not is_debug_marker(inst) then size += 1 end
+        cost += inst_cost(inst)
+    end
+    if size > MAX_INLINE_INSTRUCTIONS then return false end
+    return cost <= MAX_INLINE_COST
+end
+
+local INLINABLE = {
+    Move = true,
+    BinOp = true,
+    UnOp = true,
+    LoadConst = true,
+    LoadNil = true,
+    NewTable = true,
+    GetTable = true,
+    GetImport = true,
+    SetTable = true,
+    GetGlobal = true,
+    SetGlobal = true,
+    AppendArray = true,
+    GetUpval = true,
+    SetUpval = true,
+    Label = true,
+    Jump = true,
+    JumpIfFalse = true,
+    Return = true,
+}
+
+local function is_candidate(func): boolean
+    local body = {}
+    for _, inst in ipairs(func.instructions) do
+        if not is_debug_marker(inst) then table.insert(body, inst) end
+    end
+    if #body > MAX_INLINE_INSTRUCTIONS then return false end
+    if not should_inline(func) then return false end
+    for _, uv in ipairs(func.upvalue_vars) do
+        if uv.k != "ParentLocal" then return false end
+    end
+    local has_return = false
+    local has_branches = false
+    local label_at = {}
+    for idx, inst in ipairs(body) do
+        if not INLINABLE[inst.op] then return false end
+        if inst.op == "Return" then has_return = true end
+        if inst.op == "Jump" or inst.op == "JumpIfFalse" or inst.op == "Label" then has_branches = true end
+        if inst.op == "Label" then label_at[inst.label] = idx end
+    end
+    if not has_return then return false end
+    for idx, inst in ipairs(body) do
+        local target = InstM.jump_target(inst)
+        if target != nil then
+            local at = label_at[target]
+            if at == nil or at <= idx then return false end
+        end
+    end
+    if has_branches then
+        local counts = {}
+        for i = 0, func.num_params - 1 do
+            counts[i] = 1
+        end
+        for _, inst in ipairs(body) do
+            for_each_def(inst, function(d) counts[d] = (counts[d] ?? 0) + 1 end)
+        end
+        for _, c in pairs(counts) do
+            if c > 1 then return false end
+        end
+    end
+    return true
+end
+
+local function resolve_callee(var: int, maps): int?
+    local visited = {}
+    while true do
+        local idx = maps.closure[var]
+        if idx != nil then return idx end
+        if visited[var] then return nil end
+        visited[var] = true
+        local single = (maps.def_count[var] ?? 0) == 1
+        if single and maps.move_alias[var] != nil then
+            var = maps.move_alias[var]
+        elseif single and maps.getglobal[var] != nil then
+            local srcs = maps.setglobal[maps.getglobal[var]]
+            if srcs != nil and #srcs == 1 then
+                var = srcs[1]
+            else
+                return nil
+            end
+        else
+            return nil
+        end
+    end
+end
+
+-- Counters shared by every splice into one function.
+local Ids = {}
+Ids.__index = Ids
+
+function Ids:fresh_var(): int
+    self.var += 1
+    return self.var
+end
+
+function Ids:fresh_label(): int
+    self.label += 1
+    return self.label
+end
+
+local function remap(inst, var_map, ids): boolean
+    local function use(field: string): boolean
+        local m = var_map[inst[field]]
+        if m == nil then return false end
+        inst[field] = m
+        return true
+    end
+    local function def()
+        local fresh = ids:fresh_var()
+        var_map[inst.dst] = fresh
+        inst.dst = fresh
+    end
+    local op = inst.op
+    if op == "Move" or op == "UnOp" then
+        if not use("src") then return false end
+        def()
+    elseif op == "BinOp" then
+        if not use("lhs") or not use("rhs") then return false end
+        def()
+    elseif op == "LoadConst" or op == "LoadNil" or op == "NewTable" or op == "GetGlobal" then
+        def()
+    elseif op == "GetTable" then
+        if not use("table") or not use("key") then return false end
+        def()
+    elseif op == "SetTable" then
+        if not use("table") or not use("key") or not use("val") then return false end
+    elseif op == "SetGlobal" then
+        if not use("src") then return false end
+    elseif op == "AppendArray" then
+        if not use("table") or not use("src") then return false end
+    else
+        return false
+    end
+    return true
+end
+
+-- Appends the body of `target` to `out` in place of a call, or leaves
+-- `out` as it was and returns false when some instruction cannot move.
+local function splice_call(out: {any}, target, out_dst: int, args: {int}, ids): boolean
+    local checkpoint = #out
+    local function fail(): boolean
+        while #out > checkpoint do
+            table.remove(out)
+        end
+        return false
+    end
+    local exit_label = ids:fresh_label()
+    local label_map = {}
+    for _, inst in ipairs(target.instructions) do
+        if inst.op == "Label" then label_map[inst.label] = ids:fresh_label() end
+    end
+    local var_map = {}
+    for i, a in ipairs(args) do
+        var_map[i - 1] = a
+    end
+    for _, body in ipairs(target.instructions) do
+        if not is_debug_marker(body) then
+            local op = body.op
+            if op == "Return" then
+                local ret = body.vars[1]
+                if ret != nil then
+                    local resolved = var_map[ret]
+                    if resolved == nil then return fail() end
+                    table.insert(out, { op = "Move", dst = out_dst, src = resolved })
+                else
+                    table.insert(out, { op = "LoadNil", dst = out_dst })
+                end
+                table.insert(out, { op = "Jump", label = exit_label })
+            elseif op == "Label" then
+                table.insert(out, { op = "Label", label = label_map[body.label] ?? body.label })
+            elseif op == "Jump" then
+                local mapped = label_map[body.label]
+                if mapped == nil then return fail() end
+                table.insert(out, { op = "Jump", label = mapped })
+            elseif op == "JumpIfFalse" then
+                local c = var_map[body.cond]
+                if c == nil then return fail() end
+                local mapped = label_map[body.target]
+                if mapped == nil then return fail() end
+                table.insert(out, { op = "JumpIfFalse", cond = c, target = mapped })
+            elseif op == "GetUpval" then
+                local uv = target.upvalue_vars[body.index + 1]
+                if uv == nil or uv.k != "ParentLocal" then return fail() end
+                local fresh = ids:fresh_var()
+                var_map[body.dst] = fresh
+                table.insert(out, { op = "Move", dst = fresh, src = uv.var })
+            elseif op == "SetUpval" then
+                local uv = target.upvalue_vars[body.index + 1]
+                if uv == nil or uv.k != "ParentLocal" then return fail() end
+                local s = var_map[body.src]
+                if s == nil then return fail() end
+                table.insert(out, { op = "Move", dst = uv.var, src = s })
+            else
+                local cloned = InstM.clone(body)
+                if not remap(cloned, var_map, ids) then return fail() end
+                table.insert(out, cloned)
+            end
+        end
+    end
+    table.insert(out, { op = "Label", label = exit_label })
+    return true
+end
+
+local function inline_in_func(func, candidates): boolean
+    local maps = { def_count = {}, move_alias = {}, closure = {}, getglobal = {}, setglobal = {} }
+    local ids = setmetatable({ var = 0, label = 0 }, Ids)
+    for _, inst in ipairs(func.instructions) do
+        for_each_def(inst, function(d)
+            maps.def_count[d] = (maps.def_count[d] ?? 0) + 1
+            if d > ids.var then ids.var = d end
+        end)
+        for_each_use(inst, function(u)
+            if u > ids.var then ids.var = u end
+        end)
+        local t = InstM.jump_target(inst)
+        if t != nil and t > ids.label then ids.label = t end
+        local op = inst.op
+        if op == "Closure" then
+            maps.closure[inst.dst] = inst.proto_idx
+        elseif op == "Move" then
+            maps.move_alias[inst.dst] = inst.src
+        elseif op == "GetGlobal" then
+            maps.getglobal[inst.dst] = inst.name
+        elseif op == "SetGlobal" then
+            local list = maps.setglobal[inst.name]
+            if list == nil then
+                list = {}
+                maps.setglobal[inst.name] = list
+            end
+            table.insert(list, inst.src)
+        elseif op == "Label" then
+            if inst.label > ids.label then ids.label = inst.label end
+        end
+    end
+    local changed = false
+    local out = {}
+    for _, inst in ipairs(func.instructions) do
+        local done = false
+        if inst.op == "Call" and #inst.dsts == 1 and inst.retc == 1 then
+            local idx = resolve_callee(inst.callee, maps)
+            local target = idx != nil and candidates[idx] or nil
+            if target != nil and target.num_params == #inst.args then
+                local args = {}
+                for i, a in ipairs(inst.args) do
+                    args[i] = a
+                end
+                done = splice_call(out, target, inst.dsts[1], args, ids)
+            end
+        end
+        if done then
+            changed = true
+        else
+            table.insert(out, inst)
+        end
+    end
+    func.instructions = out
+    return changed
+end
+
+local function inline_tree(func): boolean
+    if #func.protos == 0 then return false end
+    local changed = false
+    for _, proto in ipairs(func.protos) do
+        if inline_tree(proto) then changed = true end
+    end
+    local has_call = false
+    for _, inst in ipairs(func.instructions) do
+        if inst.op == "Call" then
+            has_call = true
+            break
+        end
+    end
+    if not has_call then return changed end
+    -- Rust clones the candidates; splicing only reads them, so they are
+    -- shared here.
+    local candidates = {}
+    local any = false
+    for i, proto in ipairs(func.protos) do
+        if not proto.is_vararg and is_candidate(proto) then
+            candidates[i - 1] = proto
+            any = true
+        end
+    end
+    if any and inline_in_func(func, candidates) then changed = true end
+    return changed
+end
+
+-- Inlines into the whole module, at most two rounds.
+function InlineM.inline_functions(module): boolean
+    local any = false
+    for _ = 1, 2 do
+        if inline_tree(module.main) then
+            any = true
+        else
+            break
+        end
+    end
+    return any
+end
+
+return InlineM

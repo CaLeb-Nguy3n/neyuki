@@ -1,0 +1,35 @@
+-- Declarations: functions, locals and type aliases.
+
+enum Decl
+    Local(name, is_const, ty, initializer, span),
+    Function(name, is_const, params, return_type, body, span),
+end
+
+-- A type a file exports with `export type`, for tooling that resolves
+-- qualified names such as `m.Foo`. The compiler never reads other files.
+-- `ty` is the aliased type as written and `span` is where the name is.
+export type ExportedType = {
+    name: string,
+    ty: string,
+    span: Span,
+}
+
+local DeclM = { Decl = Decl }
+
+function DeclM.span(decl)
+    return decl.span
+end
+
+-- The `export type` declarations of a program. They are only allowed at
+-- the top level, so nested statements are not searched.
+function DeclM.exported_types(stmts: {any}): {ExportedType}
+    local out = {}
+    for _, stmt in ipairs(stmts) do
+        if stmt.__variant == "TypeAlias" and stmt.exported then
+            table.insert(out, { name = stmt.name, ty = stmt.ty, span = stmt.name_span })
+        end
+    end
+    return out
+end
+
+return DeclM

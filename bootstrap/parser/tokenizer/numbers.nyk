@@ -1,0 +1,125 @@
+-- Number literals.
+
+local _Scanner = require("parser/tokenizer/scanner")
+
+-- The Rust enums become strings.
+export type NumberFormat = "decimal" | "hexadecimal" | "binary"
+export type NumberType = "integer" | "float"
+
+export type NumberResult = {
+    raw: string,
+    format: string, -- a NumberFormat
+    num_type: string, -- a NumberType
+}
+
+local byte = string.byte
+
+local function is_digit(ch: string?): boolean
+    if ch == nil or #ch != 1 then return false end
+    local b = byte(ch)
+    return b >= 48 and b <= 57
+end
+
+local function is_hex_digit(ch: string): boolean
+    if #ch != 1 then return false end
+    local b = byte(ch)
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+end
+
+local NumberEngine = {}
+
+function NumberEngine.is_number_start(scanner: _Scanner.Scanner): boolean
+    local ch = scanner:peek()
+    return is_digit(ch) or (ch == "." and is_digit(scanner:peek_next()))
+end
+
+function NumberEngine.scan_number(scanner: _Scanner.Scanner): NumberResult
+    local start = scanner:pos()
+    local is_float = false
+
+    -- Hex prefix 0x / 0X
+    local next_ch = scanner:peek_next()
+    if scanner:peek() == "0" and (next_ch == "x" or next_ch == "X") then
+        scanner:advance()
+        scanner:advance()
+        while not scanner:is_at_end() and (is_hex_digit(scanner:peek()) or scanner:peek() == "_") do
+            scanner:advance()
+        end
+        if scanner:peek() == "." and scanner:peek_next() != "." then
+            is_float = true
+            scanner:advance()
+            while not scanner:is_at_end() and (is_hex_digit(scanner:peek()) or scanner:peek() == "_") do
+                scanner:advance()
+            end
+        end
+        local p = scanner:peek()
+        if p == "p" or p == "P" then
+            is_float = true
+            scanner:advance()
+            local sign = scanner:peek()
+            if sign == "+" or sign == "-" then
+                scanner:advance()
+            end
+            while not scanner:is_at_end() and is_digit(scanner:peek()) do
+                scanner:advance()
+            end
+        end
+        return {
+            raw = scanner:slice_from(start),
+            format = "hexadecimal",
+            num_type = is_float and "float" or "integer",
+        }
+    end
+
+    -- Binary prefix 0b / 0B
+    if scanner:peek() == "0" and (next_ch == "b" or next_ch == "B") then
+        scanner:advance()
+        scanner:advance()
+        while not scanner:is_at_end() do
+            local c = scanner:peek()
+            if c != "0" and c != "1" and c != "_" then break end
+            scanner:advance()
+        end
+        return {
+            raw = scanner:slice_from(start),
+            format = "binary",
+            num_type = "integer",
+        }
+    end
+
+    -- Decimal digits
+    while not scanner:is_at_end() and (is_digit(scanner:peek()) or scanner:peek() == "_") do
+        scanner:advance()
+    end
+
+    -- Fractional part
+    if scanner:peek() == "." and scanner:peek_next() != "." then
+        is_float = true
+        scanner:advance()
+        while not scanner:is_at_end() and (is_digit(scanner:peek()) or scanner:peek() == "_") do
+            scanner:advance()
+        end
+    end
+
+    -- Exponent part
+    local e = scanner:peek()
+    if e == "e" or e == "E" then
+        is_float = true
+        scanner:advance()
+        local sign = scanner:peek()
+        if sign == "+" or sign == "-" then
+            scanner:advance()
+        end
+        while not scanner:is_at_end() and is_digit(scanner:peek()) do
+            scanner:advance()
+        end
+    end
+
+    return {
+        raw = scanner:slice_from(start),
+        format = "decimal",
+        num_type = is_float and "float" or "integer",
+    }
+end
+
+return NumberEngine

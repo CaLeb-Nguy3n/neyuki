@@ -1,0 +1,955 @@
+-- THIR to MIR: a control-flow graph of basic blocks over numbered locals,
+-- ported from `src/compiler/mir/lower.rs`. See `mir/mod.nyk` for the shape
+-- of the nodes.
+--
+-- Locals and blocks are numbered from 0, as in Rust. `locals` and `blocks`
+-- are arrays, so local `n` is `locals[n + 1]`. Name resolution uses MIR's
+-- own scopes; from THIR it only takes `is_module_import`.
+
+local Mir = require("compiler/mir/mod")
+
+local NIL = Mir.NIL
+local copy, const = Mir.copy, Mir.const
+local place_of = Mir.place
+
+local LowerM = {}
+
+local Builder = {}
+Builder.__index = Builder
+
+local function new_builder(keep_locals: boolean)
+    return setmetatable({
+        keep_locals = keep_locals,
+        current_line = 0,
+        locals = {},
+        blocks = { { id = 0, statements = {}, terminator = Mir.UNREACHABLE } },
+        current_bb = 0,
+        scopes = { {} },
+        scope_locals = { {} },
+        parent_scopes = {},
+        upvalues = {},
+        loops = {},
+        named_labels = {},
+        functions = {},
+    }, Builder)
+end
+
+function Builder:alloc_local(kind: string, name: string?): int
+    local id = #self.locals
+    table.insert(self.locals, { id = id, name = name, kind = kind })
+    return id
+end
+
+function Builder:alloc_temp(): int
+    return self:alloc_local("Temp", nil)
+end
+
+function Builder:alloc_bb(): int
+    local id = #self.blocks
+    table.insert(self.blocks, { id = id, statements = {}, terminator = Mir.UNREACHABLE })
+    return id
+end
+
+function Builder:block(): any
+    return self.blocks[self.current_bb + 1]
+end
+
+function Builder:switch_to_bb(bb: int)
+    self.current_bb = bb
+end
+
+function Builder:set_term(term)
+    self:block().terminator = term
+end
+
+function Builder:is_open(): boolean
+    return self:block().terminator.k == "Unreachable"
+end
+
+function Builder:finish_and_switch(term, next: int)
+    self:set_term(term)
+    self:switch_to_bb(next)
+end
+
+function Builder:push_stmt(stmt)
+    stmt.line = self.current_line
+    table.insert(self:block().statements, stmt)
+end
+
+function Builder:emit_assign(dst: int, rvalue)
+    self:push_stmt({ k = "Assign", place = place_of(dst), rv = rvalue })
+end
+
+function Builder:emit_use(dst: int, operand)
+    self:emit_assign(dst, { k = "Use", op = operand })
+end
+
+function Builder:enter_scope()
+    table.insert(self.scopes, {})
+    table.insert(self.scope_locals, {})
+end
+
+function Builder:exit_scope()
+    table.remove(self.scopes)
+    local locals = table.remove(self.scope_locals) ?? {}
+    if #locals > 0 and self:is_open() then
+        self:push_stmt({ k = "DebugScopeEnd", locals = locals, keep_alive = self.keep_locals })
+    end
+end
+
+function Builder:bind_local(name: string, l: int)
+    local scope = self.scopes[#self.scopes]
+    if scope != nil then scope[name] = l end
+    local vars = self.scope_locals[#self.scope_locals]
+    if vars != nil then table.insert(vars, l) end
+    self:push_stmt({ k = "DebugLocal", name = name, ["local"] = l })
+end
+
+function Builder:resolve_local(name: string): int?
+    for i = #self.scopes, 1, -1 do
+        local l = self.scopes[i][name]
+        if l != nil then return l end
+    end
+    return nil
+end
+
+function Builder:capture(var: int, levels_up: int, name: string): int
+    for pos, u in ipairs(self.upvalues) do
+        if u.levels_up == levels_up and u.parent_local == var
+            and (levels_up == 0 or u.name == name) then
+            return pos - 1
+        end
+    end
+    local idx = #self.upvalues
+    table.insert(self.upvalues, {
+        in_stack = levels_up == 0,
+        index = 0,
+        levels_up = levels_up,
+        parent_local = var,
+        name = name,
+    })
+    return idx
+end
+
+function Builder:resolve_upvalue(name: string): int?
+    local num_parents = #self.parent_scopes
+    for p = num_parents, 1, -1 do
+        local scopes = self.parent_scopes[p]
+        for i = #scopes, 1, -1 do
+            local var = scopes[i][name]
+            if var != nil then
+                return self:capture(var, num_parents - p, name)
+            end
+        end
+    end
+    return nil
+end
+
+-- Returns the local, or else the upvalue index, naming `name`; neither for
+-- a global.
+function Builder:resolve_var(name: string): (int?, int?)
+    local l = self:resolve_local(name)
+    if l != nil then return l, nil end
+    return nil, self:resolve_upvalue(name)
+end
+
+function Builder:get_or_alloc_label(name: string): int
+    local bb = self.named_labels[name]
+    if bb == nil then
+        bb = self:alloc_bb()
+        self.named_labels[name] = bb
+    end
+    return bb
+end
+
+local MULTI = { Call = true, MethodCall = true, Vararg = true }
+
+local function is_multi_value(expr): boolean
+    return MULTI[expr.kind.tag] == true
+end
+
+local function last_spreads(args: {any}): boolean
+    return #args > 0 and is_multi_value(args[#args])
+end
+
+-- Looks up `object[method]` for a method call, returning the table local
+-- and the callee local.
+function Builder:method_callee(object, method: string): (int, int)
+    local tbl = self:lower_expr(object, nil)
+    local key = self:alloc_temp()
+    self:emit_use(key, const(Mir.str(method)))
+    local callee = self:alloc_temp()
+    self:emit_use(callee, copy(tbl, copy(key)))
+    return tbl, callee
+end
+
+function Builder:lower_spread_source(expr)
+    local k = expr.kind
+    if k.tag == "Call" then
+        local callee_op = copy(self:lower_expr(k.callee, nil))
+        local args = k.args
+        local spreads = last_spreads(args)
+        local fixed = spreads and #args - 1 or #args
+        local arg_ops = {}
+        for i = 1, fixed do
+            arg_ops[i] = copy(self:lower_expr(args[i], nil))
+        end
+        local trailing = nil
+        if spreads then trailing = self:lower_spread_source(args[#args]) end
+        return { k = "Call", callee = callee_op, args = arg_ops, trailing = trailing }
+    elseif k.tag == "MethodCall" then
+        local tbl, callee = self:method_callee(k.object, k.method)
+        local args = k.args
+        local spreads = last_spreads(args)
+        local fixed = spreads and #args - 1 or #args
+        local arg_ops = { copy(tbl) }
+        for i = 1, fixed do
+            table.insert(arg_ops, copy(self:lower_expr(args[i], nil)))
+        end
+        local trailing = nil
+        if spreads then trailing = self:lower_spread_source(args[#args]) end
+        return { k = "Call", callee = copy(callee), args = arg_ops, trailing = trailing }
+    end
+    return Mir.SPREAD_VARARG
+end
+
+function Builder:lower_call_results(expr, count: int): {int}?
+    local k = expr.kind
+    local callee_local, receiver, args
+    if k.tag == "Call" then
+        callee_local = self:lower_expr(k.callee, nil)
+        args = k.args
+    elseif k.tag == "MethodCall" then
+        receiver, callee_local = self:method_callee(k.object, k.method)
+        args = k.args
+    else
+        return nil
+    end
+    local spreads = last_spreads(args)
+    local fixed = spreads and #args - 1 or #args
+    local arg_ops = {}
+    if receiver != nil then table.insert(arg_ops, copy(receiver)) end
+    for i = 1, fixed do
+        table.insert(arg_ops, copy(self:lower_expr(args[i], nil)))
+    end
+    local dsts = {}
+    for i = 1, count do
+        dsts[i] = self:alloc_temp()
+    end
+    local next_bb = self:alloc_bb()
+    if spreads then
+        local trailing = self:lower_spread_source(args[#args])
+        self:finish_and_switch({
+            k = "SpreadCall",
+            dsts = dsts,
+            callee = copy(callee_local),
+            fixed_args = arg_ops,
+            trailing = trailing,
+            retc = count,
+            target = next_bb,
+        }, next_bb)
+    else
+        self:finish_and_switch({
+            k = "Call",
+            dsts = dsts,
+            callee = copy(callee_local),
+            args = arg_ops,
+            retc = count,
+            target = next_bb,
+        }, next_bb)
+    end
+    return dsts
+end
+
+-- A call or `...` cut or padded to exactly `count` values, or nil when
+-- `expr` yields a single value.
+function Builder:lower_multi_results(expr, count: int): {int}?
+    if expr.kind.tag == "Vararg" then
+        local dsts = {}
+        for i = 1, count do
+            dsts[i] = self:alloc_temp()
+        end
+        self:push_stmt({ k = "VarargMany", dsts = dsts })
+        return dsts
+    end
+    return self:lower_call_results(expr, count)
+end
+
+-- An expression list feeding `count` targets whose last expression fills
+-- the remaining targets. Nil when no expansion is needed.
+function Builder:lower_expanded_list(exprs: {any}, count: int): {int}?
+    local n = #exprs
+    if n == 0 then return nil end
+    local last = exprs[n]
+    if count <= n or not is_multi_value(last) then
+        return nil
+    end
+    local vals = {}
+    for i = 1, n - 1 do
+        vals[i] = self:lower_expr(exprs[i], nil)
+    end
+    local rest = self:lower_multi_results(last, count - (n - 1))
+    if rest == nil then return nil end
+    for _, v in ipairs(rest) do
+        table.insert(vals, v)
+    end
+    return vals
+end
+
+function Builder:captures_of(fn_idx: int): {any}
+    local child = self.functions[fn_idx + 1]
+    local out = {}
+    if child == nil then return out end
+    for i, u in ipairs(child.upvalues) do
+        if u.levels_up == 0 and u.parent_local != nil then
+            out[i] = u.parent_local
+        else
+            out[i] = false
+        end
+    end
+    return out
+end
+
+function Builder:collect_loop_closures(from_bb: int, from_stmt: int, first_local: int): {int}
+    local seen = {}
+    local vars = {}
+    for bb_idx = from_bb, #self.blocks - 1 do
+        local stmts = self.blocks[bb_idx + 1].statements
+        local start = bb_idx == from_bb and from_stmt or 0
+        for i = start + 1, #stmts do
+            local s = stmts[i]
+            if s.k == "Assign" and s.rv.k == "Closure" then
+                for _, cap in ipairs(s.rv.captures) do
+                    if cap != false and cap >= first_local and not seen[cap] then
+                        seen[cap] = true
+                        table.insert(vars, cap)
+                    end
+                end
+            end
+        end
+    end
+    table.sort(vars)
+    return vars
+end
+
+function Builder:insert_loop_close(at_bb: int, at_stmt: int, first_local: int)
+    local vars = self:collect_loop_closures(at_bb, at_stmt, first_local)
+    if #vars > 0 then
+        table.insert(self.blocks[at_bb + 1].statements, at_stmt + 1, {
+            line = self.current_line,
+            k = "CloseUpvals",
+            vars = vars,
+        })
+    end
+end
+
+-- Lowers `left op right` for `and`, `or` and `??` into branches.
+function Builder:lower_short_circuit(k, dst: int)
+    local op = k.op.__variant
+    local lv = self:lower_expr(k.left, dst)
+    if lv != dst then self:emit_use(dst, copy(lv)) end
+    local cond = dst
+    if op == "Coalesce" then
+        cond = self:alloc_temp()
+        self:emit_assign(cond, { k = "BinaryOp", op = "Eq", lhs = copy(dst), rhs = const(NIL) })
+    end
+    local rhs_bb = self:alloc_bb()
+    local join_bb = self:alloc_bb()
+    local true_bb, false_bb = rhs_bb, join_bb
+    if op == "Or" then true_bb, false_bb = join_bb, rhs_bb end
+    self:finish_and_switch({ k = "SwitchBool", cond = copy(cond), true_bb = true_bb, false_bb = false_bb }, rhs_bb)
+    local rv = self:lower_expr(k.right, dst)
+    if rv != dst then self:emit_use(dst, copy(rv)) end
+    self:finish_and_switch({ k = "Goto", target = join_bb }, join_bb)
+end
+
+function Builder:lower_call(k, dst: int)
+    local callee_local, args
+    local arg_ops = {}
+    if k.tag == "Call" then
+        callee_local = self:lower_expr(k.callee, nil)
+        args = k.args
+    else
+        local tbl
+        tbl, callee_local = self:method_callee(k.object, k.method)
+        args = k.args
+        table.insert(arg_ops, copy(tbl))
+    end
+    local next_bb = self:alloc_bb()
+    if last_spreads(args) then
+        for i = 1, #args - 1 do
+            table.insert(arg_ops, copy(self:lower_expr(args[i], nil)))
+        end
+        local trailing = self:lower_spread_source(args[#args])
+        self:finish_and_switch({
+            k = "SpreadCall",
+            dsts = { dst },
+            callee = copy(callee_local),
+            fixed_args = arg_ops,
+            trailing = trailing,
+            retc = 1,
+            target = next_bb,
+        }, next_bb)
+    else
+        for _, a in ipairs(args) do
+            table.insert(arg_ops, copy(self:lower_expr(a, nil)))
+        end
+        self:finish_and_switch({
+            k = "Call",
+            dsts = { dst },
+            callee = copy(callee_local),
+            args = arg_ops,
+            retc = 1,
+            target = next_bb,
+        }, next_bb)
+    end
+end
+
+function Builder:lower_table(entries: {any}, dst: int)
+    local array_cap, fields_cap = 0, 0
+    local has_computed = false
+    for _, e in ipairs(entries) do
+        if e.key == nil and e.computed == nil then
+            array_cap += 1
+        elseif e.key != nil then
+            fields_cap += 1
+        end
+        if e.computed != nil then has_computed = true end
+    end
+    self:emit_assign(dst, {
+        k = "NewTable",
+        array_cap = math.min(array_cap, 255),
+        fields_cap = math.min(fields_cap, 255),
+    })
+    local n = #entries
+    local trailing = nil
+    if n > 0 then
+        local last = entries[n]
+        if last.key == nil and last.computed == nil and is_multi_value(last.value) then
+            trailing = last.value
+        end
+    end
+    local fixed = trailing != nil and n - 1 or n
+    local position = 0
+    for i = 1, fixed do
+        local entry = entries[i]
+        if entry.computed != nil then
+            local key_local = self:lower_expr(entry.computed, nil)
+            local val_local = self:lower_expr(entry.value, nil)
+            self:push_stmt({ k = "Assign", place = place_of(dst, copy(key_local)), rv = { k = "Use", op = copy(val_local) } })
+        elseif entry.key != nil then
+            local key_local = self:alloc_temp()
+            self:emit_use(key_local, const(Mir.str(entry.key)))
+            local val_local = self:lower_expr(entry.value, nil)
+            self:push_stmt({ k = "Assign", place = place_of(dst, copy(key_local)), rv = { k = "Use", op = copy(val_local) } })
+        elseif has_computed then
+            position += 1
+            local key_local = self:alloc_temp()
+            self:emit_use(key_local, const(Mir.int(position)))
+            local val_local = self:lower_expr(entry.value, nil)
+            self:push_stmt({ k = "Assign", place = place_of(dst, copy(key_local)), rv = { k = "Use", op = copy(val_local) } })
+        else
+            local elem = self:lower_expr(entry.value, nil)
+            self:push_stmt({ k = "AppendArray", table = dst, value = copy(elem) })
+        end
+    end
+    if trailing != nil then
+        local source = self:lower_spread_source(trailing)
+        local next_bb = self:alloc_bb()
+        self:finish_and_switch({ k = "SpreadList", table = dst, source = source, target = next_bb }, next_bb)
+    end
+end
+
+function Builder:lower_expr(expr, target: int?): int
+    local k = expr.kind
+    local t = k.tag
+    -- Lowered as a single value, which keeps only the first result.
+    if t == "Paren" then
+        return self:lower_expr(k.expr, target)
+    end
+    local dst = target ?? self:alloc_temp()
+    if t == "Literal" then
+        self:emit_use(dst, const(Mir.from_literal(k.lit)))
+    elseif t == "Vararg" then
+        self:emit_assign(dst, Mir.RV_VARARG)
+    elseif t == "Variable" then
+        local l, up = self:resolve_var(k.name)
+        if l != nil then
+            self:emit_use(dst, copy(l))
+        elseif up != nil then
+            self:emit_assign(dst, { k = "Upvalue", index = up })
+        else
+            self:emit_assign(dst, { k = "Global", name = k.name })
+        end
+    elseif t == "Binary" then
+        local op = k.op.__variant
+        if op == "And" or op == "Or" or op == "Coalesce" then
+            self:lower_short_circuit(k, dst)
+        else
+            local l = self:lower_expr(k.left, nil)
+            local r = self:lower_expr(k.right, nil)
+            self:emit_assign(dst, { k = "BinaryOp", op = op, lhs = copy(l), rhs = copy(r) })
+        end
+    elseif t == "Unary" then
+        local s = self:lower_expr(k.expr, nil)
+        self:emit_assign(dst, { k = "UnaryOp", op = k.op.__variant, src = copy(s) })
+    elseif t == "Call" or t == "MethodCall" then
+        self:lower_call(k, dst)
+    elseif t == "Table" then
+        self:lower_table(k.entries, dst)
+    elseif t == "Index" then
+        local tbl = self:lower_expr(k.object, nil)
+        local idx = self:lower_expr(k.index, nil)
+        self:emit_use(dst, copy(tbl, copy(idx)))
+    elseif t == "Member" then
+        local object = k.object.kind
+        if k.is_module_import and object.tag == "Variable" then
+            local l, up = self:resolve_var(object.name)
+            if l == nil and up == nil then
+                self:emit_assign(dst, { k = "ModuleImport", module = object.name, field = k.field })
+                return dst
+            end
+        end
+        local tbl = self:lower_expr(k.object, nil)
+        local key = self:alloc_temp()
+        self:emit_use(key, const(Mir.str(k.field)))
+        self:emit_use(dst, copy(tbl, copy(key)))
+    else
+        -- Function
+        local fn_idx = self:lower_sub_function(nil, k.params, k.body)
+        self:emit_assign(dst, { k = "Closure", fn_idx = fn_idx, captures = self:captures_of(fn_idx) })
+    end
+    return dst
+end
+
+function Builder:lower_sub_function(name: string?, params: {any}, body: {any}): int
+    local is_vararg = false
+    local num_params = 0
+    for _, p in ipairs(params) do
+        if p.variadic then is_vararg = true else num_params += 1 end
+    end
+
+    local sub = new_builder(self.keep_locals)
+    sub.current_line = self.current_line
+    local parents = {}
+    for i, s in ipairs(self.parent_scopes) do
+        parents[i] = s
+    end
+    local own = {}
+    for i, s in ipairs(self.scopes) do
+        own[i] = s
+    end
+    table.insert(parents, own)
+    sub.parent_scopes = parents
+    sub:enter_scope()
+    for _, p in ipairs(params) do
+        if not p.variadic then
+            local lid = sub:alloc_local("Arg", p.name)
+            sub:bind_local(p.name, lid)
+        end
+    end
+    for _, s in ipairs(body) do
+        sub:lower_stmt(s)
+    end
+    sub:exit_scope()
+
+    -- Propagate captures from further out through this function.
+    for _, u in ipairs(sub.upvalues) do
+        if u.levels_up > 0 and u.parent_local != nil then
+            u.index = self:capture(u.parent_local, u.levels_up - 1, u.name)
+            u.in_stack = false
+            u.parent_local = nil
+        end
+    end
+
+    if sub:is_open() then
+        sub:set_term({ k = "Return", ops = { const(NIL) } })
+    end
+
+    local fn_idx = #self.functions
+    table.insert(self.functions, {
+        name = name,
+        params = params,
+        num_params = num_params,
+        is_vararg = is_vararg,
+        locals = sub.locals,
+        upvalues = sub.upvalues,
+        blocks = sub.blocks,
+        functions = sub.functions,
+    })
+    return fn_idx
+end
+
+function Builder:lower_assign(target, val: int)
+    local t = target.tag
+    if t == "Variable" then
+        local l, up = self:resolve_var(target.name)
+        if l != nil then
+            self:emit_use(l, copy(val))
+        elseif up != nil then
+            self:push_stmt({ k = "SetUpval", index = up, value = copy(val) })
+        else
+            self:push_stmt({ k = "SetGlobal", name = target.name, value = copy(val) })
+        end
+    elseif t == "Member" then
+        local tbl = self:lower_expr(target.object, nil)
+        local key = self:alloc_temp()
+        self:emit_use(key, const(Mir.str(target.field)))
+        self:push_stmt({ k = "Assign", place = place_of(tbl, copy(key)), rv = { k = "Use", op = copy(val) } })
+    else
+        local tbl = self:lower_expr(target.object, nil)
+        local idx = self:lower_expr(target.index, nil)
+        self:push_stmt({ k = "Assign", place = place_of(tbl, copy(idx)), rv = { k = "Use", op = copy(val) } })
+    end
+end
+
+function Builder:declare(name: string, l: int, is_global: boolean)
+    if is_global then
+        self:push_stmt({ k = "SetGlobal", name = name, value = copy(l) })
+    else
+        self:bind_local(name, l)
+    end
+end
+
+function Builder:lower_increment(target, amount: int)
+    local delta = const(Mir.int(amount))
+    local t = target.tag
+    if t == "Variable" then
+        local l, up = self:resolve_var(target.name)
+        local cur = self:alloc_temp()
+        if l != nil then
+            self:emit_use(cur, copy(l))
+        elseif up != nil then
+            self:emit_assign(cur, { k = "Upvalue", index = up })
+        else
+            self:emit_assign(cur, { k = "Global", name = target.name })
+        end
+        local res = self:alloc_temp()
+        self:emit_assign(res, { k = "BinaryOp", op = "Add", lhs = copy(cur), rhs = delta })
+        self:lower_assign(target, res)
+        return
+    end
+    local tbl = self:lower_expr(target.object, nil)
+    local key
+    if t == "Member" then
+        key = self:alloc_temp()
+        self:emit_use(key, const(Mir.str(target.field)))
+    else
+        key = self:lower_expr(target.index, nil)
+    end
+    local cur = self:alloc_temp()
+    self:emit_use(cur, copy(tbl, copy(key)))
+    local res = self:alloc_temp()
+    self:emit_assign(res, { k = "BinaryOp", op = "Add", lhs = copy(cur), rhs = delta })
+    self:push_stmt({ k = "Assign", place = place_of(tbl, copy(key)), rv = { k = "Use", op = copy(res) } })
+end
+
+function Builder:lower_body_in_scope(stmts: {any})
+    self:enter_scope()
+    for _, s in ipairs(stmts) do
+        self:lower_stmt(s)
+    end
+    self:exit_scope()
+end
+
+function Builder:goto_if_open(target: int)
+    if self:is_open() then
+        self:set_term({ k = "Goto", target = target })
+    end
+end
+
+function Builder:jump_away(target: int)
+    local dead = self:alloc_bb()
+    self:finish_and_switch({ k = "Goto", target = target }, dead)
+end
+
+function Builder:lower_stmt(stmt)
+    if stmt.line > 0 then
+        self.current_line = stmt.line
+    end
+    local k = stmt.kind
+    local t = k.tag
+    if t == "Local" then
+        local l = self:alloc_local("Var", k.name)
+        if k.initializer != nil then
+            self:lower_expr(k.initializer, l)
+        else
+            self:emit_use(l, const(NIL))
+        end
+        self:declare(k.name, l, k.is_global)
+    elseif t == "LocalMany" then
+        local vars = self:lower_expanded_list(k.initializers, #k.names)
+        if vars != nil then
+            for i, name in ipairs(k.names) do
+                local var = vars[i]
+                local decl = self.locals[var + 1]
+                decl.name = name
+                decl.kind = "Var"
+                self:declare(name, var, k.is_global)
+            end
+            return
+        end
+        for i, name in ipairs(k.names) do
+            local l = self:alloc_local("Var", name)
+            local init = k.initializers[i]
+            if init != nil then
+                self:lower_expr(init, l)
+            else
+                self:emit_use(l, const(NIL))
+            end
+            self:declare(name, l, k.is_global)
+        end
+    elseif t == "Assign" then
+        local v = self:lower_expr(k.value, nil)
+        self:lower_assign(k.target, v)
+    elseif t == "AssignMany" then
+        local vars = self:lower_expanded_list(k.values, #k.targets)
+        if vars != nil then
+            for i, target in ipairs(k.targets) do
+                self:lower_assign(target, vars[i])
+            end
+            return
+        end
+        local vals = {}
+        for i, e in ipairs(k.values) do
+            vals[i] = self:lower_expr(e, nil)
+        end
+        while #vals < #k.targets do
+            local nil_local = self:alloc_temp()
+            self:emit_use(nil_local, const(NIL))
+            table.insert(vals, nil_local)
+        end
+        for i, target in ipairs(k.targets) do
+            self:lower_assign(target, vals[i])
+        end
+    elseif t == "Increment" then
+        self:lower_increment(k.target, k.amount)
+    elseif t == "Function" then
+        local local_var = nil
+        if k.name != nil and not k.is_global then
+            local_var = self:resolve_local(k.name)
+            if local_var == nil then
+                local_var = self:alloc_local("Var", k.name)
+                self:bind_local(k.name, local_var)
+            end
+        end
+        local fn_idx = self:lower_sub_function(k.name, k.params, k.body)
+        local captures = self:captures_of(fn_idx)
+        local closure_local = self:alloc_temp()
+        self:emit_assign(closure_local, { k = "Closure", fn_idx = fn_idx, captures = captures })
+        if local_var != nil then
+            self:emit_use(local_var, copy(closure_local))
+        elseif k.name != nil then
+            self:push_stmt({ k = "SetGlobal", name = k.name, value = copy(closure_local) })
+        end
+    elseif t == "Block" then
+        self:lower_body_in_scope(k.body)
+    elseif t == "If" then
+        local cond_local = self:lower_expr(k.condition, nil)
+        local then_bb = self:alloc_bb()
+        local else_bb = self:alloc_bb()
+        local join_bb = self:alloc_bb()
+        self:finish_and_switch({ k = "SwitchBool", cond = copy(cond_local), true_bb = then_bb, false_bb = else_bb }, then_bb)
+        self:lower_body_in_scope(k.then_branch)
+        self:goto_if_open(join_bb)
+        self:switch_to_bb(else_bb)
+        if k.else_branch != nil then
+            self:lower_body_in_scope(k.else_branch)
+        end
+        self:goto_if_open(join_bb)
+        self:switch_to_bb(join_bb)
+    elseif t == "While" then
+        local head_bb = self:alloc_bb()
+        local body_bb = self:alloc_bb()
+        local exit_bb = self:alloc_bb()
+        self:finish_and_switch({ k = "Goto", target = head_bb }, head_bb)
+        local first_local = #self.locals
+        local head_stmt_idx = #self:block().statements
+        local head_bb_idx = self.current_bb
+        table.insert(self.loops, { break_bb = exit_bb, continue_bb = head_bb })
+        local cond_local = self:lower_expr(k.condition, nil)
+        self:finish_and_switch({ k = "SwitchBool", cond = copy(cond_local), true_bb = body_bb, false_bb = exit_bb }, body_bb)
+        self:lower_body_in_scope(k.body)
+        self:goto_if_open(head_bb)
+        self:insert_loop_close(head_bb_idx, head_stmt_idx, first_local)
+        table.remove(self.loops)
+        self:switch_to_bb(exit_bb)
+    elseif t == "Repeat" then
+        local start_bb = self:alloc_bb()
+        local cond_bb = self:alloc_bb()
+        local exit_bb = self:alloc_bb()
+        self:finish_and_switch({ k = "Goto", target = start_bb }, start_bb)
+        local first_local = #self.locals
+        local start_stmt_idx = #self:block().statements
+        local start_bb_idx = self.current_bb
+        table.insert(self.loops, { break_bb = exit_bb, continue_bb = cond_bb })
+        self:enter_scope()
+        for _, s in ipairs(k.body) do
+            self:lower_stmt(s)
+        end
+        self:goto_if_open(cond_bb)
+        self:switch_to_bb(cond_bb)
+        local cond_local = self:lower_expr(k.condition, nil)
+        self:insert_loop_close(start_bb_idx, start_stmt_idx, first_local)
+        self:exit_scope()
+        self:finish_and_switch({ k = "SwitchBool", cond = copy(cond_local), true_bb = exit_bb, false_bb = start_bb }, exit_bb)
+        table.remove(self.loops)
+    elseif t == "NumericFor" then
+        self:enter_scope()
+        local first_local = #self.locals
+        local base = self:alloc_temp()
+        self:lower_expr(k.start, base)
+        local limit = self:alloc_temp()
+        self:lower_expr(k["end"], limit)
+        local step = self:alloc_temp()
+        self:lower_expr(k.step, step)
+        local loop_var = self:alloc_local("Var", k.var)
+        self:bind_local(k.var, loop_var)
+        local body_bb = self:alloc_bb()
+        local test_bb = self:alloc_bb()
+        local exit_bb = self:alloc_bb()
+        table.insert(self.loops, { break_bb = exit_bb, continue_bb = test_bb })
+        self:finish_and_switch({
+            k = "ForPrep",
+            base = base,
+            limit = limit,
+            step = step,
+            loop_var = loop_var,
+            test_bb = test_bb,
+            body_bb = body_bb,
+        }, body_bb)
+        local body_bb_idx = self.current_bb
+        local body_stmt_idx = #self:block().statements
+        self:lower_body_in_scope(k.body)
+        self:goto_if_open(test_bb)
+        self:switch_to_bb(test_bb)
+        local vars = self:collect_loop_closures(body_bb_idx, body_stmt_idx, first_local)
+        if #vars > 0 then
+            self:push_stmt({ k = "CloseUpvals", vars = vars })
+        end
+        self:finish_and_switch({ k = "ForLoop", base = base, body_bb = body_bb, exit_bb = exit_bb }, exit_bb)
+        table.remove(self.loops)
+        self:exit_scope()
+    elseif t == "For" then
+        self:enter_scope()
+        local first_local = #self.locals
+        local base = self:alloc_temp()
+        local state = self:alloc_temp()
+        local ctrl = self:alloc_temp()
+        local source = k.source.kind
+        if source.tag == "Call" then
+            local callee_local = self:lower_expr(source.callee, base)
+            local arg_ops = {}
+            for i, a in ipairs(source.args) do
+                arg_ops[i] = copy(self:lower_expr(a, nil))
+            end
+            if callee_local != base then
+                self:emit_use(base, copy(callee_local))
+            end
+            local next_bb = self:alloc_bb()
+            self:finish_and_switch({
+                k = "Call",
+                dsts = { base, state, ctrl },
+                callee = copy(base),
+                args = arg_ops,
+                retc = 3,
+                target = next_bb,
+            }, next_bb)
+        else
+            self:lower_expr(k.source, base)
+            self:emit_use(state, const(NIL))
+            self:emit_use(ctrl, const(NIL))
+        end
+        local iter_vars = {}
+        for i, name in ipairs(k.vars) do
+            local iv = self:alloc_local("Var", name)
+            self:bind_local(name, iv)
+            iter_vars[i] = iv
+        end
+        local call_bb = self:alloc_bb()
+        local body_bb = self:alloc_bb()
+        local exit_bb = self:alloc_bb()
+        table.insert(self.loops, { break_bb = exit_bb, continue_bb = call_bb })
+        self:finish_and_switch({ k = "Goto", target = call_bb }, call_bb)
+        local call_bb_idx = self.current_bb
+        local call_stmt_idx = #self:block().statements
+        self:finish_and_switch({
+            k = "TForStep",
+            base = base,
+            state = state,
+            ctrl = ctrl,
+            vars = iter_vars,
+            body_bb = body_bb,
+            exit_bb = exit_bb,
+        }, body_bb)
+        self:lower_body_in_scope(k.body)
+        self:goto_if_open(call_bb)
+        self:insert_loop_close(call_bb_idx, call_stmt_idx, first_local)
+        table.remove(self.loops)
+        self:switch_to_bb(exit_bb)
+        self:exit_scope()
+    elseif t == "Break" then
+        local lp = self.loops[#self.loops]
+        if lp != nil then self:jump_away(lp.break_bb) end
+    elseif t == "Continue" then
+        local lp = self.loops[#self.loops]
+        if lp != nil then self:jump_away(lp.continue_bb) end
+    elseif t == "Return" then
+        local exprs = k.values
+        local n = #exprs
+        if n > 0 and is_multi_value(exprs[n]) then
+            local values = {}
+            for i = 1, n - 1 do
+                values[i] = copy(self:lower_expr(exprs[i], nil))
+            end
+            local source = self:lower_spread_source(exprs[n])
+            local dead = self:alloc_bb()
+            self:finish_and_switch({ k = "SpreadReturn", values = values, source = source }, dead)
+            return
+        end
+        local ops = {}
+        for i, e in ipairs(exprs) do
+            ops[i] = copy(self:lower_expr(e, nil))
+        end
+        local dead = self:alloc_bb()
+        self:finish_and_switch({ k = "Return", ops = ops }, dead)
+    elseif t == "Expr" then
+        self:lower_expr(k.expr, nil)
+    elseif t == "Goto" then
+        self:jump_away(self:get_or_alloc_label(k.label))
+    elseif t == "Label" then
+        local target = self:get_or_alloc_label(k.label)
+        self:goto_if_open(target)
+        self:switch_to_bb(target)
+    end
+end
+
+-- Lowers a module (from THIR) to a MIR program.
+function LowerM.lower_thir_to_mir(module, keep_locals: boolean)
+    local b = new_builder(keep_locals)
+    for _, stmt in ipairs(module.items) do
+        b:lower_stmt(stmt)
+    end
+    if b:is_open() then
+        local locals = b.scope_locals[1]
+        b.scope_locals[1] = {}
+        if #locals > 0 then
+            b:push_stmt({ k = "DebugScopeEnd", locals = locals, keep_alive = keep_locals })
+        end
+        b:set_term({ k = "Return", ops = { const(NIL) } })
+    end
+    return {
+        main = {
+            name = "main",
+            params = {},
+            num_params = 0,
+            is_vararg = false,
+            locals = b.locals,
+            upvalues = {},
+            blocks = b.blocks,
+            functions = b.functions,
+        },
+    }
+end
+
+return LowerM

@@ -1,0 +1,234 @@
+-- IR instructions, ported from `src/compiler/ir/inst.rs`.
+--
+-- An instruction is a table whose `op` names the Rust variant and whose
+-- other fields are the variant's, under the Rust names, except that a
+-- `BinOp`'s operator is `bop`, a `UnOp`'s is `uop`, `Return` holds `vars`,
+-- `Jump` and `Label` hold `label` and `Line` holds `line`. Variables and
+-- labels are integers; a closure capture that is `None` in Rust is `false`.
+--
+-- A spread source is `{ k = "Call", callee, args, trailing }` or
+-- `{ k = "Vararg" }`; a sink is `{ k = "Call", dsts, callee, fixed_args,
+-- retc }`, `{ k = "List", table }`, `{ k = "Return", values }` or
+-- `{ k = "Values", dsts }`.
+
+local InstM = {}
+
+local SINGLE_DEF = {
+    LoadConst = true,
+    LoadNil = true,
+    Move = true,
+    BinOp = true,
+    UnOp = true,
+    NewTable = true,
+    GetTable = true,
+    GetImport = true,
+    GetGlobal = true,
+    GetUpval = true,
+    Closure = true,
+    Vararg = true,
+    Phi = true,
+}
+
+-- The single variable an instruction defines (`def_var`).
+function InstM.def_var(inst): int?
+    if SINGLE_DEF[inst.op] then return inst.dst end
+    if inst.op == "Call" then return inst.dsts[1] end
+    return nil
+end
+
+function InstM.for_each_def(inst, f)
+    local op = inst.op
+    if op == "ForPrep" then
+        f(inst.base)
+        f(inst.limit)
+        f(inst.step)
+        f(inst.loop_var)
+    elseif op == "ForLoop" or op == "TForLoop" then
+        f(inst.base)
+    elseif op == "TForCall" then
+        f(inst.base)
+        f(inst.state)
+        f(inst.ctrl)
+        for _, v in ipairs(inst.vars) do
+            f(v)
+        end
+    elseif op == "Call" then
+        for _, d in ipairs(inst.dsts) do
+            f(d)
+        end
+    elseif op == "Spread" then
+        local sk = inst.sink.k
+        if sk == "Call" or sk == "Values" then
+            for _, d in ipairs(inst.sink.dsts) do
+                f(d)
+            end
+        end
+    elseif SINGLE_DEF[op] then
+        f(inst.dst)
+    end
+end
+
+function InstM.def_vars(inst): {int}
+    local out = {}
+    InstM.for_each_def(inst, function(v) table.insert(out, v) end)
+    return out
+end
+
+local function source_uses(src, f)
+    if src.k == "Call" then
+        f(src.callee)
+        for _, a in ipairs(src.args) do
+            f(a)
+        end
+        if src.trailing != nil then source_uses(src.trailing, f) end
+    end
+end
+
+function InstM.for_each_use(inst, f)
+    local op = inst.op
+    if op == "Move" or op == "UnOp" or op == "SetGlobal" or op == "SetUpval" then
+        f(inst.src)
+    elseif op == "AppendArray" then
+        f(inst.table)
+        f(inst.src)
+    elseif op == "BinOp" then
+        f(inst.lhs)
+        f(inst.rhs)
+    elseif op == "GetTable" then
+        f(inst.table)
+        f(inst.key)
+    elseif op == "SetTable" then
+        f(inst.table)
+        f(inst.key)
+        f(inst.val)
+    elseif op == "Call" then
+        f(inst.callee)
+        for _, a in ipairs(inst.args) do
+            f(a)
+        end
+    elseif op == "Return" then
+        for _, v in ipairs(inst.vars) do
+            f(v)
+        end
+    elseif op == "JumpIfFalse" then
+        f(inst.cond)
+    elseif op == "ForPrep" then
+        f(inst.base)
+        f(inst.limit)
+        f(inst.step)
+    elseif op == "ForLoop" or op == "TForLoop" then
+        f(inst.base)
+    elseif op == "TForCall" then
+        f(inst.base)
+        f(inst.state)
+        f(inst.ctrl)
+    elseif op == "Closure" then
+        for _, v in ipairs(inst.captures) do
+            if v != false then f(v) end
+        end
+    elseif op == "CloseUpvals" then
+        for _, v in ipairs(inst.vars) do
+            f(v)
+        end
+    elseif op == "Spread" then
+        source_uses(inst.source, f)
+        local sink = inst.sink
+        if sink.k == "Call" then
+            f(sink.callee)
+            for _, a in ipairs(sink.fixed_args) do
+                f(a)
+            end
+        elseif sink.k == "List" then
+            f(sink.table)
+        elseif sink.k == "Return" then
+            for _, v in ipairs(sink.values) do
+                f(v)
+            end
+        end
+    elseif op == "Phi" then
+        for _, pair in ipairs(inst.incoming) do
+            f(pair[2])
+        end
+    elseif op == "DebugScopeEnd" then
+        if inst.keep_alive then
+            for _, v in ipairs(inst.vars) do
+                f(v)
+            end
+        end
+    end
+end
+
+function InstM.uses_var(inst, var: int): boolean
+    local found = false
+    InstM.for_each_use(inst, function(u)
+        if u == var then found = true end
+    end)
+    return found
+end
+
+function InstM.is_debug_marker(inst): boolean
+    local op = inst.op
+    return op == "Line" or op == "DebugLocal" or op == "DebugScopeEnd"
+end
+
+local TERMINATORS = {
+    Return = true,
+    Jump = true,
+    JumpIfFalse = true,
+    ForPrep = true,
+    ForLoop = true,
+    TForLoop = true,
+}
+
+function InstM.is_terminator(inst): boolean
+    if TERMINATORS[inst.op] then return true end
+    return inst.op == "Spread" and inst.sink.k == "Return"
+end
+
+function InstM.jump_target(inst): int?
+    local op = inst.op
+    if op == "Jump" then return inst.label end
+    if op == "JumpIfFalse" then return inst.target end
+    if op == "ForPrep" or op == "ForLoop" or op == "TForLoop" then return inst.jump end
+    return nil
+end
+
+-- Points a jump at `to` when it targets `from`; true when it did.
+function InstM.retarget(inst, from: int, to: int): boolean
+    local op = inst.op
+    if op == "Jump" then
+        if inst.label == from then
+            inst.label = to
+            return true
+        end
+    elseif op == "JumpIfFalse" then
+        if inst.target == from then
+            inst.target = to
+            return true
+        end
+    elseif op == "ForPrep" or op == "ForLoop" or op == "TForLoop" then
+        if inst.jump == from then
+            inst.jump = to
+            return true
+        end
+    end
+    return false
+end
+
+local function clone_value(v)
+    if type(v) != "table" then return v end
+    -- Constants are never edited in place, so they stay shared.
+    if v.c != nil then return v end
+    local out = {}
+    for k, x in pairs(v) do
+        out[k] = clone_value(x)
+    end
+    return out
+end
+
+-- A deep copy (Rust's `clone`), so passes may edit one copy in place.
+function InstM.clone(inst)
+    return clone_value(inst)
+end
+
+return InstM

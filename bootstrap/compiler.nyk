@@ -1,0 +1,40 @@
+-- The self-hosted compiler's command line, the counterpart of
+-- `neyuki compile`:
+--
+--     neyuki compiler.nyk [-O0|-O1] <file> [out]
+--
+-- writes the bytecode for <file> to [out] (default: <file> with a `b`
+-- appended), byte for byte what the Rust compiler writes.
+
+local fs = require("@neyuki/fs")
+local CompilerM = require("compiler/mod")
+
+local USAGE = "usage: compiler [-O0|-O1] <file> [out]"
+
+local args = os.args()
+local opt_level = "O1"
+local first = 1
+if args[1] == "-O0" or args[1] == "-O1" then
+    opt_level = args[1]:sub(2)
+    first = 2
+end
+local path = args[first]
+if path == nil then
+    warn(USAGE)
+    os.exit(1)
+end
+local out_path = args[first + 1] ?? (path .. "b")
+
+local ok, source = pcall(fs.read, path)
+if not ok then
+    warn(`failed to read {path}: {source}`)
+    os.exit(1)
+end
+
+local bytecode, err = CompilerM.compile_to_bytecode(source, path, opt_level)
+if bytecode == nil then
+    warn(err)
+    os.exit(1)
+end
+fs.writeBuffer(out_path, bytecode)
+print(`compiled {path} -> {out_path} ({buffer.len(bytecode)} bytes)`)

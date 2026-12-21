@@ -1,0 +1,383 @@
+-- Dominators, liveness and linear-scan register allocation, ported from
+-- `src/compiler/ir/dom.rs`, `liveness.rs` and `regalloc.rs`.
+--
+-- Sets are tables mapping members to `true`.
+
+local InstM = require("compiler/ir/inst")
+local CfgM = require("compiler/ir/cfg")
+
+local for_each_use = InstM.for_each_use
+local for_each_def = InstM.for_each_def
+
+local AnalysisM = {}
+
+-- The variables nested functions capture (`opt::captured_vars`).
+function AnalysisM.captured_vars(cfg)
+    local captured = {}
+    for _, block in ipairs(cfg.blocks) do
+        for _, inst in ipairs(block.instructions) do
+            if inst.op == "Closure" then
+                for _, v in ipairs(inst.captures) do
+                    if v != false then captured[v] = true end
+                end
+            end
+        end
+    end
+    return captured
+end
+
+function AnalysisM.is_empty(set): boolean
+    return next(set) == nil
+end
+
+-- Dominators -------------------------------------------------------------------
+
+local function intersect(b1: int, b2: int, idom, index): int
+    local steps = 0
+    while b1 != b2 and steps < 1000 do
+        steps += 1
+        local idx1 = index[b1] ?? 0
+        local idx2 = index[b2] ?? 0
+        while idx1 > idx2 do
+            local p = idom[b1]
+            if p == nil or p == b1 then break end
+            b1 = p
+            idx1 = index[b1] ?? 0
+        end
+        while idx2 > idx1 do
+            local p = idom[b2]
+            if p == nil or p == b2 then break end
+            b2 = p
+            idx2 = index[b2] ?? 0
+        end
+    end
+    return b1
+end
+
+-- Immediate dominators, as a map from label to label.
+function AnalysisM.immediate_dominators(cfg)
+    local entry = cfg.entry_label
+    local idom = { [entry] = entry }
+    local index = {}
+    for i, b in ipairs(cfg.blocks) do
+        index[b.label] = i - 1
+    end
+    local changed = true
+    local iterations = 0
+    while changed and iterations < 1000 do
+        changed = false
+        iterations += 1
+        for _, block in ipairs(cfg.blocks) do
+            local b = block.label
+            if b != entry then
+                local new_idom = nil
+                for _, p in ipairs(block.predecessors) do
+                    if idom[p] != nil then
+                        new_idom = p
+                        break
+                    end
+                end
+                if new_idom != nil then
+                    for _, pred in ipairs(block.predecessors) do
+                        if pred != new_idom and idom[pred] != nil then
+                            new_idom = intersect(pred, new_idom, idom, index)
+                        end
+                    end
+                    if idom[b] != new_idom then
+                        idom[b] = new_idom
+                        changed = true
+                    end
+                end
+            end
+        end
+    end
+    return idom
+end
+
+function AnalysisM.dominates(idom, a: int, b: int): boolean
+    if a == b then return true end
+    local steps = 0
+    while true do
+        local parent = idom[b]
+        if parent == nil then break end
+        if parent == a then return true end
+        if parent == b then break end
+        b = parent
+        steps += 1
+        if steps > 1000 then break end
+    end
+    return false
+end
+
+-- Liveness ---------------------------------------------------------------------
+
+local function local_sets(block)
+    local use, def = {}, {}
+    for _, inst in ipairs(block.instructions) do
+        for_each_use(inst, function(u)
+            if not def[u] then use[u] = true end
+        end)
+        for_each_def(inst, function(d) def[d] = true end)
+    end
+    return use, def
+end
+
+local function set_equal(a, b): boolean
+    for k, _ in pairs(a) do
+        if not b[k] then return false end
+    end
+    for k, _ in pairs(b) do
+        if not a[k] then return false end
+    end
+    return true
+end
+
+local function postorder(cfg, index, succ_indices): {int}
+    local n = #cfg.blocks
+    local visited = {}
+    local post = {}
+    local seeds = {}
+    local entry_idx = index[cfg.entry_label]
+    if entry_idx != nil then table.insert(seeds, entry_idx) end
+    for i = 1, n do
+        table.insert(seeds, i)
+    end
+    for _, seed in ipairs(seeds) do
+        if not visited[seed] then
+            local stack = { { seed, false } }
+            while #stack > 0 do
+                local top = table.remove(stack)
+                local idx, expanded = top[1], top[2]
+                if expanded then
+                    table.insert(post, idx)
+                elseif not visited[idx] then
+                    visited[idx] = true
+                    table.insert(stack, { idx, true })
+                    for _, s in ipairs(succ_indices[idx]) do
+                        if not visited[s] then table.insert(stack, { s, false }) end
+                    end
+                end
+            end
+        end
+    end
+    return post
+end
+
+-- Liveness per block label: `{ use, def, live_in, live_out }`.
+function AnalysisM.liveness(cfg)
+    local result = {}
+    if CfgM.is_single_acyclic_block(cfg) then
+        local block = cfg.blocks[1]
+        local use, def = local_sets(block)
+        local live_in = {}
+        for k, _ in pairs(use) do
+            live_in[k] = true
+        end
+        result[block.label] = { use = use, def = def, live_in = live_in, live_out = {} }
+        return result
+    end
+    local index = {}
+    local infos = {}
+    for i, block in ipairs(cfg.blocks) do
+        index[block.label] = i
+        local use, def = local_sets(block)
+        infos[i] = { use = use, def = def, live_in = {}, live_out = {} }
+    end
+    local succ_indices = {}
+    for i, b in ipairs(cfg.blocks) do
+        local list = {}
+        for _, s in ipairs(b.successors) do
+            local si = index[s]
+            if si != nil then table.insert(list, si) end
+        end
+        succ_indices[i] = list
+    end
+    local order = postorder(cfg, index, succ_indices)
+    local changed = true
+    local iterations = 0
+    while changed and iterations < 1000 do
+        changed = false
+        iterations += 1
+        for _, idx in ipairs(order) do
+            local out = {}
+            for _, si in ipairs(succ_indices[idx]) do
+                for v, _ in pairs(infos[si].live_in) do
+                    out[v] = true
+                end
+            end
+            local b = infos[idx]
+            local live_in = {}
+            for v, _ in pairs(b.use) do
+                live_in[v] = true
+            end
+            for v, _ in pairs(out) do
+                if not b.def[v] then live_in[v] = true end
+            end
+            if not set_equal(b.live_out, out) then
+                b.live_out = out
+                changed = true
+            end
+            if not set_equal(b.live_in, live_in) then
+                b.live_in = live_in
+                changed = true
+            end
+        end
+    end
+    for i, block in ipairs(cfg.blocks) do
+        result[block.label] = infos[i]
+    end
+    return result
+end
+
+-- Live intervals as `{ var, start, end }` records, in no particular order.
+function AnalysisM.live_intervals(liveness, cfg): {any}
+    local starts, ends = {}, {}
+    local vars = {}
+    local function touch(v: int, pc: int)
+        if starts[v] == nil then
+            starts[v] = pc
+            ends[v] = pc
+            table.insert(vars, v)
+        elseif pc > ends[v] then
+            ends[v] = pc
+        end
+    end
+    local pc = 0
+    for _, block in ipairs(cfg.blocks) do
+        local info = liveness[block.label]
+        if info != nil then
+            for v, _ in pairs(info.live_in) do
+                touch(v, pc)
+            end
+        end
+        for _, inst in ipairs(block.instructions) do
+            for_each_use(inst, function(u) touch(u, pc) end)
+            for_each_def(inst, function(d) touch(d, pc) end)
+            pc += 1
+        end
+        if info != nil then
+            for v, _ in pairs(info.live_out) do
+                touch(v, pc)
+            end
+        end
+    end
+    local out = {}
+    for i, v in ipairs(vars) do
+        out[i] = { var = v, start = starts[v], ["end"] = ends[v] }
+    end
+    return out
+end
+
+-- Register allocation ----------------------------------------------------------
+
+local FOREVER = 1 << 62
+
+local function interval_less(a, b): boolean
+    if a.start != b.start then return a.start < b.start end
+    if a["end"] != b["end"] then return a["end"] < b["end"] end
+    return a.var < b.var
+end
+
+-- Maps variables to registers: `{ mapping, max_registers }`, or nil and an
+-- error when more than 255 registers are needed.
+function AnalysisM.allocate_registers(cfg, num_params: int)
+    local liveness = AnalysisM.liveness(cfg)
+    local intervals = AnalysisM.live_intervals(liveness, cfg)
+    local captured = AnalysisM.captured_vars(cfg)
+    if not AnalysisM.is_empty(captured) then
+        for _, iv in ipairs(intervals) do
+            if captured[iv.var] then iv["end"] = FOREVER end
+        end
+    end
+    local hints = {}
+    local function hint(a: int, b: int)
+        local list = hints[a]
+        if list == nil then
+            list = {}
+            hints[a] = list
+        end
+        table.insert(list, b)
+    end
+    for _, block in ipairs(cfg.blocks) do
+        for _, inst in ipairs(block.instructions) do
+            if inst.op == "Move" and inst.dst != inst.src then
+                hint(inst.dst, inst.src)
+                hint(inst.src, inst.dst)
+            elseif inst.op == "Phi" then
+                for _, pair in ipairs(inst.incoming) do
+                    if inst.dst != pair[2] then
+                        hint(inst.dst, pair[2])
+                        hint(pair[2], inst.dst)
+                    end
+                end
+            end
+        end
+    end
+    table.sort(intervals, interval_less)
+
+    local mapping = {}
+    for i = 0, num_params - 1 do
+        mapping[i] = i
+    end
+    local free = {}
+    for r = num_params, 254 do
+        free[r] = true
+    end
+    local function lowest_free()
+        for r = 0, 254 do
+            if free[r] then return r end
+        end
+        return nil
+    end
+    local active = {}
+    local max_reg = num_params
+    for _, iv in ipairs(intervals) do
+        if mapping[iv.var] == nil then
+            local kept = {}
+            for _, a in ipairs(active) do
+                if a[1] < iv.start then
+                    free[a[2]] = true
+                else
+                    table.insert(kept, a)
+                end
+            end
+            active = kept
+            local partners = hints[iv.var]
+            if partners != nil then
+                for _, partner in ipairs(partners) do
+                    for pos, a in ipairs(active) do
+                        if a[3] == partner and a[1] <= iv.start then
+                            table.remove(active, pos)
+                            free[a[2]] = true
+                            break
+                        end
+                    end
+                end
+            end
+            local chosen = nil
+            if partners != nil then
+                for _, partner in ipairs(partners) do
+                    local r = mapping[partner]
+                    if r != nil and free[r] then
+                        chosen = r
+                        break
+                    end
+                end
+            end
+            if chosen == nil then
+                chosen = lowest_free()
+                if chosen == nil then
+                    return nil, "register allocation failure: register limit (255) exceeded for variable IrVar("
+                    .. tostring(iv.var) .. ")"
+                end
+            end
+            free[chosen] = nil
+            mapping[iv.var] = chosen
+            table.insert(active, { iv["end"], chosen, iv.var })
+            if chosen + 1 > max_reg then max_reg = math.min(chosen + 1, 255) end
+        end
+    end
+    return { mapping = mapping, max_registers = max_reg }
+end
+
+return AnalysisM

@@ -1,0 +1,71 @@
+-- Mid-level IR: each function as a control-flow graph of basic blocks over
+-- numbered locals, ported from `src/compiler/mir/`.
+--
+-- A body is `{ name, params, num_params, is_vararg, locals, upvalues,
+-- blocks, functions }`. A block is `{ id, statements, terminator }`; its
+-- statements and terminator are tables whose `k` names the Rust variant.
+--
+-- A constant is `{ c = "Nil" | "Bool" | "Int" | "Float" | "String", v }`
+-- and is shared with the IR. A place is `{ l, index }`, a local with at
+-- most one index projection (the only kind the lowering builds). An
+-- operand is `{ k = "Copy", place }` or `{ k = "Const", c }`.
+
+local Mir = {}
+
+Mir.NIL = { c = "Nil" }
+Mir.TRUE = { c = "Bool", v = true }
+Mir.FALSE = { c = "Bool", v = false }
+
+function Mir.bool(b: boolean)
+    return b and Mir.TRUE or Mir.FALSE
+end
+
+function Mir.int(n: int)
+    return { c = "Int", v = n }
+end
+
+function Mir.float(f: float)
+    return { c = "Float", v = f }
+end
+
+function Mir.str(s: string)
+    return { c = "String", v = s }
+end
+
+-- The constant for a literal (`ast::Literal`).
+function Mir.from_literal(lit)
+    local v = lit.__variant
+    if v == "Nil" then return Mir.NIL end
+    if v == "Bool" then return Mir.bool(lit.value) end
+    return { c = v, v = lit.value }
+end
+
+function Mir.place(l: int, index)
+    return { l = l, index = index }
+end
+
+-- Reads local `l`, or `l[index]` when `index` is given.
+function Mir.copy(l: int, index)
+    return { k = "Copy", place = { l = l, index = index } }
+end
+
+function Mir.const(c)
+    return { k = "Const", c = c }
+end
+
+Mir.UNREACHABLE = { k = "Unreachable" }
+Mir.SPREAD_VARARG = { k = "Vararg" }
+Mir.RV_VARARG = { k = "Vararg" }
+
+-- Structural equality of constants (`MirConst`'s `PartialEq`); an integer
+-- never equals a float here.
+function Mir.const_eq(a, b): boolean
+    if a.c != b.c then return false end
+    if a.c == "Nil" then return true end
+    if a.c == "Float" then
+        return a.v == b.v
+    end
+    return a.v == b.v
+end
+
+return Mir

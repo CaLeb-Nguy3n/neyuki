@@ -1,0 +1,440 @@
+-- MIR passes run at `-O1`: constant and branch folding, removal of dead
+-- temporaries, collapsing of jump trampolines and pruning of unreachable
+-- blocks. Ported from `src/compiler/mir/opt.rs`.
+
+local IntM = require("compiler/int")
+local Mir = require("compiler/mir/mod")
+
+local MAX_INT_BITS = IntM.MAX_INT_BITS
+local bits = IntM.bits
+
+local OptM = {}
+
+local function const_truthy(c): boolean
+    return not (c.c == "Nil" or (c.c == "Bool" and c.v == false))
+end
+
+local function eval_unary(op: string, c)
+    if op == "Not" then return Mir.bool(not const_truthy(c)) end
+    if op == "Neg" then
+        if c.c == "Int" then return Mir.int(-c.v) end
+        if c.c == "Float" then return Mir.float(-c.v) end
+    elseif op == "Len" then
+        if c.c == "String" then return Mir.int(#c.v) end
+    elseif op == "BitNot" then
+        if c.c == "Int" then return Mir.int(~c.v) end
+    end
+    return nil
+end
+
+local function compare(op: string, a, b)
+    if op == "Eq" then return Mir.bool(a == b) end
+    if op == "Ne" then return Mir.bool(a != b) end
+    if op == "Lt" then return Mir.bool(a < b) end
+    if op == "Le" then return Mir.bool(a <= b) end
+    if op == "Gt" then return Mir.bool(a > b) end
+    if op == "Ge" then return Mir.bool(a >= b) end
+    return nil
+end
+
+local function int_fits(op: string, a: int, b: int): boolean
+    if op == "Add" or op == "Sub" then
+        return math.max(bits(a), bits(b)) < MAX_INT_BITS
+    elseif op == "Mul" then
+        return bits(a) + bits(b) <= MAX_INT_BITS
+    elseif op == "Pow" then
+        local exp = IntM.to_u64(b)
+        if exp == nil then return false end
+        return IntM.pow_result_bits(a, exp) <= MAX_INT_BITS
+    elseif op == "Shl" or op == "Shr" then
+        local widens = (op == "Shl") == (b >= 0)
+        if not widens or a == 0 then return true end
+        local mag = b < 0 and -b or b
+        local shift = IntM.to_u64(mag) ?? IntM.U64_MAX
+        return math.min(bits(a) + shift, IntM.U64_MAX) <= MAX_INT_BITS
+    end
+    return true
+end
+
+local function eval_binary(op: string, lhs, rhs)
+    local lc, rc = lhs.c, rhs.c
+    if lc != rc then return nil end
+    local a, b = lhs.v, rhs.v
+    if lc == "Int" then
+        if not int_fits(op, a, b) then return nil end
+        if op == "Add" then return Mir.int(a + b) end
+        if op == "Sub" then return Mir.int(a - b) end
+        if op == "Mul" then return Mir.int(a * b) end
+        if op == "IDiv" then
+            if b == 0 then return nil end
+            return Mir.int(a // b)
+        end
+        if op == "Mod" then
+            if b == 0 then return nil end
+            return Mir.int(a % b)
+        end
+        if op == "Div" then
+            if b == 0 then return nil end
+            return Mir.float(IntM.to_f64(a) / IntM.to_f64(b))
+        end
+        if op == "BitAnd" then return Mir.int(a & b) end
+        if op == "BitOr" then return Mir.int(a | b) end
+        if op == "BitXor" then return Mir.int(a ~ b) end
+        return compare(op, a, b)
+    elseif lc == "Float" then
+        if op == "Add" then return Mir.float(a + b) end
+        if op == "Sub" then return Mir.float(a - b) end
+        if op == "Mul" then return Mir.float(a * b) end
+        if op == "Div" then
+            if b == 0 then return nil end
+            return Mir.float(a / b)
+        end
+        return compare(op, a, b)
+    elseif lc == "String" then
+        if op == "Concat" then return Mir.str(a .. b) end
+        return compare(op, a, b)
+    elseif lc == "Bool" then
+        if op == "Eq" then return Mir.bool(a == b) end
+        if op == "Ne" then return Mir.bool(a != b) end
+        return nil
+    elseif lc == "Nil" then
+        if op == "Eq" then return Mir.TRUE end
+        if op == "Ne" then return Mir.FALSE end
+        return nil
+    end
+    return nil
+end
+
+local function successors(term): {int}
+    local k = term.k
+    if k == "Goto" then return { term.target } end
+    if k == "SwitchBool" then return { term.true_bb, term.false_bb } end
+    if k == "Call" or k == "SpreadCall" or k == "SpreadList" then return { term.target } end
+    if k == "ForPrep" then return { term.test_bb, term.body_bb } end
+    if k == "ForLoop" or k == "TForStep" then return { term.body_bb, term.exit_bb } end
+    return {}
+end
+
+local TARGET_FIELDS = {
+    Goto = { "target" },
+    SwitchBool = { "true_bb", "false_bb" },
+    Call = { "target" },
+    SpreadCall = { "target" },
+    SpreadList = { "target" },
+    ForPrep = { "test_bb", "body_bb" },
+    ForLoop = { "body_bb", "exit_bb" },
+    TForStep = { "body_bb", "exit_bb" },
+}
+
+-- Redirects edges of `block` to `from` towards `to`. Terminators are never
+-- shared between blocks, so they are edited in place.
+local function remap_target(block, from: int, to: int): boolean
+    local fields = TARGET_FIELDS[block.terminator.k]
+    if fields == nil then return false end
+    local changed = false
+    for _, f in ipairs(fields) do
+        if block.terminator[f] == from then
+            block.terminator[f] = to
+            changed = true
+        end
+    end
+    return changed
+end
+
+local function resolve_const(op, consts)
+    if op.k == "Const" then return op.c end
+    if op.place.index == nil then
+        return consts[op.place.l]
+    end
+    return nil
+end
+
+local function fold_constants_and_branches(body): boolean
+    local changed = false
+    -- Locals captured by a closure can be rewritten by any call that runs
+    -- the closure, so their values are never tracked.
+    local captured = {}
+    for _, bb in ipairs(body.blocks) do
+        for _, s in ipairs(bb.statements) do
+            if s.k == "Assign" and s.rv.k == "Closure" then
+                for _, cap in ipairs(s.rv.captures) do
+                    if cap != false then captured[cap] = true end
+                end
+            end
+        end
+    end
+    for _, bb in ipairs(body.blocks) do
+        local consts = {}
+        for _, s in ipairs(bb.statements) do
+            if s.k == "VarargMany" then
+                for _, d in ipairs(s.dsts) do
+                    consts[d] = nil
+                end
+            elseif s.k == "Assign" and s.place.index == nil then
+                local dst = s.place.l
+                local rv = s.rv
+                local folded = nil
+                if rv.k == "Use" then
+                    local op = rv.op
+                    if op.k == "Const" then
+                        folded = op.c
+                    elseif op.place.index == nil then
+                        folded = consts[op.place.l]
+                    end
+                elseif rv.k == "UnaryOp" then
+                    local c = resolve_const(rv.src, consts)
+                    if c != nil then folded = eval_unary(rv.op, c) end
+                elseif rv.k == "BinaryOp" then
+                    local lc = resolve_const(rv.lhs, consts)
+                    local rc = resolve_const(rv.rhs, consts)
+                    if lc != nil and rc != nil then
+                        folded = eval_binary(rv.op, lc, rc)
+                    end
+                end
+                if folded != nil then
+                    if not (rv.k == "Use" and rv.op.k == "Const") then
+                        s.rv = { k = "Use", op = Mir.const(folded) }
+                        changed = true
+                    end
+                    if dst < #body.locals and not captured[dst] then
+                        consts[dst] = folded
+                    end
+                else
+                    consts[dst] = nil
+                end
+            end
+        end
+        local term = bb.terminator
+        if term.k == "SwitchBool" then
+            local c = resolve_const(term.cond, consts)
+            if c != nil then
+                local target = const_truthy(c) and term.true_bb or term.false_bb
+                bb.terminator = { k = "Goto", target = target }
+                changed = true
+            end
+        end
+    end
+    return changed
+end
+
+local function read(reads, l: int)
+    reads[l] = (reads[l] ?? 0) + 1
+end
+
+local function mark_operand(op, reads)
+    if op.k == "Copy" then
+        read(reads, op.place.l)
+        if op.place.index != nil then mark_operand(op.place.index, reads) end
+    end
+end
+
+local function mark_spread(src, reads)
+    if src.k == "Call" then
+        mark_operand(src.callee, reads)
+        for _, a in ipairs(src.args) do
+            mark_operand(a, reads)
+        end
+        if src.trailing != nil then mark_spread(src.trailing, reads) end
+    end
+end
+
+local function is_pure_dead_temp(rv): boolean
+    local k = rv.k
+    if k == "NewTable" or k == "Upvalue" then return true end
+    if k == "Use" then
+        return rv.op.k == "Const" or rv.op.place.index == nil
+    end
+    return false
+end
+
+local function eliminate_dead_temps(body): boolean
+    if #body.locals == 0 then return false end
+    local reads = {}
+    for _, bb in ipairs(body.blocks) do
+        for _, s in ipairs(bb.statements) do
+            local k = s.k
+            if k == "Assign" then
+                if s.place.index != nil then
+                    read(reads, s.place.l)
+                    mark_operand(s.place.index, reads)
+                end
+                local rv = s.rv
+                if rv.k == "Use" then
+                    mark_operand(rv.op, reads)
+                elseif rv.k == "BinaryOp" then
+                    mark_operand(rv.lhs, reads)
+                    mark_operand(rv.rhs, reads)
+                elseif rv.k == "UnaryOp" then
+                    mark_operand(rv.src, reads)
+                elseif rv.k == "Closure" then
+                    for _, cap in ipairs(rv.captures) do
+                        if cap != false then read(reads, cap) end
+                    end
+                end
+            elseif k == "SetGlobal" or k == "SetUpval" then
+                mark_operand(s.value, reads)
+            elseif k == "AppendArray" then
+                read(reads, s.table)
+                mark_operand(s.value, reads)
+            elseif k == "CloseUpvals" then
+                for _, v in ipairs(s.vars) do
+                    read(reads, v)
+                end
+            end
+        end
+        local t = bb.terminator
+        local tk = t.k
+        if tk == "SwitchBool" then
+            mark_operand(t.cond, reads)
+        elseif tk == "Call" then
+            mark_operand(t.callee, reads)
+            for _, a in ipairs(t.args) do
+                mark_operand(a, reads)
+            end
+        elseif tk == "SpreadCall" then
+            mark_operand(t.callee, reads)
+            for _, a in ipairs(t.fixed_args) do
+                mark_operand(a, reads)
+            end
+            mark_spread(t.trailing, reads)
+        elseif tk == "SpreadList" then
+            read(reads, t.table)
+            mark_spread(t.source, reads)
+        elseif tk == "SpreadReturn" then
+            for _, v in ipairs(t.values) do
+                mark_operand(v, reads)
+            end
+            mark_spread(t.source, reads)
+        elseif tk == "ForPrep" then
+            read(reads, t.base)
+            read(reads, t.limit)
+            read(reads, t.step)
+            read(reads, t.loop_var)
+        elseif tk == "ForLoop" then
+            read(reads, t.base)
+        elseif tk == "TForStep" then
+            read(reads, t.base)
+            read(reads, t.state)
+            read(reads, t.ctrl)
+            for _, v in ipairs(t.vars) do
+                read(reads, v)
+            end
+        elseif tk == "Return" then
+            for _, op in ipairs(t.ops) do
+                mark_operand(op, reads)
+            end
+        end
+    end
+    local changed = false
+    for _, bb in ipairs(body.blocks) do
+        local kept = {}
+        for _, s in ipairs(bb.statements) do
+            local dead = false
+            if s.k == "Assign" and s.place.index == nil then
+                local decl = body.locals[s.place.l + 1]
+                dead = decl != nil and decl.kind == "Temp" and reads[s.place.l] == nil
+                and is_pure_dead_temp(s.rv)
+            end
+            if not dead then table.insert(kept, s) end
+        end
+        if #kept != #bb.statements then
+            bb.statements = kept
+            changed = true
+        end
+    end
+    return changed
+end
+
+-- Rust walks the redirects in hash-map order, which only matters for a
+-- cycle of empty blocks (an empty infinite loop); block order is used here.
+local function collapse_trampoline_blocks(body): boolean
+    if #body.blocks <= 1 then return false end
+    local entry_id = body.blocks[1].id
+    local keys = {}
+    local redirects = {}
+    for _, bb in ipairs(body.blocks) do
+        local t = bb.terminator
+        if bb.id != entry_id and #bb.statements == 0 and t.k == "Goto" and t.target != bb.id then
+            redirects[bb.id] = t.target
+            table.insert(keys, bb.id)
+        end
+    end
+    if #keys == 0 then return false end
+    for _, k in ipairs(keys) do
+        local cur = redirects[k]
+        for _ = 1, #keys do
+            local nxt = redirects[cur]
+            if nxt != nil and nxt != k then
+                cur = nxt
+            else
+                break
+            end
+        end
+        redirects[k] = cur
+    end
+    local changed = false
+    for _, bb in ipairs(body.blocks) do
+        for _, from in ipairs(keys) do
+            if remap_target(bb, from, redirects[from]) then
+                changed = true
+            end
+        end
+    end
+    return changed
+end
+
+local function prune_unreachable_blocks(body): boolean
+    if #body.blocks <= 1 then return false end
+    local index = {}
+    for i, b in ipairs(body.blocks) do
+        index[b.id] = i
+    end
+    local visited = {}
+    local count = 1
+    local entry = body.blocks[1].id
+    visited[entry] = true
+    local queue = { entry }
+    local head = 1
+    while head <= #queue do
+        local id = queue[head]
+        head += 1
+        local idx = index[id]
+        if idx != nil then
+            for _, succ in ipairs(successors(body.blocks[idx].terminator)) do
+                if not visited[succ] then
+                    visited[succ] = true
+                    count += 1
+                    table.insert(queue, succ)
+                end
+            end
+        end
+    end
+    if count == #body.blocks then return false end
+    local kept = {}
+    for _, b in ipairs(body.blocks) do
+        if visited[b.id] then table.insert(kept, b) end
+    end
+    body.blocks = kept
+    return true
+end
+
+local function optimize_body(body)
+    for _ = 1, 8 do
+        local c1 = fold_constants_and_branches(body)
+        local c2 = collapse_trampoline_blocks(body)
+        local c3 = prune_unreachable_blocks(body)
+        local c4 = eliminate_dead_temps(body)
+        if not c1 and not c2 and not c3 and not c4 then break end
+    end
+    for _, child in ipairs(body.functions) do
+        optimize_body(child)
+    end
+end
+
+-- Runs the MIR passes at `-O1`.
+function OptM.optimize_mir(program, opt_level: string)
+    if opt_level == "O0" then return end
+    optimize_body(program.main)
+end
+
+return OptM

@@ -1,0 +1,175 @@
+-- The character cursor and position tracking.
+
+export type SourcePos = {
+    offset: int,
+    line: int,
+    col: int,
+}
+
+-- A `\xHH` or `\ddd` escape whose value is above ASCII.
+-- The tokenizer stores the code point, not the byte, so these are worth
+-- reporting; see `W0006` and the escape table in `docs/language.md`.
+export type EscapeWarning = {
+    line: int, -- 1-based line of the backslash
+    col: int, -- 1-based column of the backslash
+    escape: string, -- the escape as written, such as `\x89` or `\128`
+    value: int, -- the value the escape asks for, 128 to 255
+}
+
+-- The fields are not named `pos`, `line` and `col` because a field would
+-- hide the method of the same name.
+export type Scanner = {
+    src: string,
+    cursor: int,
+    cur_line: int,
+    cur_col: int,
+    len: int,
+    escape_warnings: {EscapeWarning},
+}
+
+local byte, sub = string.byte, string.sub
+
+-- Length in bytes of the UTF-8 character whose first byte is `b`.
+local function char_len(b: int): int
+    if b < 0x80 then return 1 end
+    if b >= 0xF0 then return 4 end
+    if b >= 0xE0 then return 3 end
+    if b >= 0xC0 then return 2 end
+    return 1 -- stray continuation byte; step over it alone
+end
+
+local function char_at(src: string, i: int): string
+    local b = byte(src, i)
+    if b < 0x80 then return sub(src, i, i) end
+    return sub(src, i, i + char_len(b) - 1)
+end
+
+local ScannerMethods = {}
+ScannerMethods.__index = ScannerMethods
+
+function ScannerMethods:is_at_end(): boolean
+    return self.cursor > self.len
+end
+
+function ScannerMethods:pos(): int
+    return self.cursor
+end
+
+function ScannerMethods:line(): int
+    return self.cur_line
+end
+
+function ScannerMethods:col(): int
+    return self.cur_col
+end
+
+function ScannerMethods:current_pos(): SourcePos
+    return { offset = self.cursor, line = self.cur_line, col = self.cur_col }
+end
+
+-- Records a `\xHH` or `\ddd` escape above ASCII. `line` and `col`
+-- point at the backslash and `escape` is the text as written.
+function ScannerMethods:warn_escape(line: int, col: int, escape: string, value: int)
+    table.insert(self.escape_warnings, {
+        line = line,
+        col = col,
+        escape = escape,
+        value = value,
+    })
+end
+
+-- Takes the escape warnings collected so far, leaving none behind.
+function ScannerMethods:take_escape_warnings(): {EscapeWarning}
+    local warnings = self.escape_warnings
+    self.escape_warnings = {}
+    return warnings
+end
+
+function ScannerMethods:remaining(): string
+    if self.cursor <= self.len then
+        return sub(self.src, self.cursor)
+    end
+    return ""
+end
+
+-- The source from byte `start` up to (not including) the current position.
+function ScannerMethods:slice_from(start: int): string
+    return sub(self.src, start, self.cursor - 1)
+end
+
+-- The current character, or "\0" at the end.
+function ScannerMethods:peek(): string
+    if self.cursor > self.len then return "\0" end
+    return char_at(self.src, self.cursor)
+end
+
+function ScannerMethods:peek_byte(): int?
+    if self.cursor <= self.len then
+        return byte(self.src, self.cursor)
+    end
+    return nil
+end
+
+-- The character after the current one, or nil if there is none.
+function ScannerMethods:peek_next(): string?
+    if self.cursor > self.len then return nil end
+    local next_pos = self.cursor + char_len(byte(self.src, self.cursor))
+    if next_pos > self.len then return nil end
+    return char_at(self.src, next_pos)
+end
+
+function ScannerMethods:advance(): string
+    local ch = self:peek()
+    self.cursor += #ch
+    if ch == "\n" then
+        self.cur_line += 1
+        self.cur_col = 1
+    else
+        self.cur_col += 1
+    end
+    return ch
+end
+
+function ScannerMethods:advance_bytes(count: int)
+    for _ = 1, count do
+        if self:is_at_end() then break end
+        self:advance()
+    end
+end
+
+function ScannerMethods:starts_with(prefix: string): boolean
+    return sub(self.src, self.cursor, self.cursor + #prefix - 1) == prefix
+end
+
+function ScannerMethods:skip_whitespace()
+    while not self:is_at_end() do
+        local ch = self:peek()
+        if ch == " " or ch == "\t" or ch == "\r" or ch == "\n" then
+            self:advance()
+        else
+            break
+        end
+    end
+end
+
+function ScannerMethods:restore(pos: SourcePos)
+    self.cursor = pos.offset
+    self.cur_line = pos.line
+    self.cur_col = pos.col
+end
+
+local M = {}
+
+function M.new(source: string): Scanner
+    local self = {
+        src = source,
+        cursor = 1,
+        cur_line = 1,
+        cur_col = 1,
+        len = #source,
+        escape_warnings = {},
+    }
+    return setmetatable(self, ScannerMethods)
+end
+
+return M

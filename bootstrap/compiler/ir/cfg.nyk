@@ -1,0 +1,184 @@
+-- Basic blocks and the control-flow graph, ported from
+-- `src/compiler/ir/block.rs` and `cfg_builder.rs`.
+--
+-- A block is `{ label, instructions, predecessors, successors }` and a CFG
+-- `{ blocks, entry_label }`.
+
+local InstM = require("compiler/ir/inst")
+
+local is_terminator = InstM.is_terminator
+local jump_target = InstM.jump_target
+
+local CfgM = {}
+
+local function new_block(label: int)
+    return { label = label, instructions = {}, predecessors = {}, successors = {} }
+end
+
+CfgM.new_block = new_block
+
+local function contains(list: {int}, x: int): boolean
+    for _, y in ipairs(list) do
+        if y == x then return true end
+    end
+    return false
+end
+
+CfgM.contains = contains
+
+-- The last terminator in a block (`BasicBlock::terminator`).
+function CfgM.terminator(block)
+    local insts = block.instructions
+    for i = #insts, 1, -1 do
+        if is_terminator(insts[i]) then return insts[i] end
+    end
+    return nil
+end
+
+function CfgM.find_block(cfg, label: int)
+    for _, b in ipairs(cfg.blocks) do
+        if b.label == label then return b end
+    end
+    return nil
+end
+
+-- The 1-based position of the block labelled `label`.
+function CfgM.block_index(cfg, label: int): int?
+    for i, b in ipairs(cfg.blocks) do
+        if b.label == label then return i end
+    end
+    return nil
+end
+
+function CfgM.is_single_acyclic_block(cfg): boolean
+    if #cfg.blocks != 1 then return false end
+    local block = cfg.blocks[1]
+    if block.label != cfg.entry_label or #block.successors > 0 or #block.predecessors > 0 then
+        return false
+    end
+    for _, inst in ipairs(block.instructions) do
+        if jump_target(inst) != nil then return false end
+    end
+    return true
+end
+
+function CfgM.to_flat_instructions(cfg): {any}
+    local out = {}
+    local blocks = cfg.blocks
+    for i, block in ipairs(blocks) do
+        table.insert(out, { op = "Label", label = block.label })
+        local next_label = nil
+        if i < #blocks then next_label = blocks[i + 1].label end
+        local insts = block.instructions
+        local n = #insts
+        for j, inst in ipairs(insts) do
+            local skip = j == n and inst.op == "Jump" and inst.label == next_label
+            if not skip and inst.op != "Label" then
+                table.insert(out, InstM.clone(inst))
+            end
+        end
+    end
+    return out
+end
+
+local LEADER_AFTER = {
+    Jump = true,
+    JumpIfFalse = true,
+    Return = true,
+    ForPrep = true,
+    ForLoop = true,
+    TForLoop = true,
+}
+
+function CfgM.build_cfg(instructions: {any})
+    local count = #instructions
+    if count == 0 then
+        return { blocks = { new_block(0) }, entry_label = 0 }
+    end
+    local is_leader = { [1] = true }
+    for idx, inst in ipairs(instructions) do
+        if inst.op == "Label" then
+            is_leader[idx] = true
+        elseif LEADER_AFTER[inst.op] and idx < count then
+            is_leader[idx + 1] = true
+        end
+    end
+
+    local auto_label = 900000
+    for _, inst in ipairs(instructions) do
+        if inst.op == "Label" and inst.label > auto_label then auto_label = inst.label end
+        local t = jump_target(inst)
+        if t != nil and t > auto_label then auto_label = t end
+    end
+
+    local blocks = {}
+    local current = nil
+    for idx, inst in ipairs(instructions) do
+        if is_leader[idx] then
+            if current != nil then table.insert(blocks, current) end
+            local label
+            if inst.op == "Label" then
+                label = inst.label
+            else
+                auto_label += 1
+                label = auto_label
+            end
+            current = new_block(label)
+            if inst.op != "Label" then
+                table.insert(current.instructions, InstM.clone(inst))
+            end
+        elseif current != nil and inst.op != "Label" then
+            table.insert(current.instructions, InstM.clone(inst))
+        end
+    end
+    if current != nil then table.insert(blocks, current) end
+
+    local index = {}
+    for i, b in ipairs(blocks) do
+        index[b.label] = i
+    end
+    local num_blocks = #blocks
+    for i = 1, num_blocks do
+        local block = blocks[i]
+        local term = CfgM.terminator(block)
+        local next_label = nil
+        if i < num_blocks then next_label = blocks[i + 1].label end
+        local succs = {}
+        local function add_succ(target: int)
+            if not contains(succs, target) then table.insert(succs, target) end
+        end
+        local falls_through = false
+        local top = term and term.op
+        if top == "Jump" then
+            add_succ(term.label)
+        elseif top == "JumpIfFalse" then
+            add_succ(term.target)
+            falls_through = true
+        elseif top == "ForPrep" or top == "ForLoop" or top == "TForLoop" then
+            add_succ(term.jump)
+            falls_through = true
+        elseif top == "Return" or top == "Spread" then
+            -- Returns end the block.
+        else
+            falls_through = true
+        end
+        if falls_through and next_label != nil then
+            add_succ(next_label)
+            table.insert(block.instructions, { op = "Jump", label = next_label })
+        end
+        block.successors = succs
+    end
+    for i = 1, num_blocks do
+        local from = blocks[i].label
+        for _, target in ipairs(blocks[i].successors) do
+            local ti = index[target]
+            if ti != nil then
+                local preds = blocks[ti].predecessors
+                if not contains(preds, from) then table.insert(preds, from) end
+            end
+        end
+    end
+    return { blocks = blocks, entry_label = blocks[1].label }
+end
+
+return CfgM

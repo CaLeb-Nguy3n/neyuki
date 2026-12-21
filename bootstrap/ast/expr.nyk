@@ -1,0 +1,126 @@
+-- Expression nodes.
+--
+-- Each variant takes its fields in the order Rust declares them, with the
+-- node id last, so `case Expr.Binary(left, op, right):` binds what it says.
+-- Nodes are not changed after they are built: a constructor stores every
+-- field twice (by name and by position, for `match`), and changing only one
+-- of the two would make them disagree.
+
+local NodeId = require("ast/node_id")
+local LiteralM = require("ast/literal")
+local Ty = require("ast/ty")
+
+local Literal = LiteralM.Literal
+
+enum Expr
+    Literal(value, id),
+    Interp(parts, id),
+    Variable(name, id),
+    Vararg(id),
+    Member(object, field, id),
+    Index(object, index, id),
+    Call(callee, args, id),
+    MethodCall(object, method, args, id),
+    Function(params, body, id),
+    Unary(op, expr, id),
+    Binary(left, op, right, id),
+    Table(entries, id),
+    -- A call or `...` in parentheses, which yields exactly one value.
+    -- Other parenthesized expressions need no node of their own.
+    Paren(expr, id),
+end
+
+enum InterpPart
+    Literal(value),
+    Expr(expr),
+end
+
+-- `name = value` and `["name"] = value` set `key`; `[expr] = value` for
+-- any other key sets `computed`; a positional entry sets neither.
+export type TableEntry = {
+    key: string?,
+    computed: Expr?,
+    value: Expr,
+}
+
+export type Param = {
+    name: string,
+    type_name: string?,
+    variadic: boolean,
+}
+
+local ExprM = {
+    Expr = Expr,
+    InterpPart = InterpPart,
+}
+
+function ExprM.node_id(expr): int
+    return expr.id
+end
+
+function ExprM.bin_op(expr)
+    if expr.__variant == "Binary" then return expr.op end
+    return nil
+end
+
+function ExprM.un_op(expr)
+    if expr.__variant == "Unary" then return expr.op end
+    return nil
+end
+
+function ExprM.literal_value(expr)
+    if expr.__variant == "Literal" then return expr.value end
+    return nil
+end
+
+function ExprM.is_literal(expr): boolean
+    return expr.__variant == "Literal"
+end
+
+-- Builders for literal nodes, each with a fresh id.
+function ExprM.int(value: int)
+    return Expr.Literal(Literal.Int(value), NodeId.next())
+end
+
+function ExprM.float(value: float)
+    return Expr.Literal(Literal.Float(value), NodeId.next())
+end
+
+function ExprM.bool(value: boolean)
+    return Expr.Literal(Literal.Bool(value), NodeId.next())
+end
+
+function ExprM.nil_()
+    return Expr.Literal(Literal.Nil, NodeId.next())
+end
+
+function ExprM.string(value: string)
+    return Expr.Literal(Literal.String(value), NodeId.next())
+end
+
+function ExprM.table_entry(key: string?, computed, value): TableEntry
+    return { key = key, computed = computed, value = value }
+end
+
+function ExprM.positional(value): TableEntry
+    return { key = nil, computed = nil, value = value }
+end
+
+function ExprM.is_array_element(entry: TableEntry): boolean
+    return entry.key == nil and entry.computed == nil
+end
+
+function ExprM.is_record_field(entry: TableEntry): boolean
+    return not ExprM.is_array_element(entry)
+end
+
+function ExprM.param(name: string, type_name: string?, variadic: boolean): Param
+    return { name = name, type_name = type_name, variadic = variadic }
+end
+
+function ExprM.param_type_expr(param: Param)
+    if param.type_name == nil then return nil end
+    return Ty.parse(param.type_name)
+end
+
+return ExprM
