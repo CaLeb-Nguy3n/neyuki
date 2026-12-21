@@ -33,6 +33,7 @@ pub enum ErrorCode {
     W0006, // Byte escape above ASCII in a string literal
     W0007, // Invalid attribute arguments
     W0008, // Use of a deprecated symbol
+    W0009, // Non-exhaustive match
 }
 
 impl ErrorCode {
@@ -60,6 +61,7 @@ impl ErrorCode {
             ErrorCode::W0006 => "W0006",
             ErrorCode::W0007 => "W0007",
             ErrorCode::W0008 => "W0008",
+            ErrorCode::W0009 => "W0009",
         }
     }
 
@@ -87,6 +89,7 @@ impl ErrorCode {
             ErrorCode::W0006 => "byte escape above ASCII is a code point",
             ErrorCode::W0007 => "invalid attribute",
             ErrorCode::W0008 => "use of deprecated symbol",
+            ErrorCode::W0009 => "non-exhaustive match",
         }
     }
 }

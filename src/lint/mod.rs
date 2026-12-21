@@ -18,11 +18,12 @@ use crate::diagnostics::span::Span;
 pub fn lint_source(source: &str) -> Vec<Diagnostic> {
     let parsed = crate::compiler::parse_with_recovery(source);
     let mut diagnostics = if parsed.errors.is_empty() {
-        crate::sema::analyze_with_spans_and_attrs(
+        crate::sema::analyze_for_lint(
             &parsed.stmts,
             source,
             &parsed.spans,
             &parsed.attributes,
+            &parsed.matches,
         )
     } else {
         parsed

@@ -89,7 +89,7 @@ src/
 ├── main.rs            the command-line interface
 ├── parser/, lexer.rs  tokenizer and parser
 ├── ast/               syntax tree, spans and visitors
-├── sema/              scopes, const and type checks
+├── sema/              scopes, const, type and match checks
 ├── lint/              `neyuki lint`
 ├── compiler/          constant folding, SSA IR, optimization passes, register allocation, codegen
 ├── bytecode/          instruction format, serializer, verifier, disassembler

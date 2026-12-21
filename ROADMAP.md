@@ -18,9 +18,9 @@ This document outlines the architectural milestones and engineering trajectory f
 - [x] Algebraic Data Types (`enum` / sum types):
   - [x] Lexer and parser support for `enum <Name> ... end` declarations with payload-bearing variants.
   - [x] Runtime representation of enum instances with variant tags and constructor functions.
-- [ ] Pattern matching (`match` construct):
+- [x] Pattern matching (`match` construct):
   - [x] Pattern grammar: literal matching, variant destructuring, wildcard `_`, variable binding.
-  - [ ] Exhaustiveness and reachability analysis in semantic checker.
+  - [x] Exhaustiveness and reachability analysis in semantic checker.
   - [x] Lowering to conditional branch cascades.
 
 ---

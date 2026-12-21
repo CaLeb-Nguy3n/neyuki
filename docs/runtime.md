@@ -28,7 +28,7 @@ Arguments after the script path reach the script through `os.args()`. A script t
 
 ### Checking without running
 
-`neyuki lint` reports what the checker finds, the same checks `run` performs before executing: syntax errors, undefined names, assignments to `const` variables, values that do not match their type annotations, unused variables and parameters, shadowed names and unreachable code. Errors stop a script from running; warnings do not.
+`neyuki lint` reports what the checker finds, the same checks `run` performs before executing: syntax errors, undefined names, assignments to `const` variables, values that do not match their type annotations, unused variables and parameters, shadowed names, unreachable code, and `match` statements with [cases that never run or variants that have none](language.md#coverage). Errors stop a script from running; warnings do not.
 
 ```text
 warning[W0001]: unused variable 'total'

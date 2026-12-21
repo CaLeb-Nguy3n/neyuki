@@ -1,5 +1,8 @@
 //! Symbols and symbol tables.
 
+use std::rc::Rc;
+
+use crate::ast::matching::EnumDecl;
 use crate::diagnostics::span::Span;
 use crate::sema::types::NeyukiType;
 
@@ -27,6 +30,8 @@ pub struct Symbol {
     pub is_vararg: bool,
     pub allow_unused: bool,
     pub deprecated: Option<String>,
+    /// The variants, when an `enum` statement declared this name.
+    pub enum_decl: Option<Rc<EnumDecl>>,
 }
 
 impl Symbol {
@@ -52,6 +57,7 @@ impl Symbol {
             is_vararg: false,
             allow_unused: false,
             deprecated: None,
+            enum_decl: None,
         }
     }
 }

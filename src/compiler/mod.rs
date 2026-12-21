@@ -31,12 +31,14 @@ pub struct Parsed {
 }
 
 /// Result of parsing with error recovery: keeps partial valid AST statements,
-/// spans, attributes, and every syntax error found across the source.
+/// spans, attributes, `enum`/`match` patterns, and every syntax error found
+/// across the source.
 pub struct ParsedRecovery {
     pub stmts: Vec<Stmt>,
     pub lines: Rc<HashMap<NodeId, u32>>,
     pub spans: crate::ast::span::SpanPool,
     pub attributes: crate::ast::attr::AttributePool,
+    pub matches: crate::ast::matching::MatchPool,
     pub errors: Vec<crate::parser::ParseError>,
 }
 
@@ -147,10 +149,11 @@ pub fn parse(source: &str) -> Result<Parsed, String> {
 pub fn parse_with_recovery(source: &str) -> ParsedRecovery {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut parser = Parser::new(source);
-        parser.parse_program_with_recovery()
+        let program = parser.parse_program_with_recovery();
+        (program, parser.take_match_pool())
     }));
 
-    let (mut stmts, pool, attributes, mut errors) = match outcome {
+    let ((mut stmts, pool, attributes, mut errors), matches) = match outcome {
         Ok(res) => res,
         Err(payload) => {
             let msg = map_panic_payload(payload);
@@ -159,6 +162,7 @@ pub fn parse_with_recovery(source: &str) -> ParsedRecovery {
                 lines: Rc::new(HashMap::new()),
                 spans: crate::ast::span::SpanPool::new(),
                 attributes: crate::ast::attr::AttributePool::new(),
+                matches: crate::ast::matching::MatchPool::default(),
                 errors: vec![crate::parser::ParseError::new(1, 1, msg)],
             };
         }
@@ -173,6 +177,7 @@ pub fn parse_with_recovery(source: &str) -> ParsedRecovery {
         lines: Rc::new(pool.start_lines()),
         spans: pool,
         attributes,
+        matches,
         errors,
     }
 }

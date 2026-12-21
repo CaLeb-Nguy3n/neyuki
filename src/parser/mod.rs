@@ -43,6 +43,7 @@ pub struct Parser {
     pub(crate) depth: usize,
     pub(crate) span_pool: SpanPool,
     pub(crate) attribute_pool: AttributePool,
+    pub(crate) match_pool: MatchPool,
     pub(crate) errors: Vec<ParseError>,
     pub(crate) recovering: bool,
     pub(crate) statements_count: usize,
@@ -66,6 +67,7 @@ impl Parser {
             depth: 0,
             span_pool: SpanPool::new(),
             attribute_pool: AttributePool::new(),
+            match_pool: MatchPool::default(),
             errors: Vec::new(),
             recovering: false,
             statements_count: 0,
@@ -88,6 +90,7 @@ impl Parser {
                 depth: 0,
                 span_pool: SpanPool::new(),
                 attribute_pool: AttributePool::new(),
+                match_pool: MatchPool::default(),
                 errors: Vec::new(),
                 recovering: false,
                 statements_count: 0,
@@ -200,6 +203,10 @@ impl Parser {
 
     pub fn take_attribute_pool(&mut self) -> AttributePool {
         std::mem::take(&mut self.attribute_pool)
+    }
+
+    pub fn take_match_pool(&mut self) -> MatchPool {
+        std::mem::take(&mut self.match_pool)
     }
 
     pub(crate) fn expect_symbol_or_recover(&mut self, value: &str) -> Result<(), String> {

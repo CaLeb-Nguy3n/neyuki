@@ -923,6 +923,7 @@ pub fn parse_enum(parser: &mut Parser) -> Result<Stmt, String> {
     parser.expect_word("enum")?;
     let enum_name = parser.expect_name()?;
     let mut table_entries = Vec::new();
+    let mut variants = Vec::new();
     // `enum E { A, B }` closes with `}`, `enum E A B end` with `end`.
     let braced = parser.match_symbol("{");
     let close = if braced { "}" } else { "end" };
@@ -946,6 +947,10 @@ pub fn parse_enum(parser: &mut Parser) -> Result<Stmt, String> {
             }
             parser.expect_symbol(")")?;
         }
+        variants.push(EnumVariant {
+            name: variant_name.clone(),
+            fields: fields.clone(),
+        });
 
         if fields.is_empty() {
             let variant_entries = vec![
@@ -1032,6 +1037,14 @@ pub fn parse_enum(parser: &mut Parser) -> Result<Stmt, String> {
         parser.expect_keyword_or_recover("end")?;
     }
 
+    let id = NodeId::next();
+    parser.match_pool.insert_enum(
+        id,
+        EnumDecl {
+            name: enum_name.clone(),
+            variants,
+        },
+    );
     Ok(Stmt::Local {
         name: enum_name,
         is_const: true,
@@ -1041,7 +1054,7 @@ pub fn parse_enum(parser: &mut Parser) -> Result<Stmt, String> {
             entries: table_entries,
             id: NodeId::next(),
         }),
-        id: NodeId::next(),
+        id,
     })
 }
 
@@ -1111,8 +1124,12 @@ fn find_case_colon(parser: &Parser) -> Option<usize> {
 }
 
 pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
+    let match_start = parser.current_loc();
     parser.expect_word("match")?;
     let target_expr = parse_expr(parser)?;
+    let match_span = Span::new(match_start, parser.current_loc());
+    let mut match_cases = Vec::new();
+    let mut defaults = Vec::new();
 
     let match_var_id = NodeId::next();
     let match_var_name = format!("__match_val_{}", match_var_id.0);
@@ -1124,7 +1141,9 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
     let close = if braced { "}" } else { "end" };
 
     while !at_block_end(parser, close) && !parser.is_eof() {
+        let case_start = parser.current_loc();
         if parser.match_word("default") {
+            defaults.push(Span::new(case_start, parser.current_loc()));
             parser.expect_symbol(":")?;
             let mut stmts = Vec::new();
             while !parser.check_word("case")
@@ -1137,6 +1156,7 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
             default_body = Some(stmts);
         } else if parser.match_word("case") {
             if parser.match_word("_") {
+                defaults.push(Span::new(case_start, parser.current_loc()));
                 parser.expect_symbol(":")?;
                 let mut stmts = Vec::new();
                 while !parser.check_word("case")
@@ -1150,13 +1170,19 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
             } else {
                 parser.case_colon_pos = find_case_colon(parser);
                 let pattern_res = parse_pattern_test(parser, &match_var_name);
-                let (condition, mut bindings) = match pattern_res {
+                let (condition, mut bindings, pattern) = match pattern_res {
                     Ok(res) => res,
                     Err(e) => {
                         parser.case_colon_pos = None;
                         return Err(e);
                     }
                 };
+                let guarded = parser.check_word("if");
+                match_cases.push(MatchCase {
+                    pattern,
+                    guarded,
+                    span: Span::new(case_start, parser.current_loc()),
+                });
                 let condition = if parser.match_word("if") {
                     let guard_res = parse_expr(parser);
                     let mut guard = match guard_res {
@@ -1228,6 +1254,15 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
         Stmt::if_stmt(first_cond, first_body, cases, default_body, NodeId::next())
     };
 
+    let id = NodeId::next();
+    parser.match_pool.insert_match(
+        id,
+        MatchDecl {
+            span: match_span,
+            cases: match_cases,
+            defaults,
+        },
+    );
     Ok(Stmt::if_stmt(
         Expr::bool(true),
         vec![
@@ -1243,14 +1278,14 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
         ],
         Vec::new(),
         None,
-        NodeId::next(),
+        id,
     ))
 }
 
 fn parse_pattern_test(
     parser: &mut Parser,
     match_var_name: &str,
-) -> Result<(Expr, Vec<Stmt>), String> {
+) -> Result<(Expr, Vec<Stmt>, Pattern), String> {
     let match_var = || Expr::Variable {
         name: match_var_name.to_string(),
         id: NodeId::next(),
@@ -1263,7 +1298,7 @@ fn parse_pattern_test(
             right: Box::new(Expr::bool(true)),
             id: NodeId::next(),
         };
-        return Ok((cond, Vec::new()));
+        return Ok((cond, Vec::new(), Pattern::Literal(Literal::Bool(true))));
     }
     if parser.match_keyword("false") {
         let cond = Expr::Binary {
@@ -1272,7 +1307,7 @@ fn parse_pattern_test(
             right: Box::new(Expr::bool(false)),
             id: NodeId::next(),
         };
-        return Ok((cond, Vec::new()));
+        return Ok((cond, Vec::new(), Pattern::Literal(Literal::Bool(false))));
     }
     if parser.match_keyword("nil") {
         let cond = Expr::Binary {
@@ -1281,18 +1316,22 @@ fn parse_pattern_test(
             right: Box::new(Expr::nil()),
             id: NodeId::next(),
         };
-        return Ok((cond, Vec::new()));
+        return Ok((cond, Vec::new(), Pattern::Literal(Literal::Nil)));
     }
 
     if parser.peek().kind == "number" || parser.peek().kind == "string" {
         let lit_expr = parse_expr(parser)?;
+        let pattern = match &lit_expr {
+            Expr::Literal { value, .. } => Pattern::Literal(value.clone()),
+            _ => Pattern::Computed,
+        };
         let cond = Expr::Binary {
             left: Box::new(match_var()),
             op: crate::ast::op::BinOp::Eq,
             right: Box::new(lit_expr),
             id: NodeId::next(),
         };
-        return Ok((cond, Vec::new()));
+        return Ok((cond, Vec::new(), pattern));
     }
 
     let first_name = parser.expect_name()?;
@@ -1301,6 +1340,11 @@ fn parse_pattern_test(
         if parser.match_symbol("(") {
             parse_variant_pattern_args(parser, match_var_name, Some(&first_name), &second_name)
         } else {
+            let pattern = Pattern::Variant {
+                enum_name: Some(first_name.clone()),
+                variant: second_name.clone(),
+                args: None,
+            };
             let is_table = Expr::Binary {
                 left: Box::new(Expr::Call {
                     callee: Box::new(Expr::Variable {
@@ -1364,21 +1408,21 @@ fn parse_pattern_test(
                 right: Box::new(direct_eq),
                 id: NodeId::next(),
             };
-            Ok((cond, Vec::new()))
+            Ok((cond, Vec::new(), pattern))
         }
     } else if parser.match_symbol("(") {
         parse_variant_pattern_args(parser, match_var_name, None, &first_name)
     } else {
         let cond = Expr::bool(true);
         let binding = Stmt::Local {
-            name: first_name,
+            name: first_name.clone(),
             is_const: false,
             is_global: false,
             type_name: None,
             initializer: Some(match_var()),
             id: NodeId::next(),
         };
-        Ok((cond, vec![binding]))
+        Ok((cond, vec![binding], Pattern::Binding(first_name)))
     }
 }
 
@@ -1387,7 +1431,7 @@ fn parse_variant_pattern_args(
     match_var_name: &str,
     enum_name: Option<&str>,
     variant_name: &str,
-) -> Result<(Expr, Vec<Stmt>), String> {
+) -> Result<(Expr, Vec<Stmt>, Pattern), String> {
     let match_var = || Expr::Variable {
         name: match_var_name.to_string(),
         id: NodeId::next(),
@@ -1445,12 +1489,13 @@ fn parse_variant_pattern_args(
     }
 
     let mut bindings = Vec::new();
+    let mut args = Vec::new();
     let mut arg_idx = 1;
 
     if !parser.check_symbol(")") {
         loop {
             if parser.match_word("_") {
-                // Wildcard
+                args.push(PatternArg::Any);
             } else if parser.peek().kind == "number"
                 || parser.peek().kind == "string"
                 || parser.check_keyword("true")
@@ -1458,6 +1503,10 @@ fn parse_variant_pattern_args(
                 || parser.check_keyword("nil")
             {
                 let lit = parse_expr(parser)?;
+                args.push(match &lit {
+                    Expr::Literal { value, .. } => PatternArg::Literal(value.clone()),
+                    _ => PatternArg::Computed,
+                });
                 let field_access = Expr::Index {
                     object: Box::new(match_var()),
                     index: Box::new(Expr::int(arg_idx as i64)),
@@ -1477,6 +1526,7 @@ fn parse_variant_pattern_args(
                 };
             } else {
                 let var_name = parser.expect_name()?;
+                args.push(PatternArg::Any);
                 let field_access = Expr::Index {
                     object: Box::new(match_var()),
                     index: Box::new(Expr::int(arg_idx as i64)),
@@ -1499,7 +1549,12 @@ fn parse_variant_pattern_args(
     }
     parser.expect_symbol(")")?;
 
-    Ok((condition, bindings))
+    let pattern = Pattern::Variant {
+        enum_name: enum_name.map(str::to_string),
+        variant: variant_name.to_string(),
+        args: Some(args),
+    };
+    Ok((condition, bindings, pattern))
 }
 
 fn substitute_expr(expr: &mut Expr, from: &str, to: &Expr) {

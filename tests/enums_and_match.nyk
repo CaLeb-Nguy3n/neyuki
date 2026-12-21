@@ -165,5 +165,42 @@ assert(checktype({}, "dict") == true, "checktype table/dict")
 assert(asserttype(42, "int") == 42, "asserttype int")
 assert(assert_type(42, "int") == 42, "assert_type int alias")
 
+-- Test 10: the order `neyuki lint` relies on to call a case unreachable:
+-- `_` and `default` run last wherever they are written, and the last one wins
+local function default_first(v)
+    match v {
+        case _: return "first default"
+        case 1: return "one"
+        default: return "last default"
+    }
+end
+assert(default_first(1) == "one", "a case after `_` still runs")
+assert(default_first(2) == "last default", "the last default is used")
+
+-- Test 11: a name takes any value, a variant without its enum any enum's
+enum Ring { Circle(r), Gap }
+enum Disc { Circle(r), Gap }
+local function first_match(v)
+    match v {
+        case Ring.Circle(1): return "ring of 1"
+        case Circle(r): return r
+        case other: return other
+        case Disc.Gap: return "unreachable"
+    }
+end
+assert(first_match(Ring.Circle(1)) == "ring of 1", "payload value")
+assert(first_match(Ring.Circle(2)) == 2, "bare variant matches Ring")
+assert(first_match(Disc.Circle(1)) == 1, "bare variant matches Disc")
+assert(first_match(Disc.Gap) == Disc.Gap, "a name comes before later cases")
+
+-- Test 12: a match that covers nothing for a value does nothing
+local function uncovered(v)
+    match v {
+        case Ring.Gap: return "gap"
+    }
+    return "fell through"
+end
+assert(uncovered(Ring.Circle(1)) == "fell through", "non-exhaustive match")
+
 print("[pass] all enum and match tests passed")
 
