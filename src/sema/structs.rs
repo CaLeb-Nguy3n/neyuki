@@ -104,6 +104,7 @@ impl<'a> SemanticAnalyzer<'a> {
                     decl: decl.clone(),
                     methods: methods_of(statements, name),
                 }),
+                enumeration: None,
             };
             if let Err(orig_span) = self.scope_mgr.define_type(name, alias) {
                 let diag =
@@ -175,7 +176,7 @@ impl<'a> SemanticAnalyzer<'a> {
             };
             let want = self.parse_ty(ty);
             let got = self.infer_expr_type(value);
-            if got != NeyukiType::Any && !got.is_assignable_to(&want) {
+            if got != NeyukiType::Any && !self.assignable(&got, &want) {
                 let field_span = self.diagnostic_span(field.span);
                 let diag = Diagnostic::error(format!(
                     "type mismatch: the default of field '{}' is '{}', not '{}'",
@@ -285,7 +286,7 @@ impl<'a> SemanticAnalyzer<'a> {
         };
         let want = self.parse_ty(ty);
         let got = self.infer_expr_type(value);
-        if got != NeyukiType::Any && !got.is_assignable_to(&want) {
+        if got != NeyukiType::Any && !self.assignable(&got, &want) {
             let diag = Diagnostic::error(format!(
                 "type mismatch in assignment to field '{}': expected '{}', found '{}'",
                 field,
@@ -407,7 +408,7 @@ impl<'a> SemanticAnalyzer<'a> {
         }
         let field = field.name.as_str();
         let got = self.infer_expr_type(value);
-        if got != NeyukiType::Any && !got.is_assignable_to(&want) {
+        if got != NeyukiType::Any && !self.assignable(&got, &want) {
             let span = self.find_expr_span(value);
             let diag = Diagnostic::error(format!(
                 "type mismatch: field '{}' of struct '{}' is '{}', not '{}'",

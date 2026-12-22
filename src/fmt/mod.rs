@@ -581,7 +581,11 @@ pub fn format_source(source: &str) -> Result<String, String> {
                         || (starts_with_keyword(trimmed, "do") && !has_word(&stripped, "end"))
                         || (starts_with_keyword(trimmed, "repeat")
                             && !has_word(&stripped, "until"))
-                        || (starts_with_keyword(trimmed, "enum") && !has_word(&stripped, "end"));
+                        || ((starts_with_keyword(trimmed, "enum")
+                            || trimmed.strip_prefix("export ").is_some_and(|rest| {
+                                starts_with_keyword(rest.trim_start(), "enum")
+                            }))
+                            && !has_word(&stripped, "end"));
 
                     let is_match_block = starts_with_keyword(trimmed, "match")
                         && !trimmed["match".len()..].trim_start().starts_with('=')

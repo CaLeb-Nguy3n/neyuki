@@ -18,6 +18,9 @@ pub struct EnumVariant {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnumDecl {
     pub name: String,
+    /// Declared with `export enum`, so a module's users may name it as a
+    /// type (`mod.Shape`).
+    pub exported: bool,
     pub variants: Vec<EnumVariant>,
 }
 

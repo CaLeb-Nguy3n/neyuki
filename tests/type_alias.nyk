@@ -86,10 +86,15 @@ end
 local shapes = require("fixtures/modules/shapes")
 local v: shapes.Vec = { x = 3, y = 4 }
 local o: shapes.Options = { name = "x" }
-local missing: shapes.Missing = 5
 assert(shapes.lengthSquared(v) == 25, "module function with an exported type")
 assert(o.name == "x", "qualified annotation on a local")
-assert(missing == 5, "qualified names are not checked by the compiler")
+
+-- An exported enum and struct are types of the module too
+local typed = require("fixtures/modules/typed")
+local shape: typed.Shape = typed.Shape.Empty
+assert(shape.__variant == "Empty", "export enum is an ordinary enum")
+local pair: typed.Pair = typed.Pair { a = 1, b = 2 }
+assert(pair.a == 1, "export struct is an ordinary struct")
 
 local function scale(a: shapes.Vec, k: number): shapes.Vec
     return { x = a.x * k, y = a.y * k }

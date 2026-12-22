@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use crate::ast::matching::StructDecl;
+use crate::ast::matching::{EnumDecl, StructDecl};
 use crate::ast::ty::TypeExpr;
 use crate::diagnostics::span::Span;
 use crate::sema::symbol::Symbol;
@@ -31,6 +31,8 @@ pub struct TypeAlias {
     /// Set for a struct, which is a type of its own rather than a name for
     /// another type.
     pub structure: Option<StructInfo>,
+    /// Set for an enum, which is a type of its own as well.
+    pub enumeration: Option<Rc<EnumDecl>>,
 }
 
 pub struct Scope {

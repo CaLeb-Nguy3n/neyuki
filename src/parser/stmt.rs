@@ -329,7 +329,22 @@ pub fn parse_statement_inner(parser: &mut Parser) -> Result<Stmt, String> {
         return parse_struct(parser, exported, at);
     }
     if is_enum_statement(parser) {
-        return parse_enum(parser);
+        return parse_enum(parser, false);
+    }
+    // `export enum`: `export` stays an ordinary name unless `enum Name`
+    // follows it.
+    if parser.check_word("export") {
+        parser.pos += 1;
+        if is_enum_statement(parser) {
+            if !top_level {
+                return Err(format!(
+                    "[line {}] 'export enum' is only allowed at the top level of a file",
+                    parser.peek().line
+                ));
+            }
+            return parse_enum(parser, true);
+        }
+        parser.pos -= 1;
     }
     if is_match_statement(parser) {
         return parse_match(parser);
@@ -1620,7 +1635,7 @@ end
     })
 }
 
-pub fn parse_enum(parser: &mut Parser) -> Result<Stmt, String> {
+pub fn parse_enum(parser: &mut Parser, exported: bool) -> Result<Stmt, String> {
     parser.expect_word("enum")?;
     let enum_name = parser.expect_name()?;
     let mut table_entries = Vec::new();
@@ -1743,6 +1758,7 @@ pub fn parse_enum(parser: &mut Parser) -> Result<Stmt, String> {
         id,
         EnumDecl {
             name: enum_name.clone(),
+            exported,
             variants,
         },
     );

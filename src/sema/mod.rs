@@ -3,9 +3,11 @@
 
 pub mod analyzer;
 pub mod diagnostics;
+pub mod enums;
 pub mod exhaustive;
 pub mod generics;
 pub mod infer;
+pub mod modules;
 pub mod scope;
 pub mod strict;
 pub mod structs;
@@ -73,12 +75,14 @@ pub fn analyze_for_lint(
     attributes: &crate::ast::attr::AttributePool,
     matches: &crate::ast::matching::MatchPool,
     strict: bool,
+    path: &str,
 ) -> Vec<Diagnostic> {
     let mut analyzer = SemanticAnalyzer::new(source)
         .with_spans(spans)
         .with_attributes(attributes)
         .with_matches(matches)
-        .with_strict(strict);
+        .with_strict(strict)
+        .with_path(path);
     analyzer.analyze_program(statements);
     analyzer.diagnostics
 }

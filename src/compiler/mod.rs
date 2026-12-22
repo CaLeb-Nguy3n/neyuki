@@ -286,6 +286,7 @@ fn check(
             attrs,
             matches,
             is_strict(source, chunk),
+            chunk,
         ),
         (Some(spans), Some(attrs), None) => crate::sema::analyze_with_spans_and_attrs(
             statements,

@@ -180,6 +180,16 @@ local function is_enum_statement(parser): boolean
     return true
 end
 
+-- `export enum Name`: `export` stays an ordinary name unless `enum Name`
+-- follows it.
+local function is_export_enum(parser): boolean
+    if not parser:check_word("export") then return false end
+    parser.pos += 1
+    local result = is_enum_statement(parser)
+    parser.pos -= 1
+    return result
+end
+
 local function is_match_statement(parser): boolean
     if not parser:check_word("match") then return false end
     local t1 = parser.tokens[parser.pos + 1]
@@ -1613,6 +1623,13 @@ parse_statement = function(parser)
         parser.top_level_stmt = top_level
         stmt = parse_struct(parser, struct_exported, struct_at)
     elseif is_enum_statement(parser) then
+        stmt = parse_enum(parser)
+    elseif is_export_enum(parser) then
+        parser.pos += 1
+        if not top_level then
+            local line = parser:peek().line
+            parser:fail(`[line {line}] 'export enum' is only allowed at the top level of a file`)
+        end
         stmt = parse_enum(parser)
     elseif is_match_statement(parser) then
         stmt = parse_match(parser)

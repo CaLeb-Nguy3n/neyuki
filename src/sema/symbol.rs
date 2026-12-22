@@ -37,6 +37,9 @@ pub struct Symbol {
     pub enum_decl: Option<Rc<EnumDecl>>,
     /// The fields, when a `struct` statement declared this name.
     pub struct_decl: Option<Rc<StructDecl>>,
+    /// The module string, when this was bound by `local m = require("...")`,
+    /// so `m.T` in an annotation can be looked up in that module.
+    pub required_module: Option<String>,
 }
 
 impl Symbol {
@@ -65,6 +68,7 @@ impl Symbol {
             deprecated: None,
             enum_decl: None,
             struct_decl: None,
+            required_module: None,
         }
     }
 }

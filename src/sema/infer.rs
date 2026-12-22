@@ -65,6 +65,11 @@ impl<'a> SemanticAnalyzer<'a> {
                 }
             }
             Expr::Member { object, field, .. } => {
+                if !matches!(object.as_ref(), Expr::Variable { name, .. } if env.contains_key(name))
+                    && let Some(value) = self.enum_value_type(expr, false)
+                {
+                    return value;
+                }
                 let object_ty = self.infer_expr_with_env(object, env);
                 if let NeyukiType::Record(fields) = &object_ty
                     && let Some((_, field_ty)) = fields.iter().find(|(k, _)| k == field)
@@ -86,6 +91,14 @@ impl<'a> SemanticAnalyzer<'a> {
                     && let Some(instance) = self.constructed_struct_type(callee)
                 {
                     return instance;
+                }
+                if !matches!(
+                    callee.as_ref(),
+                    Expr::Member { object, .. }
+                        if matches!(object.as_ref(), Expr::Variable { name, .. } if env.contains_key(name))
+                ) && let Some(value) = self.enum_value_type(callee, true)
+                {
+                    return value;
                 }
                 let callee_ty = self.infer_expr_with_env(callee, env);
                 let arg_tys: Vec<NeyukiType> = args
@@ -328,6 +341,38 @@ impl<'a> SemanticAnalyzer<'a> {
         } else {
             args.len()
         };
+
+        // A struct or an enum is a type of its own: an argument that is
+        // plainly something else, such as a number for a `Shape` parameter,
+        // is an error. Other mismatches are not checked here.
+        if let NeyukiType::Function {
+            params,
+            is_vararg: false,
+            ..
+        } = &callee_ty
+        {
+            for (arg, want) in args[..checked_count].iter().zip(params) {
+                let got = self.infer_expr_type(arg);
+                if got != NeyukiType::Any && self.nominal_conflict(&got, want) {
+                    let span = self.find_expr_span(arg);
+                    let diag = Diagnostic::error(format!(
+                        "type mismatch: argument is '{}', but the parameter is '{}'",
+                        got.display_name(),
+                        want.display_name()
+                    ))
+                    .with_code(ErrorCode::E0003)
+                    .with_label(
+                        span,
+                        format!(
+                            "expected '{}', found '{}'",
+                            want.display_name(),
+                            got.display_name()
+                        ),
+                    );
+                    self.diagnostics.push(diag);
+                }
+            }
+        }
 
         if let NeyukiType::Generic { .. } = callee_ty {
             let arg_tys: Vec<NeyukiType> = args[..checked_count]

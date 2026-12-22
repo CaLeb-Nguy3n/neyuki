@@ -48,11 +48,13 @@ local khione = require("khione")
 local o: khione.Options = { name = "x" }
 ```
 
-Type declarations are erased at compile time, so they do not change what a module returns and the module table gets no `Options` field. A qualified name such as `khione.Options` is accepted in any annotation but is not checked: the compiler never reads the required file. Editor tooling uses the file's `export type` declarations to resolve it.
+Type declarations are erased at compile time, so they do not change what a module returns and the module table gets no `Options` field. A qualified name such as `khione.Options` is checked against the file bound by `local khione = require("khione")`: the checker reads that file (parsing it only, without following its own `require`s) and takes its exported types. A value is checked against the resolved type as against a local one, and a name the file does not export, including a type it declares without `export`, is an error (`E0007`, `unknown type 'khione.Nope'`) in strict and non-strict files alike. Names inside an exported type mean what they mean in the module, whatever the importing file declares. The checker only follows `local name = require("literal")` (including `@neyuki/...` and package names); a file it cannot find or parse, or a qualified name whose head is not bound that way, is left unchecked. Editor tooling uses the same declarations.
 
 The bundled `@neyuki/log` module exports `Logger`, `LoggerOptions`, `SinkOptions` and `LogRecord` this way (`log.Logger`, ...), and `@neyuki/yaml` its option types.
 
 `export struct Name { ... }` does the same for a struct, with the fields as the type, and tooling lists its fields for `module.Name`. Unlike a type, a struct is a value, so the module returns it like any table: `return { Name = Name }`.
+
+`export enum Name { ... }` likewise makes `module.Name` a type (an enum is a type of its own, see [enums](language.md#enums-and-pattern-matching)), and, like a struct, is returned as a value. A value that is plainly not that enum, such as a number, is an error.
 
 ---
 

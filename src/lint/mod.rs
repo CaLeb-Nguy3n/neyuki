@@ -32,6 +32,7 @@ pub fn lint_source_in(source: &str, path: &str) -> Vec<Diagnostic> {
             &parsed.attributes,
             &parsed.matches,
             crate::compiler::is_strict(source, path),
+            path,
         )
     } else {
         parsed

@@ -108,7 +108,8 @@ local bad: Point = 5                               -- rejected
 - Generic aliases (`type Box<T> = ...`) are not supported yet and are a compile error.
 - A declaration is erased when the program is compiled: it produces no code and no value.
 - A name that no `type` declares, such as `Window` in `self: Window`, is accepted without being checked, unless the file is [strict](#strict-mode).
-- A qualified name such as `ui.Event` may be used wherever a type is allowed (`local e: ui.Event`, `{ui.Event}`, `-> ui.Window`). Qualified names are not checked by the compiler, which never reads other files; see [Modules](modules.md#exporting-types).
+- A qualified name such as `ui.Event` may be used wherever a type is allowed (`local e: ui.Event`, `{ui.Event}`, `-> ui.Window`). A qualified name is checked against the types the required file exports, and a name it does not export is an error (`E0007`); see [Modules](modules.md#exporting-types).
+- A `struct` or an `enum` declares a type of its own. `local s: Shape = Shape.Circle(1)` is fine, `local s: Shape = 5` is an error, and so is passing a number to a `Shape` parameter or returning one from a function declared `: Shape`. A table the checker cannot see into is not judged. `export enum` makes the enum a type for importing files (`mod.Shape`).
 
 ### Strict mode
 

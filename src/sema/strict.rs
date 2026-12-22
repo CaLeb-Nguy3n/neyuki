@@ -7,8 +7,9 @@
 //! an error (`E0006`), with a suggestion when a field is close. Tables the
 //! checker only inferred from a literal, `table`, `any` and map types stay
 //! loose. A type name that is no built-in, no `type` declaration in scope and
-//! no qualified name (`ui.Event`, which lives in a file the checker never
-//! reads) is an error too (`E0007`).
+//! qualified name is an error too (`E0007`). A qualified name (`ui.Event`) is
+//! checked in every file, strict or not, against what the required file
+//! exports (see `sema::modules`).
 //!
 //! The field set of a closed type comes from `closed_fields`, the single
 //! place that decides what counts as one; a nominal type with a fixed field
@@ -20,6 +21,7 @@ use crate::diagnostics::diagnostic::Diagnostic;
 use crate::diagnostics::error_code::ErrorCode;
 use crate::diagnostics::span::Span;
 use crate::sema::analyzer::SemanticAnalyzer;
+use crate::sema::modules::Qualified;
 use crate::sema::symbol::SymbolKind;
 use crate::sema::types::NeyukiType;
 
@@ -112,32 +114,42 @@ impl<'a> SemanticAnalyzer<'a> {
         self.diagnostics.push(diag);
     }
 
-    /// In strict mode, reports every name in the annotation `text` that is
-    /// neither built in, nor declared by a `type` in scope, nor qualified.
+    /// Reports every name in the annotation `text` that is not a type. A
+    /// qualified name (`mod.T`) is checked against the types the required
+    /// file exports. In strict mode a plain name must also be built in or
+    /// declared by a `type`, `struct` or `enum` in scope.
     pub(super) fn check_type_names(&mut self, text: &str) {
-        if !self.strict {
+        if !self.strict && !text.contains('.') {
             return;
         }
         let mut unknown = Vec::new();
         self.collect_unknown_types(&TypeExpr::parse(text), &mut unknown);
-        for name in unknown {
+        for (name, help) in unknown {
             let span = self.find_ident_span(&name);
             let diag = Diagnostic::error(format!("unknown type '{}'", name))
                 .with_code(ErrorCode::E0007)
                 .with_label(span, "no such type")
-                .with_help(format!(
-                    "declare it with 'type {} = ...', or fix the spelling",
-                    name
-                ));
+                .with_help(help);
             self.diagnostics.push(diag);
         }
     }
 
-    fn collect_unknown_types(&self, ty: &TypeExpr, out: &mut Vec<String>) {
+    /// The names in `ty` that are not types, each with a help line.
+    fn collect_unknown_types(&self, ty: &TypeExpr, out: &mut Vec<(String, String)>) {
         match ty {
             TypeExpr::Named(name) => {
-                if !self.is_known_type_name(name) && !out.contains(name) {
-                    out.push(name.clone());
+                if out.iter().any(|(known, _)| known == name) {
+                    return;
+                }
+                if name.contains('.') {
+                    if let Some(Qualified::Unknown(help)) = self.resolve_qualified(name) {
+                        out.push((name.clone(), help));
+                    }
+                } else if self.strict && !self.is_known_type_name(name) {
+                    out.push((
+                        name.clone(),
+                        format!("declare it with 'type {} = ...', or fix the spelling", name),
+                    ));
                 }
             }
             TypeExpr::Optional(inner) | TypeExpr::Array(inner) => {

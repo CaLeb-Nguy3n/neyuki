@@ -13,6 +13,7 @@ use crate::diagnostics::diagnostic::Diagnostic;
 use crate::diagnostics::error_code::ErrorCode;
 use crate::diagnostics::span::Span;
 use crate::sema::infer::resolve_local_many_slot;
+use crate::sema::modules::require_target;
 use crate::sema::scope::{ScopeKind, ScopeManager};
 use crate::sema::symbol::{Symbol, SymbolKind};
 use crate::sema::type_env::required_params;
@@ -81,6 +82,11 @@ pub struct SemanticAnalyzer<'a> {
     pub(super) matches: Option<&'a MatchPool>,
     /// Strict mode: closed typed records, declared type names.
     pub(super) strict: bool,
+    /// The file being checked, which `require` in it is resolved from. Empty
+    /// when there is none, and then other files' types are not looked up.
+    pub(super) path: String,
+    /// The files read so far for the types they export.
+    pub(super) modules: crate::sema::modules::ModuleCache,
 }
 
 impl<'a> SemanticAnalyzer<'a> {
@@ -97,7 +103,16 @@ impl<'a> SemanticAnalyzer<'a> {
             attributes: None,
             matches: None,
             strict: false,
+            path: String::new(),
+            modules: Default::default(),
         }
+    }
+
+    /// Names the file being checked, so the types of the files it requires
+    /// can be looked up (see `sema::modules`).
+    pub fn with_path(mut self, path: &str) -> Self {
+        self.path = path.to_string();
+        self
     }
 
     /// Turns strict mode on or off (see `sema::strict`).
@@ -202,6 +217,7 @@ impl<'a> SemanticAnalyzer<'a> {
         }
 
         self.declare_structs(statements);
+        self.declare_enums(statements);
 
         // Pre-pass: hoist function declarations in current scope for mutual recursion & forward references
         for stmt in statements {
@@ -332,6 +348,11 @@ impl<'a> SemanticAnalyzer<'a> {
                     && let Some(sym) = self.scope_mgr.lookup_mut(name)
                 {
                     sym.enum_decl = Some(decl.clone());
+                }
+                if let Some(module) = initializer.as_ref().and_then(require_target)
+                    && let Some(sym) = self.scope_mgr.lookup_mut(name)
+                {
+                    sym.required_module = Some(module);
                 }
             }
             Stmt::LocalMany {
@@ -519,6 +540,11 @@ impl<'a> SemanticAnalyzer<'a> {
             AssignTarget::Variable(name) => {
                 let span = self.find_ident_span(name);
                 let val_type = self.infer_expr_type(value);
+                let conflict = self
+                    .scope_mgr
+                    .lookup(name)
+                    .and_then(|sym| sym.declared_type.as_ref())
+                    .is_some_and(|declared| self.nominal_conflict(&val_type, declared));
 
                 if let Some(sym) = self.scope_mgr.lookup_mut(name) {
                     sym.assigned_count += 1;
@@ -534,7 +560,7 @@ impl<'a> SemanticAnalyzer<'a> {
                         self.diagnostics.push(diag);
                     } else if let Some(decl_type) = &sym.declared_type
                         && val_type != NeyukiType::Any
-                        && !val_type.is_assignable_to(decl_type)
+                        && (conflict || !val_type.is_assignable_to(decl_type))
                     {
                         let diag = Diagnostic::error(format!(
                             "type mismatch in assignment to '{}': expected '{}', found '{}'",
@@ -759,7 +785,7 @@ impl<'a> SemanticAnalyzer<'a> {
             let init_type = self.infer_expr_type(init);
             if let Some(decl_type) = &declared_type
                 && init_type != NeyukiType::Any
-                && !init_type.is_assignable_to(decl_type)
+                && !self.assignable(&init_type, decl_type)
             {
                 let diag = Diagnostic::error(format!(
                     "type mismatch: variable '{}' declared as '{}' but initialized with '{}'",
@@ -931,7 +957,7 @@ impl<'a> SemanticAnalyzer<'a> {
                             self.find_expr_span(&exprs[exprs.len() - 1]),
                         ),
                     };
-                    if actual_ret != NeyukiType::Any && !actual_ret.is_assignable_to(want) {
+                    if actual_ret != NeyukiType::Any && !self.assignable(&actual_ret, want) {
                         let diag = Diagnostic::error(format!(
                             "type mismatch: function declared with return type '{}' returns '{}'",
                             want.display_name(),

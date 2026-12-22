@@ -1,0 +1,18 @@
+-- A module that exports every kind of type, for the checker's tests of
+-- `mod.T` annotations. Types are erased: requiring it returns only the table
+-- below.
+type Hidden = { secret: string }
+
+export type Point = { x: number, y: number }
+export type Id = number | string
+export type Holder = { at: Point, hidden: Hidden, id: Id }
+
+export struct Pair {
+    a: number,
+    b: number,
+}
+
+export enum Shape { Circle(r), Rect(w, h), Empty }
+enum Private { One, Two }
+
+return { Shape = Shape, Pair = Pair, Private = Private }

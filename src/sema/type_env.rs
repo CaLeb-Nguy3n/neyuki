@@ -8,6 +8,7 @@ use crate::diagnostics::diagnostic::Diagnostic;
 use crate::diagnostics::error_code::ErrorCode;
 use crate::diagnostics::span::Span;
 use crate::sema::analyzer::SemanticAnalyzer;
+use crate::sema::modules::Qualified;
 use crate::sema::scope::TypeAlias;
 use crate::sema::types::NeyukiType;
 
@@ -18,7 +19,9 @@ const ALIAS_EXPANSION_BUDGET: usize = 512;
 
 impl<'a> SemanticAnalyzer<'a> {
     pub(super) fn parse_ty(&self, text: &str) -> NeyukiType {
-        if !self.scope_mgr.has_types() {
+        // A qualified name (`mod.T`) is looked up even when the file has no
+        // types of its own.
+        if !self.scope_mgr.has_types() && !text.contains('.') {
             return NeyukiType::parse(text);
         }
         let mut active = Vec::new();
@@ -39,11 +42,21 @@ impl<'a> SemanticAnalyzer<'a> {
     ) -> TypeExpr {
         match ty {
             TypeExpr::Named(name) => {
+                if name.contains('.') {
+                    return match self.resolve_qualified(name) {
+                        Some(Qualified::Alias(expanded)) => expanded,
+                        Some(Qualified::Nominal(canonical)) => TypeExpr::Named(canonical),
+                        // Unknown names are reported where the annotation is
+                        // checked; here they stay unchecked.
+                        Some(Qualified::Unknown(_)) | None => TypeExpr::Any,
+                    };
+                }
                 let Some(alias) = self.scope_mgr.lookup_type(name) else {
                     return ty.clone();
                 };
-                // A struct is its own type, not a name for another one.
-                if alias.structure.is_some() {
+                // A struct or an enum is its own type, not a name for
+                // another one.
+                if alias.structure.is_some() || alias.enumeration.is_some() {
                     return ty.clone();
                 }
                 if active.contains(name) || *budget == 0 {
@@ -126,6 +139,7 @@ impl<'a> SemanticAnalyzer<'a> {
             ty: TypeExpr::parse(ty),
             span,
             structure: None,
+            enumeration: None,
         };
         if let Err(orig_span) = self.scope_mgr.define_type(name, alias) {
             let diag = Diagnostic::error(format!("duplicate type '{}' in the same scope", name))
