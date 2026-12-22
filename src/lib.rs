@@ -5,6 +5,7 @@ pub mod compiler;
 pub mod dap;
 pub mod dap_json;
 pub mod diagnostics;
+pub mod directives;
 pub mod fmt;
 pub mod lexer;
 pub mod lint;

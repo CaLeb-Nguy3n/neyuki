@@ -16,6 +16,13 @@ use crate::diagnostics::span::Span;
 /// parser recovers from syntax errors, all collected syntax diagnostics are
 /// returned together.
 pub fn lint_source(source: &str) -> Vec<Diagnostic> {
+    lint_source_in(source, "")
+}
+
+/// Like `lint_source` for the file `path`. The strict mode is the file's own
+/// `--!strict` / `--!nonstrict` header, or else the `[check] strict` setting
+/// of the project the file is in.
+pub fn lint_source_in(source: &str, path: &str) -> Vec<Diagnostic> {
     let parsed = crate::compiler::parse_with_recovery(source);
     let mut diagnostics = if parsed.errors.is_empty() {
         crate::sema::analyze_for_lint(
@@ -24,6 +31,7 @@ pub fn lint_source(source: &str) -> Vec<Diagnostic> {
             &parsed.spans,
             &parsed.attributes,
             &parsed.matches,
+            crate::compiler::is_strict(source, path),
         )
     } else {
         parsed
@@ -168,7 +176,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         fs::read_to_string(path).map_err(|err| format!("failed to read '{}': {}", path, err))?
     };
 
-    let diagnostics = lint_source(&source);
+    let diagnostics = lint_source_in(&source, path);
     let has_errors = diagnostics.iter().any(|d| d.severity == Severity::Error);
     if json {
         println!("{}", diagnostics_json(&diagnostics));

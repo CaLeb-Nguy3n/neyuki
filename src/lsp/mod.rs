@@ -568,6 +568,37 @@ fn char_col_to_utf16_col(line: &str, char_col_0_based: usize) -> usize {
         .sum()
 }
 
+/// The file a `file://` URI names, so the project's `neyuki.toml` can be
+/// found from it. Other URIs (`untitled:`) name no file and give `""`.
+fn uri_to_path(uri: &str) -> String {
+    let Some(rest) = uri.strip_prefix("file://") else {
+        return String::new();
+    };
+    // `file://host/path` keeps no host.
+    let rest = rest.find('/').map_or("", |i| &rest[i..]);
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = rest.get(i + 1..i + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let path = String::from_utf8_lossy(&out).into_owned();
+    // `file:///C:/x` has a slash before the drive letter.
+    match path.as_bytes() {
+        [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => path[1..].to_string(),
+        _ => path,
+    }
+}
+
 /// `DiagnosticTag.Unnecessary`.
 const TAG_UNNECESSARY: f64 = 1.0;
 
@@ -575,7 +606,7 @@ const TAG_UNNECESSARY: f64 = 1.0;
 /// the same checks and codes, severities mapped to LSP's four levels, the
 /// help text under the message and UTF-16 columns.
 fn create_publish_diagnostics(uri: &str, content: &str) -> Json {
-    let diags = crate::lint::lint_source(content);
+    let diags = crate::lint::lint_source_in(content, &uri_to_path(uri));
     let mut diag_items = Vec::new();
     let doc_lines: Vec<&str> = content.lines().collect();
 

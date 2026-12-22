@@ -18,14 +18,24 @@ for _, name in ipairs(BUNDLED) do
     IS_BUNDLED[name] = true
 end
 
--- Whether a `--!importall` line comes before the first line of code.
+-- Whether the file's header asks for `--!importall`: the header is the blank
+-- and comment lines before the first line of code, and each `--!` line in it
+-- may name several directives (`--!strict, importall`), as `src/directives.rs`
+-- reads them. A malformed directive names nothing here; Rust reports it.
 function ImportAllM.has_import_all(source: string): boolean
+    local found = false
     for line in (source .. "\n"):gmatch("([^\n]*)\n") do
         local trimmed = line:trim()
-        if trimmed != "" and trimmed:sub(1, 2) != "--" then return false end
-        if trimmed == "--!importall" then return true end
+        if trimmed != "" and trimmed:sub(1, 2) != "--" then return found end
+        if trimmed:sub(1, 3) == "--!" then
+            for item in trimmed:sub(4):gmatch("[^,]+") do
+                local name = item:trim()
+                if name:sub(1, 3) == "--!" then name = name:sub(4):trim() end
+                if name == "importall" then found = true end
+            end
+        end
     end
-    return false
+    return found
 end
 
 -- The walk ------------------------------------------------------------------

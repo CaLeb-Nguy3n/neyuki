@@ -79,6 +79,8 @@ pub struct SemanticAnalyzer<'a> {
     pub(super) spans: Option<&'a SpanPool>,
     pub(super) attributes: Option<&'a AttributePool>,
     pub(super) matches: Option<&'a MatchPool>,
+    /// Strict mode: closed typed records, declared type names.
+    pub(super) strict: bool,
 }
 
 impl<'a> SemanticAnalyzer<'a> {
@@ -94,7 +96,14 @@ impl<'a> SemanticAnalyzer<'a> {
             spans: None,
             attributes: None,
             matches: None,
+            strict: false,
         }
+    }
+
+    /// Turns strict mode on or off (see `sema::strict`).
+    pub fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
     }
 
     /// Uses the parser's node positions to place diagnostics; without them
@@ -351,6 +360,9 @@ impl<'a> SemanticAnalyzer<'a> {
                 ..
             } => {
                 let ret_ty = return_type.as_deref().map(|t| self.parse_ty(t));
+                if let Some(t) = return_type.as_deref() {
+                    self.check_type_names(t);
+                }
                 if let Some((object, _)) = name.as_deref().and_then(|n| n.split_once('.')) {
                     // `function t.f()` and `function t:m()` store into a
                     // field of `t`; they read `t` and declare nothing.
@@ -388,16 +400,7 @@ impl<'a> SemanticAnalyzer<'a> {
                 self.current_return_type = ret_ty;
 
                 for param in params {
-                    let span = self.find_ident_span(&param.name);
-                    let decl_ty = param.type_name.as_deref().map(|t| self.parse_ty(t));
-                    let sym = Symbol::new(
-                        param.name.clone(),
-                        SymbolKind::Parameter,
-                        false,
-                        decl_ty,
-                        span,
-                    );
-                    let _ = self.scope_mgr.define(sym);
+                    self.define_param(param);
                 }
 
                 self.analyze_block(body);
@@ -465,13 +468,31 @@ impl<'a> SemanticAnalyzer<'a> {
                 self.analyze_return(exprs);
             }
             // Declared by the pre-pass of the block that holds it.
-            Stmt::TypeAlias { .. } => {}
+            Stmt::TypeAlias { ty, .. } => self.check_type_names(ty),
             Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Goto { .. } | Stmt::Label { .. } => {
             }
             Stmt::Expr { expr: e, .. } => {
                 self.analyze_expr(e);
             }
         }
+    }
+
+    /// Declares a parameter in the current (function) scope.
+    fn define_param(&mut self, param: &Param) {
+        let span = self.find_ident_span(&param.name);
+        if let Some(t) = param.type_name.as_deref() {
+            self.check_type_names(t);
+        }
+        let decl_ty = param.type_name.as_deref().map(|t| self.parse_ty(t));
+        let mut sym = Symbol::new(
+            param.name.clone(),
+            SymbolKind::Parameter,
+            false,
+            decl_ty,
+            span,
+        );
+        sym.declared_as = param.type_name.clone();
+        let _ = self.scope_mgr.define(sym);
     }
 
     fn check_assign_target(&mut self, target: &AssignTarget, value: &Expr) {
@@ -544,8 +565,10 @@ impl<'a> SemanticAnalyzer<'a> {
                     self.diagnostics.push(diag);
                 }
             }
-            AssignTarget::Member { object, .. } => {
+            AssignTarget::Member { object, field } => {
                 self.analyze_expr(object);
+                let span = self.find_ident_span(field);
+                self.check_field_access(object, field, span);
             }
             AssignTarget::Index { object, index } => {
                 self.analyze_expr(object);
@@ -601,8 +624,12 @@ impl<'a> SemanticAnalyzer<'a> {
                     self.analyze_expr(a);
                 }
             }
-            Expr::Member { object, .. } => {
+            Expr::Member { object, field, .. } => {
                 self.analyze_expr(object);
+                if self.strict {
+                    let span = self.find_expr_span(expr);
+                    self.check_field_access(object, field, span);
+                }
             }
             Expr::Index { object, index, .. } => {
                 self.analyze_expr(object);
@@ -629,16 +656,7 @@ impl<'a> SemanticAnalyzer<'a> {
                 let prev_ret = self.current_return_type.take();
                 self.scope_mgr.enter_scope(ScopeKind::Function);
                 for param in params {
-                    let span = self.find_ident_span(&param.name);
-                    let decl_ty = param.type_name.as_deref().map(|t| self.parse_ty(t));
-                    let sym = Symbol::new(
-                        param.name.clone(),
-                        SymbolKind::Parameter,
-                        false,
-                        decl_ty,
-                        span,
-                    );
-                    let _ = self.scope_mgr.define(sym);
+                    self.define_param(param);
                 }
                 self.analyze_block(body);
                 self.check_unused_symbols();
@@ -676,6 +694,9 @@ impl<'a> SemanticAnalyzer<'a> {
             self.check_shadowing(name, span);
         }
 
+        if let Some(t) = type_name {
+            self.check_type_names(t);
+        }
         let declared_type = type_name.map(|t| self.parse_ty(t));
 
         let mut sym = Symbol::new(
@@ -685,6 +706,7 @@ impl<'a> SemanticAnalyzer<'a> {
             declared_type.clone(),
             span,
         );
+        sym.declared_as = type_name.map(str::to_string);
         sym.allow_unused = allow_unused;
         sym.deprecated = deprecated;
         if let Some(init) = initializer {
@@ -830,8 +852,10 @@ impl<'a> SemanticAnalyzer<'a> {
                     self.diagnostics.push(diag);
                 }
             }
-            AssignTarget::Member { object, .. } => {
+            AssignTarget::Member { object, field } => {
                 self.analyze_expr(object);
+                let span = self.find_ident_span(field);
+                self.check_field_access(object, field, span);
             }
             AssignTarget::Index { object, index } => {
                 self.analyze_expr(object);

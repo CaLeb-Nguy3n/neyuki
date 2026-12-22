@@ -7,6 +7,7 @@ pub mod exhaustive;
 pub mod generics;
 pub mod infer;
 pub mod scope;
+pub mod strict;
 pub mod symbol;
 pub mod type_env;
 pub mod types;
@@ -43,10 +44,20 @@ pub fn analyze_with_spans_and_attrs(
     source: &str,
     spans: &crate::ast::span::SpanPool,
     attributes: &crate::ast::attr::AttributePool,
+    strict: bool,
 ) -> Vec<Diagnostic> {
     let mut analyzer = SemanticAnalyzer::new(source)
         .with_spans(spans)
-        .with_attributes(attributes);
+        .with_attributes(attributes)
+        .with_strict(strict);
+    analyzer.analyze_program(statements);
+    analyzer.diagnostics
+}
+
+/// Like `analyze`, in strict mode: unknown fields on typed records and
+/// unknown type names are errors.
+pub fn analyze_strict(statements: &[Stmt], source: &str) -> Vec<Diagnostic> {
+    let mut analyzer = SemanticAnalyzer::new(source).with_strict(true);
     analyzer.analyze_program(statements);
     analyzer.diagnostics
 }
@@ -60,11 +71,13 @@ pub fn analyze_for_lint(
     spans: &crate::ast::span::SpanPool,
     attributes: &crate::ast::attr::AttributePool,
     matches: &crate::ast::matching::MatchPool,
+    strict: bool,
 ) -> Vec<Diagnostic> {
     let mut analyzer = SemanticAnalyzer::new(source)
         .with_spans(spans)
         .with_attributes(attributes)
-        .with_matches(matches);
+        .with_matches(matches)
+        .with_strict(strict);
     analyzer.analyze_program(statements);
     analyzer.diagnostics
 }

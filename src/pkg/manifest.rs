@@ -27,6 +27,8 @@ pub struct PackageManifest {
     pub native: Option<NativeManifest>,
     /// The `[fmt]` section read by `neyuki fmt`.
     pub fmt: FmtManifest,
+    /// `[check]`: how strictly the project's files are checked.
+    pub check: CheckManifest,
 }
 
 /// How `neyuki fmt` spells blocks.
@@ -68,6 +70,21 @@ impl FromStr for BlockStyle {
 pub struct FmtManifest {
     /// `block_style = "then-end" | "braces"` (unset: `then-end`).
     pub block_style: Option<BlockStyle>,
+}
+
+/// `[check]`: project-wide checker settings. A file's own `--!strict` or
+/// `--!nonstrict` header overrides them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckManifest {
+    /// Strict mode: unknown fields on typed records and unknown type names
+    /// are errors (default: false).
+    pub strict: bool,
+}
+
+impl CheckManifest {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// `[app]`: how `neyuki build` packages the project as a desktop app.
@@ -136,6 +153,7 @@ impl Default for PackageManifest {
             app: AppManifest::default(),
             native: None,
             fmt: FmtManifest::default(),
+            check: CheckManifest::default(),
         }
     }
 }
@@ -172,6 +190,7 @@ impl PackageManifest {
                     "scripts" => "scripts",
                     "app" => "app",
                     "fmt" => "fmt",
+                    "check" => "check",
                     "native" | "native.targets" => {
                         manifest.native.get_or_insert_with(NativeManifest::default);
                         "native"
@@ -220,6 +239,20 @@ impl PackageManifest {
                     if key == "block_style" {
                         manifest.fmt.block_style =
                             Some(val.parse().map_err(|e| format!("[fmt] {}", e))?);
+                    }
+                }
+                "check" => {
+                    if key == "strict" {
+                        manifest.check.strict = match val {
+                            "true" => true,
+                            "false" => false,
+                            other => {
+                                return Err(format!(
+                                    "[check] strict must be true or false, found '{}'",
+                                    other
+                                ));
+                            }
+                        };
                     }
                 }
                 "app" => {
@@ -317,6 +350,11 @@ impl PackageManifest {
             out.push_str(&format!("block_style = \"{}\"\n\n", style.as_str()));
         }
 
+        if !self.check.is_empty() {
+            out.push_str("[check]\n");
+            out.push_str(&format!("strict = {}\n\n", self.check.strict));
+        }
+
         if let Some(native) = &self.native {
             native.serialize(&mut out);
         }
@@ -343,5 +381,74 @@ mod fmt_tests {
     fn fmt_unknown_block_style_is_an_error() {
         let err = PackageManifest::parse("[fmt]\nblock_style = \"curly\"\n").unwrap_err();
         assert!(err.contains("curly") && err.contains("then-end"), "{}", err);
+    }
+}
+
+/// Whether the project `file` belongs to checks strictly: the nearest
+/// `neyuki.toml` in its directory or above says `[check] strict = true`. A
+/// path that is not an existing file (a chunk name such as `repl`), a missing
+/// or unreadable manifest and an unset key all mean `false`.
+pub fn project_strict(file: &std::path::Path) -> bool {
+    if !file.is_file() {
+        return false;
+    }
+    let Ok(file) = file.canonicalize() else {
+        return false;
+    };
+    let Some(dir) = file.parent() else {
+        return false;
+    };
+    project_strict_in(dir)
+}
+
+/// Like `project_strict`, for the directory a file is in. Read on every call,
+/// so a long-running editor server sees a changed `neyuki.toml`.
+pub fn project_strict_in(dir: &std::path::Path) -> bool {
+    match std::fs::read_to_string(dir.join("neyuki.toml")) {
+        Ok(text) => PackageManifest::parse(&text).is_ok_and(|m| m.check.strict),
+        Err(_) => dir.parent().is_some_and(project_strict_in),
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::*;
+
+    #[test]
+    fn check_strict_defaults_to_false() {
+        let m = PackageManifest::parse("[package]\nname = \"a\"\n").unwrap();
+        assert!(!m.check.strict);
+        assert!(!m.serialize().contains("[check]"));
+    }
+
+    #[test]
+    fn check_strict_is_read_and_round_trips() {
+        let m =
+            PackageManifest::parse("[package]\nname = \"a\"\n\n[check]\nstrict = true\n").unwrap();
+        assert!(m.check.strict);
+        let again = PackageManifest::parse(&m.serialize()).unwrap();
+        assert!(again.check.strict);
+        let off = PackageManifest::parse("[check]\nstrict = false\n").unwrap();
+        assert!(!off.check.strict);
+        assert!(PackageManifest::parse("[check]\nstrict = maybe\n").is_err());
+    }
+
+    #[test]
+    fn project_strict_finds_the_nearest_manifest() {
+        let root = std::env::temp_dir().join(format!("neyuki_strict_{}", std::process::id()));
+        let sub = root.join("src").join("deep");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join("neyuki.toml"), "[check]\nstrict = true\n").unwrap();
+        std::fs::write(sub.join("a.nyk"), "").unwrap();
+        assert!(project_strict(&sub.join("a.nyk")));
+        // A nearer manifest wins.
+        std::fs::write(
+            root.join("src").join("neyuki.toml"),
+            "[package]\nname = \"x\"\n",
+        )
+        .unwrap();
+        assert!(!project_strict(&sub.join("a.nyk")));
+        assert!(!project_strict(&sub.join("missing.nyk")));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

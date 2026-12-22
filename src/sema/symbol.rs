@@ -19,6 +19,9 @@ pub struct Symbol {
     pub kind: SymbolKind,
     pub is_const: bool,
     pub declared_type: Option<NeyukiType>,
+    /// The annotation as written (`Point`, `{ x: number }?`), which names the
+    /// type in strict-mode messages.
+    pub declared_as: Option<String>,
     pub inferred_type: NeyukiType,
     pub span: Span,
     pub used: bool,
@@ -48,6 +51,7 @@ impl Symbol {
             kind,
             is_const,
             declared_type,
+            declared_as: None,
             inferred_type,
             span,
             used: false,

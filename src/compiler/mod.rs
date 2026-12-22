@@ -47,12 +47,13 @@ fn finalize_parsed_stmts(
     source: &str,
     spans: &crate::ast::span::SpanPool,
     run_import_all: bool,
-) -> Result<(), String> {
-    crate::ast::visitor::check_ast_sanity(stmts)?;
+) -> Result<(), (usize, String)> {
+    let directives = crate::directives::parse(source).map_err(|e| (e.line, e.message))?;
+    crate::ast::visitor::check_ast_sanity(stmts).map_err(|e| (1, e))?;
     crate::ast::visitor_mut::normalize_ast(stmts);
-    if run_import_all && has_import_all(source) {
+    if run_import_all && directives.import_all {
         let undeclared = crate::sema::undeclared_names(stmts, source, spans);
-        stmts.splice(0..0, bundled_imports(&undeclared)?);
+        stmts.splice(0..0, bundled_imports(&undeclared).map_err(|e| (1, e))?);
     }
     Ok(())
 }
@@ -134,7 +135,7 @@ pub fn parse(source: &str) -> Result<Parsed, String> {
         }))
         .map_err(map_panic_payload)??;
 
-    finalize_parsed_stmts(&mut stmts, source, &pool, true)?;
+    finalize_parsed_stmts(&mut stmts, source, &pool, true).map_err(|(_, e)| e)?;
     Ok(Parsed {
         stmts,
         lines: Rc::new(pool.start_lines()),
@@ -168,8 +169,8 @@ pub fn parse_with_recovery(source: &str) -> ParsedRecovery {
         }
     };
 
-    if let Err(err) = finalize_parsed_stmts(&mut stmts, source, &pool, errors.is_empty()) {
-        errors.push(crate::parser::ParseError::new(1, 1, err));
+    if let Err((line, err)) = finalize_parsed_stmts(&mut stmts, source, &pool, errors.is_empty()) {
+        errors.push(crate::parser::ParseError::new(line, 1, err));
     }
 
     ParsedRecovery {
@@ -182,13 +183,20 @@ pub fn parse_with_recovery(source: &str) -> ParsedRecovery {
     }
 }
 
-/// Whether a `--!importall` line comes before the first line of code.
+/// Whether the file's header asks for `--!importall`.
 pub(crate) fn has_import_all(source: &str) -> bool {
-    source
-        .lines()
-        .map(str::trim)
-        .take_while(|line| line.is_empty() || line.starts_with("--"))
-        .any(|line| line == "--!importall")
+    crate::directives::has_import_all(source)
+}
+
+/// Whether `source`, compiled as `chunk`, is checked in strict mode: its own
+/// `--!strict` / `--!nonstrict` header decides, otherwise the `[check]
+/// strict` setting of the project the file is in (a `neyuki.toml` in its
+/// directory or above), otherwise no.
+pub fn is_strict(source: &str, chunk: &str) -> bool {
+    match crate::directives::parse(source).ok().and_then(|d| d.strict) {
+        Some(strict) => strict,
+        None => crate::pkg::manifest::project_strict(std::path::Path::new(chunk)),
+    }
 }
 
 /// One `local name = require("@neyuki/name")` per bundled module in `names`.
@@ -263,9 +271,13 @@ fn check(
     attributes: Option<&crate::ast::attr::AttributePool>,
 ) -> Result<(), String> {
     let diags = match (spans, attributes) {
-        (Some(spans), Some(attrs)) => {
-            crate::sema::analyze_with_spans_and_attrs(statements, source, spans, attrs)
-        }
+        (Some(spans), Some(attrs)) => crate::sema::analyze_with_spans_and_attrs(
+            statements,
+            source,
+            spans,
+            attrs,
+            is_strict(source, chunk),
+        ),
         (Some(spans), None) => crate::sema::analyze_with_spans(statements, source, spans),
         _ => crate::sema::analyze(statements, source),
     };
@@ -512,6 +524,64 @@ mod tests {
         assert!(run("print(1)\n--!importall\nreturn fs").is_err());
         assert!(run("--!importall now\nreturn fs").is_err());
         assert!(run("-- about\n\n--!importall\nreturn fs").is_ok());
+    }
+
+    const TYPO: &str = "type P = { name: string }\nlocal p: P = { name = \"a\" }\nreturn p.nmae";
+
+    #[test]
+    fn strict_header_makes_unknown_fields_errors() {
+        let run = |code: &str| compile_program(code, "test", Options::RUN);
+        assert!(run(TYPO).is_ok());
+        let err = run(&format!("--!strict\n{TYPO}")).unwrap_err();
+        assert!(err.contains("unknown field 'nmae' on P"), "{err}");
+        assert!(err.contains("did you mean 'name'?"), "{err}");
+        assert!(run(&format!("--!nonstrict\n{TYPO}")).is_ok());
+    }
+
+    #[test]
+    fn directives_stack_in_any_order_and_as_a_list() {
+        let run = |code: &str| compile_program(code, "test", Options::RUN);
+        assert!(run(&format!("--!strict\n--!importall\n{TYPO}")).is_err());
+        assert!(run("--!importall\n--!strict\nreturn fs").is_ok());
+        assert!(run(&format!("--!strict, importall\n{TYPO}")).is_err());
+        assert!(run("--!importall, strict\nreturn fs").is_ok());
+        assert!(run("--!nonstrict, importall\nreturn fs").is_ok());
+    }
+
+    #[test]
+    fn bad_directives_are_errors() {
+        let run = |code: &str| compile_program(code, "test", Options::RUN);
+        assert!(run("--!strict\n--!nonstrict\nreturn 1").is_err());
+        assert!(run("--!strict, nonstrict\nreturn 1").is_err());
+        let err = run("--!stict\nreturn 1").unwrap_err();
+        assert!(err.contains("unknown directive"), "{err}");
+        // The lint reports it as a syntax error on its own line.
+        let diags = crate::lint::lint_source("-- hi\n--!bogus\nreturn 1");
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].message.contains("unknown directive"));
+        assert_eq!(diags[0].primary_label.as_ref().unwrap().span.start.line, 2);
+    }
+
+    #[test]
+    fn the_project_manifest_sets_the_default_and_a_header_overrides_it() {
+        let root = std::env::temp_dir().join(format!("neyuki_strict_proj_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("neyuki.toml"), "[check]\nstrict = true\n").unwrap();
+        let file = root.join("main.nyk");
+        std::fs::write(&file, "").unwrap();
+        let chunk = file.to_string_lossy().into_owned();
+
+        let run = |code: &str| compile_program(code, &chunk, Options::RUN);
+        assert!(run(TYPO).is_err());
+        assert!(run(&format!("--!nonstrict\n{TYPO}")).is_ok());
+        assert!(run(&format!("--!strict\n{TYPO}")).is_err());
+        assert!(!crate::lint::lint_source_in(TYPO, &chunk).is_empty());
+        assert!(crate::lint::lint_source_in(TYPO, "").is_empty());
+
+        std::fs::write(root.join("neyuki.toml"), "[check]\nstrict = false\n").unwrap();
+        assert!(run(TYPO).is_ok());
+        assert!(run(&format!("--!strict\n{TYPO}")).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -93,8 +93,53 @@ local bad: Point = 5                               -- rejected
 - The right-hand side may continue on the following lines, either inside `{ }` or after a leading or trailing `|` or `->`.
 - Generic aliases (`type Box<T> = ...`) are not supported yet and are a compile error.
 - A declaration is erased when the program is compiled: it produces no code and no value.
-- A name that no `type` declares, such as `Window` in `self: Window`, is still accepted without being checked, as before.
+- A name that no `type` declares, such as `Window` in `self: Window`, is accepted without being checked, unless the file is [strict](#strict-mode).
 - A qualified name such as `ui.Event` may be used wherever a type is allowed (`local e: ui.Event`, `{ui.Event}`, `-> ui.Window`). Qualified names are not checked by the compiler, which never reads other files; see [Modules](modules.md#exporting-types).
+
+### Strict mode
+
+By default a typed record is only checked where a value is assigned to it: `p.nmae` on a `p: P` passes the checker and reads `nil`. A file in **strict mode** closes typed records and rejects names that no declaration backs:
+
+```lua
+--!strict
+type P = { name: string, age: number? }
+
+local p: P = { name = "ann" }
+print(p.nmae)       -- E0006: unknown field 'nmae' on P; did you mean 'name'?
+p.nmae = "bob"      -- E0006 as well: writes are checked too
+print(p.age)        -- fine: an optional field is still a field
+
+local w: Window = nil   -- E0007: unknown type 'Window'
+```
+
+- A value whose type was *declared* as a record, directly (`p: { name: string }`) or through any chain of `type` aliases, has exactly the fields its type lists. This covers variables, parameters, and the fields and elements of such values (`b.pos.z`, `b.trail[1].w`). `T?` is checked as `T`.
+- Everything else stays loose: a table the checker only inferred from a literal (`local t = { a = 1 }`), `table`, `any`, map types (`{[string]: number}`) and values of unknown type. Method calls (`p:run()`) are not checked, since methods usually live in a metatable.
+- A type name must be a built-in, a `type` in scope, or qualified (`ui.Event`, which is not checked since other files are never read). Anything else is an error.
+- The errors are ordinary checker errors: they are shown by `neyuki lint` and the language server, and they stop a script from running just like a type mismatch.
+
+Strict mode is set per project and per file. A project turns it on in `neyuki.toml`; the nearest `neyuki.toml` at or above a file decides, and the default is off:
+
+```toml
+[check]
+strict = true
+```
+
+A file overrides the project with a header directive, `--!strict` or `--!nonstrict`.
+
+#### Header directives
+
+`--!name` comments before the first line of code (only blank lines and other comments may precede them) are directives. Each goes on its own line, in any order, or several can share one line separated by commas:
+
+```lua
+--!strict
+--!importall
+```
+
+```lua
+--!strict, importall
+```
+
+The directives are `importall`, `strict` and `nonstrict`. An unknown directive is an error, and so is `--!strict` together with `--!nonstrict`. After the first line of code `--!` is an ordinary comment.
 
 `type` and `export` are only keywords at the start of a declaration, `type <Name> =` or `export type <Name> =`. Everywhere else they are ordinary names: `type(x)` is still the builtin, and `local type = 1`, `export = 1` and `export.foo()` mean what they always did.
 
@@ -399,7 +444,7 @@ print(geometry.area(2, 3))
 
 The standard libraries (`math`, `string`, `table`, `bit`, `buffer`, `coroutine`, `task`, `utf8`, `debug`, `json`, `os`) are always available as globals. The bundled modules are loaded with `require("@neyuki/name")`: `fs`, `io`, `http`, `net`, `crypto`, `toml`, `csv`, `profile` and `test`.
 
-A `--!importall` line before the first line of code makes every bundled module available under its own name, without a `require` for each:
+A `--!importall` [header directive](#header-directives) makes every bundled module available under its own name, without a `require` for each:
 
 ```lua
 --!importall
