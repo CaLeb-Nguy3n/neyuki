@@ -2,10 +2,10 @@
 //! `buffer`, `os`, `coroutine`, `task`, `bit` (also `bit32`), `utf8` and `json`
 //! libraries, which are globals and what `require("math")`
 //! or `require("@neyuki/math")` return, as in the VM; and the natives
-//! (`__io_*`, `__fs_*`, `__net_*`, `__crypto_*`, `__http_*`) that the bundled
-//! `lib/io.nyk`, `lib/fs.nyk`, `lib/net.nyk`, `lib/crypto.nyk` and
-//! `lib/http.nyk` modules are written on, which the compiler builds in like any
-//! other module when a script requires them.
+//! (`__io_*`, `__fs_*`, `__net_*`, `__crypto_*`, `__http_*`, `__toml_*`,
+//! `__csv_*`, `__yaml_*`) that the bundled `lib/*.nyk` modules are written on,
+//! which the compiler builds in like any other module when a script requires
+//! them.
 //!
 //! Every function here is a native (tag `TAG_NATIVE`) whose index follows
 //! the core builtins (see `native_entry`). A library is a frozen table of
@@ -18,8 +18,8 @@ use std::collections::HashMap;
 use crate::args::{set_field, table_of};
 use crate::{Func, NATIVES, NativeEntry, NykVal, Table};
 use crate::{
-    bitlib, bufferlib, corolib, cryptolib, fslib, httplib, iolib, jsonlib, mathlib, netlib, oslib,
-    strlib, tablelib, tasklib, utf8lib,
+    bitlib, bufferlib, corolib, cryptolib, csvlib, fslib, httplib, iolib, jsonlib, mathlib, netlib,
+    oslib, strlib, tablelib, tasklib, tomllib, utf8lib, yamllib,
 };
 
 /// A library function: `"<lib>.<name>"` goes into that library's table.
@@ -283,6 +283,15 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     intrinsic!("__crypto_uuid", cryptolib::uuid),
     intrinsic!("__crypto_encode", cryptolib::encode),
     intrinsic!("__crypto_decode", cryptolib::decode),
+    // @neyuki/toml, @neyuki/csv, @neyuki/yaml
+    intrinsic!("__toml_decode", tomllib::decode),
+    intrinsic!("__toml_encode", tomllib::encode),
+    intrinsic!("__csv_decode", csvlib::decode),
+    intrinsic!("__csv_encode", csvlib::encode),
+    intrinsic!("__yaml_decode", yamllib::decode),
+    intrinsic!("__yaml_decode_all", yamllib::decode_all),
+    intrinsic!("__yaml_encode", yamllib::encode),
+    intrinsic!("__yaml_null", yamllib::null),
 ];
 
 static NET_NATIVES: &[NativeEntry] = &[

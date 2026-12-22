@@ -58,7 +58,8 @@ pub const RUNTIME_LIBRARIES: &[&str] = &[
 
 /// The bundled `lib/*.nyk` modules a native build compiles in: those whose
 /// natives `libnyk_rt` has.
-pub const BUNDLED_IN_NATIVE: &[&str] = &["io", "fs", "net", "crypto", "http"];
+pub const BUNDLED_IN_NATIVE: &[&str] =
+    &["io", "fs", "net", "crypto", "http", "toml", "csv", "yaml"];
 
 /// One module of a project, compiled.
 pub struct ProjectModule {
@@ -404,7 +405,8 @@ fn resolve(
         return Ok(Resolved::Unsupported(format!(
             "require(\"{}\"): this standard library module is not available in native builds yet \
              (math, string, table, buffer, os, coroutine, task, bit, utf8, json, @neyuki/io, \
-             @neyuki/fs, @neyuki/net, @neyuki/crypto and @neyuki/http are)",
+             @neyuki/fs, @neyuki/net, @neyuki/crypto, @neyuki/http, @neyuki/toml, @neyuki/csv \
+             and @neyuki/yaml are)",
             spec
         )));
     }

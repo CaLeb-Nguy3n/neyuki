@@ -3533,3 +3533,72 @@ err(http.listen, { host = \"127.0.0.1\", port = 70000 })
         Expect::SameAsVm,
     );
 }
+
+#[test]
+fn toml_csv_yaml_match_the_vm() {
+    check_extern_case(
+        "toml_csv_yaml",
+        "\
+local toml = require(\"@neyuki/toml\")
+local csv = require(\"@neyuki/csv\")
+local yaml = require(\"@neyuki/yaml\")
+
+-- TOML decode + encode
+local tdoc = toml.decode([==[
+title = \"neyuki\"
+count = 0x2a
+flag = true
+when = 2026-12-20 08:30Z
+[server]
+host.name = 'localhost'
+ports = [80, 443]
+[[items]]
+name = \"a\"
+[[items]]
+name = \"b\"
+]==])
+print(tdoc.title, tdoc.count, tdoc.flag, tdoc.when, tdoc.server.host.name, tdoc.server.ports[2], tdoc.items[2].name)
+print(toml.encode({ b = 1, a = \"hi\", sub = { x = true }, list = { { k = 1 }, { k = 2 } } }))
+
+-- CSV decode + encode
+local rows = csv.decode(\"name,note\\r\\nalice,\\\"hi, \\\"\\\"bob\\\"\\\"\\\"\\r\\n\\r\\ncharlie,ok\\n\", { header = true })
+print(#rows, rows[1].name, rows[1].note, rows[2].name, rows[2].note)
+local semi = csv.decode(\"1;2;3\\n4;5;6\", { delimiter = \";\" })
+print(semi[1][2], semi[2][3])
+print(csv.encode({ { b = 2, a = \"x,y\" }, { b = 3, a = \"z\" } }, { columns = { \"a\", \"b\" } }))
+print(csv.encode({ { \"\" }, { \"a\", 10, true } }))
+
+-- YAML decode, decodeAll, shared null sentinel, anchors/merges, encode
+print(yaml.null == json.null, tostring(yaml.null))
+local ydoc = yaml.decode([[
+defaults: &def
+  host: localhost
+  port: 5432
+service:
+  <<: *def
+  port: 6432
+  empty: ~
+  norway: NO
+  hex: 0xFF
+  oct: 0o755
+  arr: [1, 2, 3]
+]], { keepNull = true })
+print(ydoc.service.host, ydoc.service.port, ydoc.service.empty == yaml.null, ydoc.service.norway, ydoc.service.hex, ydoc.service.oct, ydoc.service.arr[3])
+local docs = yaml.decodeAll(\"---\\na: 1\\n---\\nb: 2\\n\")
+print(#docs, docs[1].a, docs[2].b)
+print(yaml.encode({ b = \"yes\", a = { 1, 2 }, empty = yaml.null, note = \"line1\\nline2\\n\" }, { indent = 2 }))
+print(yaml.encode(json.array()))
+
+-- Error cases
+local function err(...) print(select(2, pcall(...))) end
+err(toml.decode, \"a = 1\\na = 2\")
+err(toml.encode, { 1, 2 })
+err(csv.decode, '\"unclosed')
+err(csv.decode, \"a,a\\n1,2\", { header = true })
+err(yaml.decode, \"a: 1\\na: 2\")
+err(yaml.decode, \"---\\n1\\n---\\n2\")
+err(yaml.encode, 1, { indent = 9 })
+",
+        Expect::SameAsVm,
+    );
+}
