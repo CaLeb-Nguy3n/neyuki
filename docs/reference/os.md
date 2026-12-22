@@ -1,6 +1,6 @@
 # os
 
-Time, the environment, command-line arguments, the process, and per-user storage for apps.
+Time, the environment, command-line arguments, the process, per-user storage, and single-instance coordination for apps.
 
 ## os.clock(): number
 
@@ -149,3 +149,51 @@ What this protects against: other users of the machine, and anyone who copies th
 ## os.unprotect(blob: string): string
 
 The string `protect` sealed into `blob`. A blob that is damaged, was sealed by another user or machine, or was sealed on another operating system raises an error.
+
+## os.singleInstance(appName: string, message: string?): SingleInstance?
+
+Ensures only one instance of `appName` runs at a time for the current user. `appName` follows the same rules as `os.dataDir`.
+
+- The **first** launch acquires the per-user endpoint (a Unix domain socket on Linux, macOS and BSD; a local named pipe on Windows) and returns a `SingleInstance` handle.
+- Any **later** launch forwards its `os.args()` and optional `message` (up to 64 KiB total) to the running primary instance and returns `nil`, so the second process can exit immediately.
+
+```lua
+local ui = require("@nyk/ui")
+
+local inst = os.singleInstance("com.example.notes", os.args()[1])
+if inst == nil then
+    os.exit(0)
+end
+
+local win = ui.window({ title = "Notes", width = 800, height = 600 })
+
+task.spawn(function()
+    while inst:isOpen() do
+        local activation = inst:wait()
+        if activation == nil then
+            break
+        end
+        win:restore()
+        win:focus()
+        if activation.message then
+            openDocument(activation.message)
+        end
+    end
+end)
+```
+
+## SingleInstance:poll(): table?
+
+Non-blocking check for the oldest queued activation from a second launch. Returns `{ args = {string}, message = string? }` (omitting `message` when none was sent), or `nil` when no activation is waiting or the handle is closed. At most 64 unread activations are queued.
+
+## SingleInstance:wait(timeout: number?): table?
+
+Waits for the next activation from a second launch and returns `{ args = {string}, message = string? }`, or `nil` if `timeout` seconds elapse (0 only checks) or `close()` is called. With no `timeout` it waits until an activation arrives or the handle is closed. Inside a `task`, `wait` runs on a background worker so other tasks and UI windows keep running.
+
+## SingleInstance:isOpen(): boolean
+
+`true` while this primary instance holds the endpoint, `false` after `close()`.
+
+## SingleInstance:close(): ()
+
+Releases the endpoint, stops the background listener, and wakes any `wait()` calls with `nil` so a future launch can become the primary instance. Calling `close()` more than once is a no-op.

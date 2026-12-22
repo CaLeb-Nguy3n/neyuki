@@ -2490,6 +2490,59 @@ os.exit(3)
 }
 
 #[test]
+fn single_instance_matches_the_vm() {
+    check_extern_case(
+        "stdlib_os_single_instance",
+        "\
+local app = \"neyuki-llvm-parity-si\"
+local inst = os.singleInstance(app)
+assert(inst ~= nil and inst:isOpen())
+print(\"initial\", inst:poll(), inst:wait(0.02))
+
+local dup = os.singleInstance(app, \"open:hello.txt\")
+print(\"dup\", dup)
+local ev = inst:poll()
+print(\"poll1\", ev.message, #ev.args, inst:poll())
+
+assert(os.singleInstance(app) == nil)
+local ev2 = inst:poll()
+print(\"poll2\", ev2.message, #ev2.args)
+
+local got = nil
+local done = false
+task.spawn(function()
+    got = inst:wait(5)
+    done = true
+end)
+task.spawn(function()
+    task.wait(0.05)
+    assert(os.singleInstance(app, \"wake-task\") == nil)
+end)
+while not done do
+    task.wait(0.01)
+end
+print(\"waited\", got.message)
+
+inst:close()
+inst:close()
+print(\"closed\", inst:isOpen(), inst:poll(), inst:wait(0.01))
+
+local inst2 = os.singleInstance(app)
+assert(inst2 ~= nil and inst2:isOpen())
+inst2:close()
+print(\"reacquired\", inst2:isOpen())
+
+local function err(...) print(select(2, pcall(...))) end
+err(os.singleInstance, \"\")
+err(os.singleInstance, \"bad/name\")
+err(os.singleInstance, app, 42)
+err(inst2.wait, inst2, -1)
+",
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
 fn neyuki_io_and_fs_are_compiled_in() {
     // `@neyuki/io` and `@neyuki/fs` are written in Neyuki on runtime natives;
     // the build compiles their bundled source in like any other module.
