@@ -1,0 +1,464 @@
+-- Performance benchmark runner for Neyuki VM and native LLVM builds.
+
+local fs = require("@neyuki/fs")
+local json = require("@neyuki/json")
+
+local USAGE = [[Usage: neyuki run benchmarks/run.nyk [options]
+
+Options:
+  --smoke           Run fast smoke workload sizes instead of default sizes
+  --filter <substr> Run only workloads whose name contains <substr>
+  --iters <n>       Measured iterations per workload (default: 5)
+  --warmup <n>      Warmup iterations per workload (default: 1)
+  --native          Also compile with `neyuki build --native` and compare
+  --neyuki <path>   Path to the neyuki binary (default: $NEYUKI_BIN or "neyuki")
+  --json            Print machine-readable JSON summary
+  --markdown        Print Markdown table summary
+  -h, --help        Show this help message]]
+
+local function parse_int_flag(flag_name, raw, min_val)
+    if raw == nil then
+        print("error: " .. flag_name .. " expects a value")
+        os.exit(1)
+    end
+    local num = tonumber(raw)
+    if num == nil or math.floor(num) != num or num < min_val then
+        print(
+            string.format(
+                "error: %s must be an integer >= %d, got '%s'",
+                flag_name,
+                min_val,
+                raw
+            )
+        )
+        os.exit(1)
+    end
+    return math.floor(num)
+end
+
+local args = os.args()
+local mode = "default"
+local filter = nil
+local iters = 5
+local warmup = 1
+local run_native = false
+local format_json = false
+local format_markdown = false
+local neyuki_bin = os.getenv("NEYUKI_BIN") ?? "neyuki"
+
+local idx = 1
+while idx <= #args do
+    local arg = args[idx]
+    if arg == "--smoke" then
+        mode = "smoke"
+    elseif arg == "--native" then
+        run_native = true
+    elseif arg == "--json" then
+        format_json = true
+    elseif arg == "--markdown" then
+        format_markdown = true
+    elseif arg == "--filter" then
+        idx = idx + 1
+        if args[idx] == nil then
+            print("error: --filter expects a value")
+            os.exit(1)
+        end
+        filter = args[idx]
+    elseif arg == "--iters" then
+        idx = idx + 1
+        iters = parse_int_flag("--iters", args[idx], 1)
+    elseif arg == "--warmup" then
+        idx = idx + 1
+        warmup = parse_int_flag("--warmup", args[idx], 0)
+    elseif arg == "--neyuki" then
+        idx = idx + 1
+        if args[idx] == nil then
+            print("error: --neyuki expects a value")
+            os.exit(1)
+        end
+        neyuki_bin = args[idx]
+    elseif arg == "--help" or arg == "-h" then
+        print(USAGE)
+        os.exit(0)
+    else
+        print("error: unknown option '" .. arg .. "'")
+        print(USAGE)
+        os.exit(1)
+    end
+    idx = idx + 1
+end
+
+if format_json and format_markdown then
+    print("error: --json and --markdown cannot be used together")
+    os.exit(1)
+end
+
+local workloads_dir = "benchmarks/workloads"
+if not fs.isDir(workloads_dir) then
+    if fs.isDir("workloads") then
+        workloads_dir = "workloads"
+    else
+        print("error: cannot locate benchmarks/workloads directory")
+        os.exit(1)
+    end
+end
+
+local entries = fs.list(workloads_dir)
+table.sort(entries)
+
+local workloads = {}
+for i = 1, #entries do
+    local file = entries[i]
+    if fs.extension(file) == ".nyk" then
+        local name = string.sub(file, 1, #file - 4)
+        if filter == nil or string.find(name, filter, 1, true) != nil then
+            workloads[#workloads + 1] = {
+                name = name,
+                path = fs.join(workloads_dir, file),
+            }
+        end
+    end
+end
+
+if #workloads == 0 then
+    print("error: no matching workloads found")
+    os.exit(1)
+end
+
+local function round3(val)
+    return math.floor(val * 1000.0 + 0.5) / 1000.0
+end
+
+local function error_message(res)
+    local msg = string.trim(res.stderr)
+    if msg == "" then
+        msg = string.trim(res.stdout)
+    end
+    if msg == "" then
+        msg = "exit code " .. tostring(res.code)
+    end
+    return msg
+end
+
+local function compute_stats(samples)
+    local sorted = {}
+    local sum = 0.0
+    for i = 1, #samples do
+        sorted[i] = samples[i]
+        sum = sum + samples[i]
+    end
+    table.sort(sorted)
+
+    local n = #sorted
+    local median = 0.0
+    if n % 2 == 1 then
+        median = sorted[(n + 1) // 2]
+    else
+        median = (sorted[n // 2] + sorted[n // 2 + 1]) * 0.5
+    end
+
+    return {
+        min_ms = round3(sorted[1]),
+        median_ms = round3(median),
+        mean_ms = round3(sum / n),
+    }
+end
+
+local function measure_command(cmd, warmup_count, iter_count)
+    for _ = 1, warmup_count do
+        local ran, res = try(os.run, cmd)
+        if not ran then
+            return { ok = false, error = tostring(res) }
+        end
+        if not res.ok then
+            return { ok = false, error = error_message(res) }
+        end
+    end
+
+    local samples = {}
+    local last_output = ""
+    for _ = 1, iter_count do
+        local t0 = os.clock()
+        local ran, res = try(os.run, cmd)
+        local elapsed_ms = (os.clock() - t0) * 1000.0
+        if not ran then
+            return { ok = false, error = tostring(res) }
+        end
+        if not res.ok then
+            return { ok = false, error = error_message(res) }
+        end
+        if elapsed_ms < 0.0 then
+            elapsed_ms = 0.0
+        end
+        samples[#samples + 1] = elapsed_ms
+        last_output = string.trim(res.stdout)
+    end
+
+    local stats = compute_stats(samples)
+    return {
+        ok = true,
+        output = last_output,
+        min_ms = stats.min_ms,
+        median_ms = stats.median_ms,
+        mean_ms = stats.mean_ms,
+    }
+end
+
+local is_windows = os.getenv("OS") == "Windows_NT"
+local exe_ext = ""
+if is_windows then
+    exe_ext = ".exe"
+end
+
+local tmp_dir = nil
+if run_native then
+    local tmp_base = os.getenv("TMPDIR") ?? os.getenv("TEMP") ?? os.getenv("TMP") ?? "."
+    local stamp = math.floor(os.clock() * 1000000.0)
+    tmp_dir = fs.join(tmp_base, "neyuki-bench-" .. workloads[1].name .. "-" .. tostring(stamp))
+    fs.mkdir(tmp_dir, true)
+    tmp_dir = fs.absolute(tmp_dir)
+end
+
+local results = {}
+local all_ok = true
+
+for i = 1, #workloads do
+    local w = workloads[i]
+    local vm_res = measure_command({ neyuki_bin, "run", w.path, mode }, warmup, iters)
+
+    local entry = {
+        name = w.name,
+        ok = vm_res.ok,
+        output = vm_res.output ?? "",
+        vm = {
+            ok = vm_res.ok,
+            min_ms = vm_res.min_ms,
+            median_ms = vm_res.median_ms,
+            mean_ms = vm_res.mean_ms,
+            error = vm_res.error,
+        },
+    }
+
+    if not vm_res.ok then
+        entry.error = vm_res.error
+    end
+
+    if run_native then
+        local bin_path = fs.join(tmp_dir, w.name .. exe_ext)
+        local bt0 = os.clock()
+        local built_ran, built_res = try(os.run, {
+            neyuki_bin,
+            "build",
+            "--native",
+            "--summary",
+            "none",
+            w.path,
+            "-o",
+            bin_path,
+        })
+        local build_ms = (os.clock() - bt0) * 1000.0
+        if build_ms < 0.0 then
+            build_ms = 0.0
+        end
+
+        if not built_ran then
+            local err = tostring(built_res)
+            entry.native = { ok = false, build_ms = round3(build_ms), error = err }
+            entry.ok = false
+            entry.error = entry.error ?? err
+        elseif not built_res.ok then
+            local err = error_message(built_res)
+            entry.native = { ok = false, build_ms = round3(build_ms), error = err }
+            entry.ok = false
+            entry.error = entry.error ?? err
+        else
+            local native_res = measure_command({ bin_path, mode }, warmup, iters)
+            if native_res.ok and vm_res.ok and native_res.output != vm_res.output then
+                native_res = {
+                    ok = false,
+                    error = string.format(
+                        "output mismatch: vm='%s', native='%s'",
+                        vm_res.output,
+                        native_res.output
+                    ),
+                }
+            end
+            entry.native = {
+                ok = native_res.ok,
+                build_ms = round3(build_ms),
+                min_ms = native_res.min_ms,
+                median_ms = native_res.median_ms,
+                mean_ms = native_res.mean_ms,
+                error = native_res.error,
+            }
+            if not native_res.ok then
+                entry.ok = false
+                entry.error = entry.error ?? native_res.error
+            elseif vm_res.ok and native_res.median_ms != nil and native_res.median_ms > 0.0 then
+                entry.speedup = round3(vm_res.median_ms / native_res.median_ms)
+            end
+        end
+    end
+
+    if not entry.ok then
+        all_ok = false
+    end
+    results[#results + 1] = entry
+end
+
+if tmp_dir != nil and fs.exists(tmp_dir) then
+    try(fs.remove, tmp_dir, true)
+end
+
+local function fmt_ms(val)
+    if val == nil then
+        return "-"
+    end
+    return string.format("%.2f ms", val)
+end
+
+local function fmt_ms_bare(val)
+    if val == nil then
+        return "-"
+    end
+    return string.format("%.2f", val)
+end
+
+local function fmt_speedup(val)
+    if val == nil then
+        return "-"
+    end
+    return string.format("%.2fx", val)
+end
+
+local function row_status_detail(r)
+    if r.ok then
+        return "PASS", r.output
+    end
+    return "FAIL", r.error ?? "failed"
+end
+
+if format_json then
+    local summary = {
+        mode = mode,
+        iters = iters,
+        warmup = warmup,
+        native = run_native,
+        ok = all_ok,
+        workloads = results,
+    }
+    print(json.encode(summary, { indent = 2 }))
+elseif format_markdown then
+    if run_native then
+        print("| Workload | Status | VM median (ms) | VM min (ms) | Native median (ms) | Native min (ms) | Speedup | Output |")
+        print("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |")
+        for i = 1, #results do
+            local r = results[i]
+            local status, detail = row_status_detail(r)
+            print(
+                string.format(
+                    "| %s | %s | %s | %s | %s | %s | %s | `%s` |",
+                    r.name,
+                    status,
+                    fmt_ms_bare(r.vm.median_ms),
+                    fmt_ms_bare(r.vm.min_ms),
+                    fmt_ms_bare(r.native.median_ms),
+                    fmt_ms_bare(r.native.min_ms),
+                    fmt_speedup(r.speedup),
+                    detail
+                )
+            )
+        end
+    else
+        print("| Workload | Status | VM median (ms) | VM min (ms) | Output |")
+        print("| :--- | :--- | ---: | ---: | :--- |")
+        for i = 1, #results do
+            local r = results[i]
+            local status, detail = row_status_detail(r)
+            print(
+                string.format(
+                    "| %s | %s | %s | %s | `%s` |",
+                    r.name,
+                    status,
+                    fmt_ms_bare(r.vm.median_ms),
+                    fmt_ms_bare(r.vm.min_ms),
+                    detail
+                )
+            )
+        end
+    end
+else
+    print(
+        string.format(
+            "Neyuki Benchmarks (mode=%s, iters=%d, warmup=%d, native=%s)",
+            mode,
+            iters,
+            warmup,
+            tostring(run_native)
+        )
+    )
+    print("")
+    if run_native then
+        print(
+            string.format(
+                "%-16s %-6s %12s %12s %12s %12s %9s  %s",
+                "Workload",
+                "Status",
+                "VM median",
+                "VM min",
+                "Native med",
+                "Native min",
+                "Speedup",
+                "Output"
+            )
+        )
+        print(string.rep("-", 104))
+        for i = 1, #results do
+            local r = results[i]
+            local status, detail = row_status_detail(r)
+            print(
+                string.format(
+                    "%-16s %-6s %12s %12s %12s %12s %9s  %s",
+                    r.name,
+                    status,
+                    fmt_ms(r.vm.median_ms),
+                    fmt_ms(r.vm.min_ms),
+                    fmt_ms(r.native.median_ms),
+                    fmt_ms(r.native.min_ms),
+                    fmt_speedup(r.speedup),
+                    detail
+                )
+            )
+        end
+    else
+        print(
+            string.format(
+                "%-16s %-6s %12s %12s  %s",
+                "Workload",
+                "Status",
+                "VM median",
+                "VM min",
+                "Output"
+            )
+        )
+        print(string.rep("-", 78))
+        for i = 1, #results do
+            local r = results[i]
+            local status, detail = row_status_detail(r)
+            print(
+                string.format(
+                    "%-16s %-6s %12s %12s  %s",
+                    r.name,
+                    status,
+                    fmt_ms(r.vm.median_ms),
+                    fmt_ms(r.vm.min_ms),
+                    detail
+                )
+            )
+        end
+    end
+end
+
+if not all_ok then
+    os.exit(1)
+end
