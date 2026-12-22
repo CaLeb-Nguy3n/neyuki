@@ -1,0 +1,51 @@
+-- Binary trees benchmark (Benchmarks Game; allocation and GC stress).
+
+local mode = os.args()[1] ?? "default"
+assert(mode == "smoke" or mode == "default", "unknown mode: " .. tostring(mode))
+
+local max_depth = 12
+local expected = 674478
+if mode == "smoke" then
+    max_depth = 8
+    expected = 25774
+end
+
+local function make_tree(depth)
+    if depth == 0 then
+        return { left = nil, right = nil }
+    end
+    local next_depth = depth - 1
+    return {
+        left = make_tree(next_depth),
+        right = make_tree(next_depth),
+    }
+end
+
+local function check_tree(node)
+    if node.left == nil then
+        return 1
+    end
+    return 1 + check_tree(node.left) + check_tree(node.right)
+end
+
+local min_depth = 4
+local stretch_depth = max_depth + 1
+local total = check_tree(make_tree(stretch_depth))
+local long_lived = make_tree(max_depth)
+
+for depth = min_depth, max_depth, 2 do
+    local iterations = 1 << (max_depth - depth + min_depth)
+    local check = 0
+    for _ = 1, iterations do
+        check = check + check_tree(make_tree(depth))
+    end
+    total = total + check
+end
+
+total = total + check_tree(long_lived)
+
+assert(
+    total == expected,
+    string.format("binary_trees(%d) expected %d, got %d", max_depth, expected, total)
+)
+print(string.format("binary_trees(%d) = %d", max_depth, total))

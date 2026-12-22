@@ -1,0 +1,55 @@
+-- Sieve of Eratosthenes benchmark (integer loops and dense array indexing).
+
+local mode = os.args()[1] ?? "default"
+assert(mode == "smoke" or mode == "default", "unknown mode: " .. tostring(mode))
+
+local limit = 500000
+local expected_count = 41538
+local expected_checksum = 914236132
+if mode == "smoke" then
+    limit = 10000
+    expected_count = 1229
+    expected_checksum = 5736396
+end
+
+local function sieve(max_n)
+    local is_prime = {}
+    for i = 1, max_n do
+        is_prime[i] = true
+    end
+    is_prime[1] = false
+
+    local i = 2
+    while i * i <= max_n do
+        if is_prime[i] then
+            for j = i * i, max_n, i do
+                is_prime[j] = false
+            end
+        end
+        i = i + 1
+    end
+
+    local count = 0
+    local checksum = 0
+    for k = 2, max_n do
+        if is_prime[k] then
+            count = count + 1
+            checksum = (checksum + k) % 1000000007
+        end
+    end
+    return count, checksum
+end
+
+local count, checksum = sieve(limit)
+assert(
+    count == expected_count and checksum == expected_checksum,
+    string.format(
+        "sieve(%d) expected (%d, %d), got (%d, %d)",
+        limit,
+        expected_count,
+        expected_checksum,
+        count,
+        checksum
+    )
+)
+print(string.format("sieve(%d) = %d (checksum=%d)", limit, count, checksum))

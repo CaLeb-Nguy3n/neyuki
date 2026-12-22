@@ -110,5 +110,5 @@ This document outlines the architectural milestones and engineering trajectory f
 ## Milestone 5: Version 1.0 Production Freeze (v1.0.0)
 - [ ] Language syntax freeze: no further breaking grammar modifications.
 - [ ] Bytecode format freeze: guarantee long-term stability and binary portability across all 1.x releases.
-- [ ] Performance benchmarking suite validation against standard scripting workloads.
+- [x] Performance benchmarking suite validation against standard scripting workloads.
 - [ ] Full test coverage of standard libraries, security sandboxing, and memory leak regression tests.

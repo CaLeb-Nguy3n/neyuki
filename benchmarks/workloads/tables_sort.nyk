@@ -1,0 +1,76 @@
+-- Hash table operations, closures, and table.sort benchmark.
+
+local mode = os.args()[1] ?? "default"
+assert(mode == "smoke" or mode == "default", "unknown mode: " .. tostring(mode))
+
+local n = 20000
+local expected_len = 7581
+local expected_checksum = 860565790
+if mode == "smoke" then
+    n = 1000
+    expected_len = 393
+    expected_checksum = 80915501
+end
+
+local seed = 123456789
+local function next_u31()
+    seed = (seed * 1664525 + 1013904223) % 2147483648
+    return seed
+end
+
+local bucket_count = n // 2
+if bucket_count < 1 then
+    bucket_count = 1
+end
+
+local counts = {}
+for i = 1, n do
+    local b = next_u31() % bucket_count
+    local k = "k_" .. tostring(b)
+    local entry = counts[k]
+    if entry == nil then
+        counts[k] = { key = k, bucket = b, score = (i % 7) + 1 }
+    else
+        entry.score = entry.score + (i % 7) + 1
+    end
+    if i % 5 == 0 then
+        local drop_b = next_u31() % bucket_count
+        counts["k_" .. tostring(drop_b)] = nil
+    end
+end
+
+local items = {}
+for _, entry in pairs(counts) do
+    items[#items + 1] = entry
+end
+
+local weight = 1000003
+table.sort(items, function(a, b)
+    return a.score * weight + a.bucket < b.score * weight + b.bucket
+end)
+
+local checksum = 0
+for i = 1, #items do
+    local item = items[i]
+    if i > 1 then
+        local prev = items[i - 1]
+        assert(
+            prev.score * weight + prev.bucket < item.score * weight + item.bucket,
+            "sorted order"
+        )
+    end
+    checksum = (checksum * 31 + item.score + item.bucket) % 1000000007
+end
+
+assert(
+    #items == expected_len and checksum == expected_checksum,
+    string.format(
+        "tables_sort(%d) expected (%d, %d), got (%d, %d)",
+        n,
+        expected_len,
+        expected_checksum,
+        #items,
+        checksum
+    )
+)
+print(string.format("tables_sort(%d) = %d items (checksum=%d)", n, #items, checksum))

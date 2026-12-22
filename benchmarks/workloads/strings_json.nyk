@@ -1,0 +1,78 @@
+-- String manipulation and JSON encode/decode roundtrip benchmark.
+
+local mode = os.args()[1] ?? "default"
+assert(mode == "smoke" or mode == "default", "unknown mode: " .. tostring(mode))
+
+local count = 200
+local rounds = 40
+local expected_bytes = 864231
+local expected_score = 1009880
+if mode == "smoke" then
+    count = 25
+    rounds = 4
+    expected_bytes = 10670
+    expected_score = 3714
+end
+
+local total_bytes = 0
+local total_score = 0
+
+for r = 1, rounds do
+    local records = {}
+    for i = 1, count do
+        local raw = string.format("item_%02d_%04d", r, i)
+        local label = string.gsub(string.upper(raw), "_", "-")
+        local tag = string.sub(label, 6, 12)
+        records[i] = {
+            id = i,
+            label = label,
+            tag = tag,
+            active = (i + r) % 2 == 0,
+            weight = ((i % 3) + 1) * 0.25,
+            parts = { tag, tostring(i), tostring(r) },
+        }
+    end
+
+    local payload = {
+        round = r,
+        count = count,
+        items = records,
+    }
+    local encoded = json.encode(payload)
+    total_bytes = total_bytes + #encoded
+
+    local decoded = json.decode(encoded)
+    assert(decoded.round == r and decoded.count == count and #decoded.items == count, "roundtrip shape")
+
+    for i = 1, #decoded.items do
+        local item = decoded.items[i]
+        local joined = table.concat(item.parts, ":")
+        local active_bonus = 0
+        if item.active then
+            active_bonus = 1
+        end
+        total_score = total_score + item.id + #item.label + #joined + active_bonus
+    end
+end
+
+assert(
+    total_bytes == expected_bytes and total_score == expected_score,
+    string.format(
+        "strings_json(%d,%d) expected (%d, %d), got (%d, %d)",
+        count,
+        rounds,
+        expected_bytes,
+        expected_score,
+        total_bytes,
+        total_score
+    )
+)
+print(
+    string.format(
+        "strings_json(%d,%d) = %d bytes (score=%d)",
+        count,
+        rounds,
+        total_bytes,
+        total_score
+    )
+)

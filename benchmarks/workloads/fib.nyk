@@ -1,0 +1,22 @@
+-- Recursive Fibonacci benchmark (function call and dispatch overhead).
+
+local mode = os.args()[1] ?? "default"
+assert(mode == "smoke" or mode == "default", "unknown mode: " .. tostring(mode))
+
+local n = 32
+local expected = 2178309
+if mode == "smoke" then
+    n = 20
+    expected = 6765
+end
+
+local function fib(k)
+    if k < 2 then
+        return k
+    end
+    return fib(k - 1) + fib(k - 2)
+end
+
+local result = fib(n)
+assert(result == expected, string.format("fib(%d) expected %d, got %d", n, expected, result))
+print(string.format("fib(%d) = %d", n, result))
