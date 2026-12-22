@@ -4,6 +4,9 @@ use crate::ast::expr::Expr;
 use crate::ast::node_id::NodeId;
 use crate::ast::span::Span;
 
+const OPTIONAL_CHAIN_TARGET: &str =
+    "cannot assign through '?.': an optional chain is not an assignment target";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssignTarget {
     Variable(String),
@@ -17,6 +20,7 @@ impl AssignTarget {
             Expr::Variable { name, .. } => Ok(Self::Variable(name)),
             Expr::Member { object, field, .. } => Ok(Self::Member { object, field }),
             Expr::Index { object, index, .. } => Ok(Self::Index { object, index }),
+            expr if expr.is_optional_chain() => Err(OPTIONAL_CHAIN_TARGET.to_string()),
             _ => Err("invalid assignment target".to_string()),
         }
     }
@@ -32,6 +36,7 @@ impl AssignTarget {
                 object: object.clone(),
                 index: index.clone(),
             }),
+            expr if expr.is_optional_chain() => Err(OPTIONAL_CHAIN_TARGET.to_string()),
             _ => Err("invalid assignment target".to_string()),
         }
     }

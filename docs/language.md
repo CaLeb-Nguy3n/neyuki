@@ -222,12 +222,30 @@ A function can be called with a table literal without parentheses: `f { x = 1 }`
 | Comparison | `==` `!=` `<` `<=` `>` `>=` |
 | Logic | `and` `or` `not` |
 | Nil fallback | `??` (the right side only when the left is `nil`) |
+| Optional chaining | `?.` `?.[` `?:` (see below) |
 | Text | `..` (concatenation) `#` (length) |
 | Bitwise | `&` `|` `~` (xor, or not when unary) `<<` `>>` (arithmetic) `<<<` `>>>` (logical, 64-bit) |
 
 `and` and `or` return one of their operands, so `x and y or z` works as a conditional expression.
 
 Compound assignment works for every binary operator: `+=`, `-=`, `*=`, `/=`, `//=`, `%=`, `^=`, `..=`, `&=`, `|=`, `<<=`, `>>=` and `??=` (assign only if the target is `nil`). `count++` and `count--` add or subtract one as statements; `--` is a decrement only when it directly follows a name, field or index (`x`, `a.b`, `t[i]`) with no space before it, and the statement ends right there: at the end of the line or file, at `;`, `}` or `end`, or before a comment (`x-- -- note`). Every other `--` begins a comment: at the start of a line, after whitespace, after a value that cannot be assigned (`f()--`, `1--`), and when text follows it, so `x--comment`, `x-- comment` and `x--[[ note ]]` are all `x` plus a comment, and `a = b--c` is `a = b`. If you mean to decrement, write `x--` alone or `x -= 1`; to comment, put a space before the `--`.
+
+### Optional chaining
+
+`a?.b`, `a?.[k]` and `a?:m(args)` read a field, read an index or call a method like `a.b`, `a[k]` and `a:m(args)`, but give `nil` when `a` is `nil` instead of raising an error. The rest of the chain is skipped with it, arguments included:
+
+```lua
+local city = user?.address.city        -- nil if user is nil; an error if address is nil
+local first = user?.tags?.[1]          -- nil if user or tags is nil
+local reply = conn?:send(build())      -- build() does not run when conn is nil
+local name = user?.name ?? "anon"
+```
+
+Only a `nil` receiver stops the chain, not `false`, and only what follows the `?` is guarded: in `a?.b.c` a nil `b` is still an error, so write `a?.b?.c` to guard both. The receiver is evaluated once. The index form is `?.[k]` (with the dot) and the method form is `?:`, to match `a:m()`; `a?[k]` is not accepted, which leaves `?` followed by `[` free. To call a field, write `a?.f(x)`. A chain gives one value, so only the first value of a final call is kept, and its type is the type of the chain or `nil`.
+
+A chain is not a place to assign to: `a?.b = 1` and `a?.b++` are syntax errors.
+
+It is lowered like an `if` expression, to a function called on the spot that returns `nil` when its receiver is `nil`.
 
 ## Control flow
 

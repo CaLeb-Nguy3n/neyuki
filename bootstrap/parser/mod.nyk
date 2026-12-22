@@ -429,6 +429,10 @@ function ParserMethods:parse_if_expr(start)
     return StmtP.parse_if_expr(self, start)
 end
 
+function ParserMethods:parse_optional_chain(base, start)
+    return StmtP.parse_optional_chain(self, base, start)
+end
+
 function ParserMethods:is_match_expression(): boolean
     return StmtP.is_match_expression(self)
 end

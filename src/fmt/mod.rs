@@ -1460,6 +1460,12 @@ mod tests {
     }
 
     #[test]
+    fn test_format_source_keeps_optional_chains() {
+        let src = "local a = user?.name\nlocal b = user?.[k]?.x\nlocal c = user?:greet(1)\n";
+        assert_eq!(format_source(src).unwrap(), src);
+    }
+
+    #[test]
     fn test_format_source_match_expressions() {
         let src = "function area(s)\nlocal a = match s {\ncase 1: 10\ncase 2: if s then 1 else 2\ndefault: 0\n}\nlocal b = match s\ncase 1: 10\ndefault: 0\nend\nreturn a + b\nend\n";
         let formatted = format_source(src).unwrap();

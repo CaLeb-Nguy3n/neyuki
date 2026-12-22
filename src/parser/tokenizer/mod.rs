@@ -244,6 +244,9 @@ impl<'a> TokenizerEngine<'a> {
                 } else if self.scanner.starts_with("??") {
                     self.scanner.advance_bytes(2);
                     "??".to_string()
+                } else if self.scanner.starts_with("?.") && !self.scanner.starts_with("?..") {
+                    self.scanner.advance_bytes(2);
+                    "?.".to_string()
                 } else {
                     self.scanner.advance();
                     "?".to_string()

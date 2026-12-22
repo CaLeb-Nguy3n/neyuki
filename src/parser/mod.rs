@@ -1346,6 +1346,75 @@ end";
         }
     }
 
+    fn optional_chain_receiver(source: &str) -> Expr {
+        let (stmts, _) = Parser::new(source).parse_program().expect("parses");
+        match &stmts[0] {
+            Stmt::Local {
+                initializer: Some(expr),
+                ..
+            } => expr.clone(),
+            other => panic!("expected a local, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn optional_chains_parse_and_cover_the_rest_of_the_chain() {
+        for source in [
+            "local v = a?.b",
+            "local v = a?.b.c",
+            "local v = a?.[k]",
+            "local v = a?:m(1, 2)",
+            "local v = a?.b?.c",
+            "local v = a.b?.c.d(1)[2]",
+            "local v = a?.b ?? 1",
+        ] {
+            let expr = optional_chain_receiver(source);
+            let chain = match expr {
+                Expr::Binary { left, .. } => *left,
+                other => other,
+            };
+            assert!(chain.is_optional_chain(), "{source}: {chain:?}");
+        }
+        // A plain chain is untouched.
+        assert!(!optional_chain_receiver("local v = a.b.c").is_optional_chain());
+    }
+
+    #[test]
+    fn optional_chain_evaluates_the_receiver_once_outside_the_guard() {
+        let Expr::Call { callee, args, .. } = optional_chain_receiver("local v = f()?.b.c") else {
+            panic!("expected a call on the spot");
+        };
+        assert_eq!(args.len(), 1);
+        assert!(matches!(args[0], Expr::Paren { .. }), "{:?}", args[0]);
+        let Expr::Function { params, body, .. } = *callee else {
+            panic!("expected a function");
+        };
+        assert_eq!(params.len(), 1);
+        assert!(matches!(body[0], Stmt::If { .. }));
+        assert!(matches!(body[1], Stmt::Return { .. }));
+    }
+
+    #[test]
+    fn optional_chain_cannot_be_assigned_to() {
+        for source in [
+            "a?.b = 1",
+            "a?.[k] = 1",
+            "a?.b.c = 1",
+            "a?.b += 1",
+            "a?.b++",
+            "a?.b, c = 1, 2",
+        ] {
+            let err = parse_error(source);
+            assert!(err.contains("'?.'"), "{source}: {err}");
+        }
+    }
+
+    #[test]
+    fn optional_chain_rejects_call_and_bare_question() {
+        assert!(parse_error("local v = a?.(1)").contains("'?.'"));
+        parse_error("local v = a?[1]");
+    }
+
     #[test]
     fn if_expression_needs_else() {
         let err = Parser::new("local a = if x then 1")

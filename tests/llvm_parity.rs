@@ -611,6 +611,33 @@ print(\"1\" == 1, true == 1, nil == false)
 }
 
 #[test]
+fn optional_chaining_matches_the_vm() {
+    check_extern_case(
+        "optional_chaining",
+        "\
+local calls = 0
+local function bump(v)
+  calls = calls + 1
+  return v
+end
+local user = { name = \"ann\", address = { city = \"Oslo\" }, tags = { \"a\", \"b\" } }
+function user:greet(who) return \"hi \" .. who .. \" from \" .. self.name end
+local none = nil
+print(user?.name, user?.address.city, user?.tags[2], user?.[\"name\"])
+print(user?:greet(\"bo\"), user?.address?.city)
+print(none?.name, none?.address.city, none?.[1], none?:greet(\"x\"))
+print(user?.missing?.deeper, user?.missing?:greet(\"x\"))
+print(none?:greet(bump(\"x\")), none?.[bump(1)], calls)
+print(user?:greet(bump(\"zed\")), calls)
+print(bump(user)?.name, calls)
+print(bump(nil)?.name, calls)
+print(none?.name ?? \"anon\")
+",
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
 fn destructuring_declarations_match_the_vm() {
     check_extern_case(
         "destructuring",

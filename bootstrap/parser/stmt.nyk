@@ -1383,6 +1383,61 @@ local function uses_vararg(body: {any}): boolean
     return false
 end
 
+local function call_on_the_spot_with(parser, body: {any}, start, first_name: string, first_value)
+    local params = {}
+    local args = {}
+    if uses_vararg(body) then
+        params = { ExprM.param("...", nil, true) }
+        args = { Expr.Vararg(NodeId.next()) }
+    end
+    table.insert(params, 1, ExprM.param(first_name, nil, false))
+    table.insert(args, 1, first_value)
+    local func = Expr.Function(params, body, NodeId.next())
+    parser:record_span(func.id, start)
+    local call = Expr.Call(func, args, NodeId.next())
+    parser:record_span(call.id, start)
+    return call
+end
+
+-- `a?.b`, `a?.[k]` and `a?:m(args)` with the rest of the chain after them,
+-- as a function of `a` called on the spot that returns nil for a nil `a`.
+function StmtP.parse_optional_chain(parser, base, start)
+    local function hole()
+        return Expr.Variable(ExprM.OPTIONAL_CHAIN_VALUE, NodeId.next())
+    end
+    local step
+    if parser:match_symbol("?.") then
+        if parser:match_symbol("[") then
+            local saved_table_call = parser.no_table_call
+            parser.no_table_call = false
+            local index = parse_expr(parser)
+            parser.no_table_call = saved_table_call
+            parser:expect_symbol("]")
+            step = Expr.Index(hole(), index, NodeId.next())
+        elseif parser:check_symbol("(") then
+            parser:fail(`[line {parser:peek().line}] '?.' must be followed by a field name or '[', not '('`)
+        else
+            step = Expr.Member(hole(), parser:expect_name(), NodeId.next())
+        end
+    else
+        parser.pos += 2
+        local method = parser:expect_name()
+        parser:expect_symbol("(")
+        local args = ExprP.parse_call_args(parser)
+        step = Expr.MethodCall(hole(), method, args, NodeId.next())
+    end
+    parser:record_span(step.id, start)
+    local tail = ExprP.parse_postfix(parser, step)
+    local guard = StmtM.if_stmt(
+        Expr.Binary(hole(), BinOp.Eq, ExprM.nil_(), NodeId.next()),
+        { Stmt.Return({ ExprM.nil_() }, NodeId.next()) },
+        {},
+        nil,
+        NodeId.next()
+    )
+    return call_on_the_spot_with(parser, { guard, return_one(tail) }, start, ExprM.OPTIONAL_CHAIN_VALUE, single_value(base))
+end
+
 -- `(function() body end)()`, which is how `if` and `match` expressions run
 -- statements where an expression is wanted. When the body reads `...`, the
 -- function takes the enclosing function's `...` as its own.

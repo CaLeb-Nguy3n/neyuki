@@ -3,10 +3,11 @@
 use super::Parser;
 use super::action_helper::ActionHelper;
 use super::stmt::{
-    call_on_the_spot, is_match_expression, parse_body, parse_match_expr, parse_param_list,
-    return_one, single_value,
+    call_on_the_spot, call_on_the_spot_with, is_match_expression, parse_body, parse_match_expr,
+    parse_param_list, return_one, single_value,
 };
 use super::types::read_type_annotation;
+use crate::ast::expr::OPTIONAL_CHAIN_VALUE;
 use crate::ast::*;
 
 pub fn parse_expr(parser: &mut Parser) -> Result<Expr, String> {
@@ -334,7 +335,10 @@ pub fn parse_postfix(parser: &mut Parser, mut expr: Expr) -> Result<Expr, String
             .get(expr.node_id())
             .map(|s| s.start)
             .unwrap_or_else(|| parser.current_loc());
-        if parser.match_symbol(".") {
+        if parser.check_symbol("?.") || check_optional_method_call(parser) {
+            expr = parse_optional_chain(parser, expr, start)?;
+            break;
+        } else if parser.match_symbol(".") {
             let field = parser.expect_name()?;
             let node = Expr::Member {
                 id: NodeId::next(),
@@ -390,6 +394,93 @@ pub fn parse_postfix(parser: &mut Parser, mut expr: Expr) -> Result<Expr, String
         }
     }
     Ok(expr)
+}
+
+fn check_optional_method_call(parser: &Parser) -> bool {
+    let tok = |i: usize| parser.tokens.get(parser.pos + i);
+    parser.check_symbol("?")
+        && tok(1).is_some_and(|t| t.kind == "symbol" && t.value == ":")
+        && tok(2).is_some_and(|t| t.kind == "name")
+        && tok(3).is_some_and(|t| t.kind == "symbol" && t.value == "(")
+}
+
+/// `a?.b`, `a?.[k]` and `a?:m(args)`, together with the rest of the chain
+/// after them. They desugar to
+///
+/// ```text
+/// (function(__opt)
+///     if __opt == nil then return nil end
+///     return __opt.b<rest of the chain>
+/// end)(a)
+/// ```
+///
+/// so `a` is evaluated once and a nil `a` skips the whole chain.
+fn parse_optional_chain(
+    parser: &mut Parser,
+    base: Expr,
+    start: SourceLocation,
+) -> Result<Expr, String> {
+    let hole = || Expr::Variable {
+        id: NodeId::next(),
+        name: OPTIONAL_CHAIN_VALUE.to_string(),
+    };
+    let step = if parser.match_symbol("?.") {
+        if parser.match_symbol("[") {
+            let index = parse_enclosed_expr(parser)?;
+            parser.expect_symbol("]")?;
+            Expr::Index {
+                id: NodeId::next(),
+                object: Box::new(hole()),
+                index: Box::new(index),
+            }
+        } else if parser.check_symbol("(") {
+            return Err(format!(
+                "[line {}] '?.' must be followed by a field name or '[', not '('",
+                parser.peek().line
+            ));
+        } else {
+            let field = parser.expect_name()?;
+            Expr::Member {
+                id: NodeId::next(),
+                object: Box::new(hole()),
+                field,
+            }
+        }
+    } else {
+        parser.pos += 2;
+        let method = parser.expect_name()?;
+        parser.expect_symbol("(")?;
+        let args = parse_call_args(parser)?;
+        Expr::MethodCall {
+            id: NodeId::next(),
+            object: Box::new(hole()),
+            method,
+            args,
+        }
+    };
+    parser.record_span(step.node_id(), start);
+    let tail = parse_postfix(parser, step)?;
+    let guard = Stmt::if_stmt(
+        Expr::Binary {
+            id: NodeId::next(),
+            left: Box::new(hole()),
+            op: BinOp::Eq,
+            right: Box::new(Expr::nil()),
+        },
+        vec![Stmt::Return {
+            id: NodeId::next(),
+            values: vec![Expr::nil()],
+        }],
+        Vec::new(),
+        None,
+        NodeId::next(),
+    );
+    Ok(call_on_the_spot_with(
+        parser,
+        vec![guard, return_one(tail)],
+        start,
+        Some((OPTIONAL_CHAIN_VALUE, single_value(base))),
+    ))
 }
 
 pub fn parse_table(parser: &mut Parser) -> Result<Expr, String> {

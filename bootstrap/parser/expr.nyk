@@ -266,10 +266,23 @@ end
 
 ExprP.check_method_call = check_method_call
 
+-- `a?:m(`, the optional method call.
+local function check_optional_method_call(parser): boolean
+    local t1 = parser.tokens[parser.pos + 1]
+    local t2 = parser.tokens[parser.pos + 2]
+    local t3 = parser.tokens[parser.pos + 3]
+    return parser:check_symbol("?")
+        and t1 != nil and t1.kind == "symbol" and t1.value == ":"
+        and t2 != nil and t2.kind == "name"
+        and t3 != nil and t3.kind == "symbol" and t3.value == "("
+end
+
 parse_postfix = function(parser, expr)
     while true do
         local start = start_of(parser, expr)
-        if parser:match_symbol(".") then
+        if parser:check_symbol("?.") or check_optional_method_call(parser) then
+            return parser:parse_optional_chain(expr, start)
+        elseif parser:match_symbol(".") then
             local field = parser:expect_name()
             expr = Expr.Member(expr, field, NodeId.next())
             parser:record_span(expr.id, start)

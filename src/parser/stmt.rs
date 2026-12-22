@@ -565,7 +565,13 @@ fn build_compound_assign(
                 },
             )
         }
-        _ => return Err("invalid assignment target".to_string()),
+        // Not a target: let `AssignTarget` word the error, which differs for
+        // an optional chain.
+        other => {
+            return Err(AssignTarget::from_expr(other)
+                .err()
+                .unwrap_or_else(|| "invalid assignment target".to_string()));
+        }
     };
     let bin_expr = Expr::Binary {
         id: NodeId::next(),
@@ -1953,11 +1959,21 @@ pub(super) fn call_on_the_spot(
     body: Vec<Stmt>,
     start: SourceLocation,
 ) -> Expr {
+    call_on_the_spot_with(parser, body, start, None)
+}
+
+/// Like `call_on_the_spot`, with a first parameter bound to `first`'s value.
+pub(super) fn call_on_the_spot_with(
+    parser: &mut Parser,
+    body: Vec<Stmt>,
+    start: SourceLocation,
+    first: Option<(&str, Expr)>,
+) -> Expr {
     let mut probe = UsesVararg { found: false };
     for stmt in &body {
         probe.visit_stmt(stmt);
     }
-    let (params, args) = if probe.found {
+    let (mut params, mut args) = if probe.found {
         (
             vec![Param::new("...".to_string(), None, true)],
             vec![Expr::Vararg { id: NodeId::next() }],
@@ -1965,6 +1981,10 @@ pub(super) fn call_on_the_spot(
     } else {
         (Vec::new(), Vec::new())
     };
+    if let Some((name, value)) = first {
+        params.insert(0, Param::new(name.to_string(), None, false));
+        args.insert(0, value);
+    }
     let function = Expr::Function {
         id: NodeId::next(),
         params,

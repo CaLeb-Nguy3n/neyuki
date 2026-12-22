@@ -172,7 +172,24 @@ impl PartialEq for Expr {
     }
 }
 
+/// What an optional chain `a?.b` calls the value of `a` in its desugared form.
+pub const OPTIONAL_CHAIN_VALUE: &str = "__opt";
+
 impl Expr {
+    /// Whether this is a `a?.b`, `a?.[k]` or `a?:m()` chain, which the parser
+    /// writes as a function taking `a` and called on the spot.
+    pub fn is_optional_chain(&self) -> bool {
+        let Expr::Call { callee, .. } = self else {
+            return false;
+        };
+        let Expr::Function { params, .. } = &**callee else {
+            return false;
+        };
+        params
+            .first()
+            .is_some_and(|p| p.name == OPTIONAL_CHAIN_VALUE)
+    }
+
     pub fn node_id(&self) -> NodeId {
         match self {
             Expr::Literal { id, .. }

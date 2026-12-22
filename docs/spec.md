@@ -206,6 +206,7 @@ Precedence hierarchy from lowest to highest:
 | 12 | `not`, `#`, `-`, `~` | Right (prefix) | Logical NOT, length, unary negation, bitwise NOT |
 | 13 | `^` | Right | Exponentiation |
 | 14 | Postfix calls, indexing | Left | `()`, `[]`, `.`, `:`, and `{ ... }` (a call with one table, except right after a condition or loop header) |
+| 14 | Optional postfix | Left | `?.name`, `?.[expr]` and `?:name(args)`: nil when the receiver is nil, skipping the rest of the postfix chain; the receiver is evaluated once. Not an assignment target. |
 
 ---
 

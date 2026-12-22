@@ -1,0 +1,53 @@
+-- Tests that `?.`, `?.[k]` and `?:m()` yield nil on a nil receiver, skip the
+-- rest of the chain, and evaluate the receiver once.
+
+local calls = 0
+local function bump(v)
+    calls = calls + 1
+    return v
+end
+
+local user = { name = "ann", address = { city = "Oslo" }, tags = { "a", "b" } }
+function user:greet(who) return "hi " .. who .. " from " .. self.name end
+
+-- 1. A present receiver reads through
+assert(user?.name == "ann", "field")
+assert(user?.address.city == "Oslo", "chain")
+assert(user?.tags[2] == "b", "index after field")
+assert(user?.["name"] == "ann", "index")
+assert(user?:greet("bo") == "hi bo from ann", "method")
+assert(user?.address?.city == "Oslo", "chained ?.")
+
+-- 2. A nil receiver gives nil, short-circuiting the whole chain
+local none = nil
+assert(none?.name == nil, "nil field")
+assert(none?.address.city == nil, "nil skips rest of chain")
+assert(none?.[1] == nil, "nil index")
+assert(none?:greet("x") == nil, "nil method")
+assert(user?.missing?.deeper == nil, "nil in the middle")
+assert(user?.missing?:greet("x") == nil, "nil method in the middle")
+
+-- 3. Skipped arguments are not evaluated
+calls = 0
+local r = none?:greet(bump("x"))
+assert(r == nil and calls == 0, "args skipped")
+r = none?.[bump(1)]
+assert(r == nil and calls == 0, "index skipped")
+r = none?.f(bump(1))
+assert(r == nil and calls == 0, "call skipped")
+r = user?:greet(bump("zed"))
+assert(r == "hi zed from ann" and calls == 1, "args run when present")
+
+-- 4. The receiver is evaluated once
+calls = 0
+local obj = { v = 7 }
+assert(bump(obj)?.v == 7, "value")
+assert(calls == 1, "receiver once")
+calls = 0
+assert(bump(nil)?.v == nil, "nil value")
+assert(calls == 1, "nil receiver once")
+
+-- 5. Combines with ??; false is not nil
+assert((none?.name ?? "anon") == "anon", "with ??")
+local flags = { off = false }
+assert(flags?.off == false, "false is kept")

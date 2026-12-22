@@ -30,6 +30,12 @@ function PatternM.from_expr(expr): (AssignTarget?, string?)
     elseif v == "Index" then
         return AssignTarget.Index(expr.object, expr.index)
     end
+    if v == "Call" and expr.callee.__variant == "Function" then
+        local first = expr.callee.params[1]
+        if first != nil and first.name == ExprM.OPTIONAL_CHAIN_VALUE then
+            return nil, "cannot assign through '?.': an optional chain is not an assignment target"
+        end
+    end
     return nil, "invalid assignment target"
 end
 

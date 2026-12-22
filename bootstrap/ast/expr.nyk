@@ -114,6 +114,9 @@ function ExprM.is_record_field(entry: TableEntry): boolean
     return not ExprM.is_array_element(entry)
 end
 
+-- What an optional chain `a?.b` calls the value of `a` in its desugared form.
+ExprM.OPTIONAL_CHAIN_VALUE = "__opt"
+
 function ExprM.param(name: string, type_name: string?, variadic: boolean): Param
     return { name = name, type_name = type_name, variadic = variadic }
 end
