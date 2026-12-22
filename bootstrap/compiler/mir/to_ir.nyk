@@ -1,0 +1,285 @@
+-- MIR to the three-address IR, ported from `src/compiler/mir/to_ir.rs`.
+-- See `ir/inst.nyk` for the shape of IR instructions. MIR local `n`
+-- becomes IR variable `n` and block `n` label `n`.
+
+local ToIrM = {}
+
+local Conv = {}
+Conv.__index = Conv
+
+local function new_conv(body)
+    return setmetatable({ next_temp = #body.locals, current_line = 0, out = {} }, Conv)
+end
+
+function Conv:alloc_temp(): int
+    local v = self.next_temp
+    self.next_temp += 1
+    return v
+end
+
+function Conv:emit(inst)
+    table.insert(self.out, inst)
+end
+
+local function convert_binop(op: string): string
+    if op == "And" or op == "Or" then return "Coalesce" end
+    return op
+end
+
+function Conv:materialize(op): int
+    if op.k == "Const" then
+        local v = self:alloc_temp()
+        if op.c.c == "Nil" then
+            self:emit({ op = "LoadNil", dst = v })
+        else
+            self:emit({ op = "LoadConst", dst = v, val = op.c })
+        end
+        return v
+    end
+    return self:read_place(op.place)
+end
+
+function Conv:read_place(place): int
+    if place.index == nil then return place.l end
+    local key = self:materialize(place.index)
+    local nxt = self:alloc_temp()
+    self:emit({ op = "GetTable", dst = nxt, table = place.l, key = key })
+    return nxt
+end
+
+function Conv:write_place(place, val: int)
+    if place.index == nil then
+        if place.l != val then
+            self:emit({ op = "Move", dst = place.l, src = val })
+        end
+        return
+    end
+    local key = self:materialize(place.index)
+    self:emit({ op = "SetTable", table = place.l, key = key, val = val })
+end
+
+function Conv:spread_source(src)
+    if src.k == "Vararg" then return { k = "Vararg" } end
+    local callee = self:materialize(src.callee)
+    local args = {}
+    for i, a in ipairs(src.args) do
+        args[i] = self:materialize(a)
+    end
+    local trailing = nil
+    if src.trailing != nil then trailing = self:spread_source(src.trailing) end
+    return { k = "Call", callee = callee, args = args, trailing = trailing }
+end
+
+function Conv:assign_rvalue(dst: int, rv)
+    local k = rv.k
+    if k == "Use" then
+        local op = rv.op
+        if op.k == "Const" then
+            if op.c.c == "Nil" then
+                self:emit({ op = "LoadNil", dst = dst })
+            else
+                self:emit({ op = "LoadConst", dst = dst, val = op.c })
+            end
+        else
+            local src = self:read_place(op.place)
+            if dst != src then
+                self:emit({ op = "Move", dst = dst, src = src })
+            end
+        end
+    elseif k == "BinaryOp" then
+        local l = self:materialize(rv.lhs)
+        local r = self:materialize(rv.rhs)
+        self:emit({ op = "BinOp", dst = dst, bop = convert_binop(rv.op), lhs = l, rhs = r })
+    elseif k == "UnaryOp" then
+        local s = self:materialize(rv.src)
+        self:emit({ op = "UnOp", dst = dst, uop = rv.op, src = s })
+    elseif k == "Global" then
+        self:emit({ op = "GetGlobal", dst = dst, name = rv.name })
+    elseif k == "Upvalue" then
+        self:emit({ op = "GetUpval", dst = dst, index = rv.index })
+    elseif k == "ModuleImport" then
+        self:emit({ op = "GetImport", dst = dst, module = rv.module, field = rv.field })
+    elseif k == "NewTable" then
+        self:emit({ op = "NewTable", dst = dst, array_cap = rv.array_cap, fields_cap = rv.fields_cap })
+    elseif k == "Closure" then
+        local caps = {}
+        for i, c in ipairs(rv.captures) do
+            caps[i] = c
+        end
+        self:emit({ op = "Closure", dst = dst, proto_idx = rv.fn_idx, captures = caps })
+    else
+        self:emit({ op = "Vararg", dst = dst, count = 1 })
+    end
+end
+
+local function copy_list(xs: {int}): {int}
+    local out = {}
+    for i, x in ipairs(xs) do
+        out[i] = x
+    end
+    return out
+end
+
+function Conv:jump_unless_next(next_id: int?, target: int)
+    if next_id != target then
+        self:emit({ op = "Jump", label = target })
+    end
+end
+
+function Conv:lower_statement(s)
+    local k = s.k
+    if k == "Assign" then
+        if s.place.index == nil then
+            self:assign_rvalue(s.place.l, s.rv)
+        else
+            local tmp = self:alloc_temp()
+            self:assign_rvalue(tmp, s.rv)
+            self:write_place(s.place, tmp)
+        end
+    elseif k == "SetGlobal" then
+        local src = self:materialize(s.value)
+        self:emit({ op = "SetGlobal", name = s.name, src = src })
+    elseif k == "SetUpval" then
+        local src = self:materialize(s.value)
+        self:emit({ op = "SetUpval", index = s.index, src = src })
+    elseif k == "AppendArray" then
+        local src = self:materialize(s.value)
+        self:emit({ op = "AppendArray", table = s.table, src = src })
+    elseif k == "CloseUpvals" then
+        self:emit({ op = "CloseUpvals", vars = copy_list(s.vars) })
+    elseif k == "VarargMany" then
+        self:emit({ op = "Spread", source = { k = "Vararg" }, sink = { k = "Values", dsts = copy_list(s.dsts) } })
+    elseif k == "DebugLocal" then
+        self:emit({ op = "DebugLocal", name = s.name, var = s["local"] })
+    elseif k == "DebugScopeEnd" then
+        self:emit({ op = "DebugScopeEnd", vars = copy_list(s.locals), keep_alive = s.keep_alive })
+    end
+end
+
+function Conv:lower_terminator(t, idx: int, n: int, next_id: int?)
+    local tk = t.k
+    if tk == "Goto" then
+        if idx >= n or next_id != t.target then
+            self:emit({ op = "Jump", label = t.target })
+        end
+    elseif tk == "SwitchBool" then
+        local cond = self:materialize(t.cond)
+        self:emit({ op = "JumpIfFalse", cond = cond, target = t.false_bb })
+        self:jump_unless_next(next_id, t.true_bb)
+    elseif tk == "Call" then
+        local callee = self:materialize(t.callee)
+        local args = {}
+        for i, a in ipairs(t.args) do
+            args[i] = self:materialize(a)
+        end
+        self:emit({ op = "Call", dsts = copy_list(t.dsts), callee = callee, args = args, retc = t.retc })
+        self:jump_unless_next(next_id, t.target)
+    elseif tk == "SpreadCall" then
+        local callee = self:materialize(t.callee)
+        local fixed = {}
+        for i, a in ipairs(t.fixed_args) do
+            fixed[i] = self:materialize(a)
+        end
+        local source = self:spread_source(t.trailing)
+        self:emit({
+            op = "Spread",
+            source = source,
+            sink = { k = "Call", dsts = copy_list(t.dsts), callee = callee, fixed_args = fixed, retc = t.retc },
+        })
+        self:jump_unless_next(next_id, t.target)
+    elseif tk == "SpreadList" then
+        local source = self:spread_source(t.source)
+        self:emit({ op = "Spread", source = source, sink = { k = "List", table = t.table } })
+        self:jump_unless_next(next_id, t.target)
+    elseif tk == "SpreadReturn" then
+        local values = {}
+        for i, v in ipairs(t.values) do
+            values[i] = self:materialize(v)
+        end
+        local source = self:spread_source(t.source)
+        self:emit({ op = "Spread", source = source, sink = { k = "Return", values = values } })
+    elseif tk == "ForPrep" then
+        self:emit({
+            op = "ForPrep",
+            base = t.base,
+            limit = t.limit,
+            step = t.step,
+            loop_var = t.loop_var,
+            jump = t.test_bb,
+        })
+        self:jump_unless_next(next_id, t.body_bb)
+    elseif tk == "ForLoop" then
+        self:emit({ op = "ForLoop", base = t.base, jump = t.body_bb })
+        self:jump_unless_next(next_id, t.exit_bb)
+    elseif tk == "TForStep" then
+        self:emit({ op = "TForCall", base = t.base, state = t.state, ctrl = t.ctrl, vars = copy_list(t.vars) })
+        self:emit({ op = "TForLoop", base = t.base, jump = t.exit_bb })
+        self:jump_unless_next(next_id, t.body_bb)
+    elseif tk == "Return" then
+        local vars = {}
+        for i, o in ipairs(t.ops) do
+            vars[i] = self:materialize(o)
+        end
+        self:emit({ op = "Return", vars = vars })
+    else
+        local nil_var = self:alloc_temp()
+        self:emit({ op = "LoadNil", dst = nil_var })
+        self:emit({ op = "Return", vars = { nil_var } })
+    end
+end
+
+function Conv:lower_body(body)
+    local protos = {}
+    for i, child in ipairs(body.functions) do
+        protos[i] = new_conv(child):lower_body(child)
+    end
+    local blocks = body.blocks
+    local n = #blocks
+    for idx, bb in ipairs(blocks) do
+        local next_id = nil
+        if idx < n then next_id = blocks[idx + 1].id end
+        self:emit({ op = "Label", label = bb.id })
+        for _, s in ipairs(bb.statements) do
+            if s.line > 0 and s.line != self.current_line then
+                self.current_line = s.line
+                self:emit({ op = "Line", line = s.line })
+            end
+            self:lower_statement(s)
+        end
+        self:lower_terminator(bb.terminator, idx, n, next_id)
+    end
+
+    local upvalues, upvalue_vars, upvalue_names = {}, {}, {}
+    for i, u in ipairs(body.upvalues) do
+        upvalues[i] = { in_stack = u.in_stack, index = u.index }
+        if u.parent_local != nil then
+            if u.levels_up == 0 then
+                upvalue_vars[i] = { k = "ParentLocal", var = u.parent_local }
+            else
+                upvalue_vars[i] = { k = "Pending", var = u.parent_local, levels_up = u.levels_up }
+            end
+        else
+            upvalue_vars[i] = { k = "ParentUpvalue" }
+        end
+        upvalue_names[i] = u.name
+    end
+    return {
+        name = body.name,
+        params = body.params,
+        num_params = body.num_params,
+        is_vararg = body.is_vararg,
+        instructions = self.out,
+        protos = protos,
+        upvalues = upvalues,
+        upvalue_vars = upvalue_vars,
+        upvalue_names = upvalue_names,
+        cfg = nil,
+    }
+end
+
+-- Lowers a MIR program to an IR module `{ main }`.
+function ToIrM.mir_to_ir(program)
+    return { main = new_conv(program.main):lower_body(program.main) }
+end
+
+return ToIrM

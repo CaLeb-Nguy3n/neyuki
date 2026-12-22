@@ -1,0 +1,36 @@
+-- Tokens and the tokenizer interface.
+
+local Tokenizer = require("parser/tokenizer/mod")
+local _Comments = require("parser/tokenizer/comments")
+local Words = require("parser/tokenizer/words")
+
+export type Token = Tokenizer.Token
+
+export type Lexer = {
+    src: string,
+}
+
+local LexerMethods = {}
+LexerMethods.__index = LexerMethods
+
+function LexerMethods:tokenize(): ({Token}?, string?)
+    local engine = Tokenizer.new(self.src)
+    return engine:tokenize()
+end
+
+function LexerMethods:tokenize_with_comments(): ({Token}?, {_Comments.DocComment}?, string?)
+    local engine = Tokenizer.new(self.src)
+    return engine:tokenize_with_comments()
+end
+
+local L = {}
+
+function L.new(source: string): Lexer
+    return setmetatable({ src = source }, LexerMethods)
+end
+
+function L.is_keyword(word: string): boolean
+    return Words.is_keyword(word)
+end
+
+return L

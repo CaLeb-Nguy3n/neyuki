@@ -23,6 +23,9 @@ const MAX_DEPTH: usize = 256;
 /// while staying under the depth limit.
 const MAX_OUTPUT: usize = 64 * 1024 * 1024;
 
+/// Metatable key marking a table created via `json.array` (also read by `yamllib`).
+pub(crate) const ARRAY_MARK: &std::ffi::CStr = c"__jsonarray";
+
 thread_local! {
     static NULL: Cell<Option<NykVal>> = const { Cell::new(None) };
 }
@@ -153,7 +156,7 @@ pub(crate) fn encode(args: &[NykVal]) -> Res {
     Ok(vec![NykVal::string(encoder.out.as_bytes())])
 }
 
-fn format_float(f: f64) -> Option<String> {
+pub(crate) fn format_float(f: f64) -> Option<String> {
     if !f.is_finite() {
         return None;
     }

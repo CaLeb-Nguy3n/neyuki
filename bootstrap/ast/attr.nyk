@@ -1,0 +1,122 @@
+-- Statement and declaration attributes (`@attr`, `@[attr]`, `#[attr]`, `[attr]`).
+
+local LiteralM = require("ast/literal")
+
+-- An argument inside an attribute list, e.g. `@allow(unused)`,
+-- `@deprecated("use foo")`, or `@inline(always = true)`.
+enum AttributeArg
+    Ident(name),
+    Literal(value),
+    Named(key, value),
+end
+
+-- A parsed attribute attached to a statement or declaration.
+export type Attribute = {
+    name: string,
+    args: {AttributeArg},
+    span: Span,
+}
+
+local AttrM = { AttributeArg = AttributeArg }
+
+function AttrM.arg_to_string(arg): string
+    local v = arg.__variant
+    if v == "Ident" then return arg.name end
+    if v == "Literal" then return LiteralM.to_string(arg.value) end
+    return arg.key .. " = " .. LiteralM.to_string(arg.value)
+end
+
+function AttrM.new(name: string, args: {any}, span): Attribute
+    return { name = name, args = args, span = span }
+end
+
+-- The first string literal argument if present, e.g. `@deprecated("reason")`.
+function AttrM.first_string_arg(attr: Attribute): string?
+    for _, arg in ipairs(attr.args) do
+        if arg.__variant == "Literal" and arg.value.__variant == "String" then
+            return arg.value.value
+        end
+    end
+    return nil
+end
+
+-- Whether an identifier argument matching `ident` is present.
+function AttrM.has_ident_arg(attr: Attribute, ident: string): boolean
+    for _, arg in ipairs(attr.args) do
+        if arg.__variant == "Ident" and arg.name == ident then
+            return true
+        end
+    end
+    return false
+end
+
+function AttrM.to_string(attr: Attribute): string
+    local out = "@" .. attr.name
+    if #attr.args > 0 then
+        local parts = {}
+        for _, arg in ipairs(attr.args) do
+            table.insert(parts, AttrM.arg_to_string(arg))
+        end
+        out ..= "(" .. table.concat(parts, ", ") .. ")"
+    end
+    return out
+end
+
+-- Attributes by statement or declaration id, mirroring `SpanPool`.
+export type AttributePool = {
+    map: {[int]: {Attribute}},
+    count: int,
+}
+
+local PoolMethods = {}
+PoolMethods.__index = PoolMethods
+
+function PoolMethods:insert(id: int, attrs: {Attribute})
+    if #attrs == 0 then return end
+    if self.map[id] == nil then
+        self.count += 1
+    end
+    self.map[id] = attrs
+end
+
+function PoolMethods:append(id: int, attrs: {Attribute})
+    if #attrs == 0 then return end
+    local list = self.map[id]
+    if list == nil then
+        list = {}
+        self.map[id] = list
+        self.count += 1
+    end
+    for _, attr in ipairs(attrs) do
+        table.insert(list, attr)
+    end
+end
+
+function PoolMethods:get(id: int): {Attribute}
+    return self.map[id] ?? {}
+end
+
+function PoolMethods:find(id: int, name: string): Attribute?
+    for _, attr in ipairs(self:get(id)) do
+        if attr.name == name then return attr end
+    end
+    return nil
+end
+
+function PoolMethods:has(id: int, name: string): boolean
+    return self:find(id, name) != nil
+end
+
+function PoolMethods:is_empty(): boolean
+    return self.count == 0
+end
+
+function PoolMethods:len(): int
+    return self.count
+end
+
+function AttrM.pool(): AttributePool
+    return setmetatable({ map = {}, count = 0 }, PoolMethods)
+end
+
+return AttrM

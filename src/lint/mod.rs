@@ -18,11 +18,12 @@ use crate::diagnostics::span::Span;
 pub fn lint_source(source: &str) -> Vec<Diagnostic> {
     let parsed = crate::compiler::parse_with_recovery(source);
     let mut diagnostics = if parsed.errors.is_empty() {
-        crate::sema::analyze_with_spans_and_attrs(
+        crate::sema::analyze_for_lint(
             &parsed.stmts,
             source,
             &parsed.spans,
             &parsed.attributes,
+            &parsed.matches,
         )
     } else {
         parsed
@@ -243,6 +244,90 @@ local b = "\x89""#,
     #[test]
     fn clean_source_has_no_diagnostics() {
         assert!(lint_source("local x = 10\nreturn x + 1").is_empty());
+    }
+
+    /// Names of the unused variables reported, with their line and column.
+    fn unused(source: &str) -> Vec<(String, u32, u32)> {
+        let mut unused: Vec<_> = lint_source(source)
+            .iter()
+            .filter(|d| d.code == Some(ErrorCode::W0001))
+            .map(|d| {
+                let span = d.primary_label.as_ref().unwrap().span;
+                (d.message.clone(), span.start.line, span.start.column)
+            })
+            .collect();
+        unused.sort();
+        unused
+    }
+
+    #[test]
+    fn match_guards_use_the_names_they_read() {
+        let source = "\
+enum Shape { Circle(r), Rect(w, h) }
+local function area(s)
+    match s
+        case Shape.Rect(w, h) if w == h: return w ^ 2
+        case Shape.Circle(r) if `{t[(r)]}` == \"1\": return 1
+        case Shape.Circle(r) if f({ [r] = 1 }) or t:m(-r): return 2
+        case other if other.x > 7: return 3
+        default: return 0
+    end
+end
+print(area(Shape.Circle(1)))";
+        let source = format!("local t, f = {{}}, print\n{source}");
+        assert_eq!(unused(&source), []);
+    }
+
+    #[test]
+    fn functions_in_match_guards_use_the_names_they_read() {
+        let source = "\
+local r = 0
+local function area(s)
+    match s
+        case Shape.Circle(r) if (function() return r end)() > 3: return 1
+        case Shape.Rect(w, h) if (function(w) return w end)(1) > 3: return 2
+        default: return r
+    end
+end
+print(area(Shape.Circle(1)))";
+        let source = format!("enum Shape {{ Circle(r), Rect(w, h) }}\n{source}");
+        let diags = lint_source(&source);
+        assert!(
+            diags.iter().all(|d| d.code != Some(ErrorCode::E0001)),
+            "{diags:?}"
+        );
+        let at = |name: &str, line, col| (format!("unused variable '{name}'"), line, col);
+        assert_eq!(unused(&source), [at("h", 6, 28), at("w", 6, 25)]);
+        // `r` hides the outer `r` once, however many locals it is lowered to.
+        let shadowed = diags
+            .iter()
+            .filter(|d| d.code == Some(ErrorCode::W0003) && d.message.contains("'r'"));
+        assert_eq!(shadowed.count(), 1);
+    }
+
+    #[test]
+    fn unused_pattern_names_are_reported_where_they_are() {
+        let source = "\
+enum Shape { Circle(r), Rect(w, h) }
+match Shape.Circle(1)
+    case Shape.Circle(r) if 1 > 0: print(1)
+    case Shape.Rect(w, h) if w > 1: print(2)
+    case Shape.Rect(
+        a,
+        b
+    ): print(a)
+    case s: print(3)
+end";
+        let at = |name: &str, line, col| (format!("unused variable '{name}'"), line, col);
+        assert_eq!(
+            unused(source),
+            [
+                at("b", 7, 9),
+                at("h", 4, 24),
+                at("r", 3, 23),
+                at("s", 9, 10)
+            ]
+        );
     }
 
     #[test]

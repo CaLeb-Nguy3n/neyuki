@@ -43,6 +43,7 @@ pub struct Parser {
     pub(crate) depth: usize,
     pub(crate) span_pool: SpanPool,
     pub(crate) attribute_pool: AttributePool,
+    pub(crate) match_pool: MatchPool,
     pub(crate) errors: Vec<ParseError>,
     pub(crate) recovering: bool,
     pub(crate) statements_count: usize,
@@ -66,6 +67,7 @@ impl Parser {
             depth: 0,
             span_pool: SpanPool::new(),
             attribute_pool: AttributePool::new(),
+            match_pool: MatchPool::default(),
             errors: Vec::new(),
             recovering: false,
             statements_count: 0,
@@ -88,6 +90,7 @@ impl Parser {
                 depth: 0,
                 span_pool: SpanPool::new(),
                 attribute_pool: AttributePool::new(),
+                match_pool: MatchPool::default(),
                 errors: Vec::new(),
                 recovering: false,
                 statements_count: 0,
@@ -202,6 +205,10 @@ impl Parser {
         std::mem::take(&mut self.attribute_pool)
     }
 
+    pub fn take_match_pool(&mut self) -> MatchPool {
+        std::mem::take(&mut self.match_pool)
+    }
+
     pub(crate) fn expect_symbol_or_recover(&mut self, value: &str) -> Result<(), String> {
         if !self.recovering {
             return self.expect_symbol(value);
@@ -221,7 +228,11 @@ impl Parser {
         if self.match_keyword(value) {
             return Ok(());
         }
-        let msg = format!("[line {}] expected keyword {:?}", self.peek().line, value);
+        let tok = self.peek();
+        let msg = format!(
+            "[line {}] expected keyword {:?}, got {:?}",
+            tok.line, value, tok.value
+        );
         self.record_error_msg(&msg);
         Ok(())
     }
@@ -262,7 +273,11 @@ impl Parser {
                 || self.check_keyword("elseif")
                 || self.check_keyword("until")
             {
-                break;
+                let tok = self.peek();
+                return Err(format!(
+                    "[line {}] unexpected '{}' outside block",
+                    tok.line, tok.value
+                ));
             }
 
             if self.check_symbol(";") {
@@ -375,10 +390,10 @@ impl Parser {
 
     pub fn expect_symbol(&mut self, value: &str) -> Result<(), String> {
         if !self.match_symbol(value) {
+            let tok = self.peek();
             Err(format!(
-                "[line {}] expected symbol {:?}",
-                self.peek().line,
-                value
+                "[line {}] expected symbol {:?}, got {:?}",
+                tok.line, value, tok.value
             ))
         } else {
             Ok(())
@@ -387,10 +402,10 @@ impl Parser {
 
     pub fn expect_keyword(&mut self, value: &str) -> Result<(), String> {
         if !self.match_keyword(value) {
+            let tok = self.peek();
             Err(format!(
-                "[line {}] expected keyword {:?}",
-                self.peek().line,
-                value
+                "[line {}] expected keyword {:?}, got {:?}",
+                tok.line, value, tok.value
             ))
         } else {
             Ok(())
@@ -925,5 +940,114 @@ end
             })
             .collect();
         assert_eq!(names, vec!["ok", "good", "after"]);
+    }
+
+    #[test]
+    fn parser_precedence_cite_stray_hex_for_and_match_hardening() {
+        // Right-associative `^` and `..`, plus unary below `^`.
+        let src = "local a = 2 ^ 3 ^ 2\nlocal b = -2 ^ 2\nlocal c = \"x\" .. \"y\" .. \"z\"";
+        let mut p = Parser::new(src);
+        let (stmts, _) = p.parse_program().expect("precedence parses");
+        assert_eq!(stmts.len(), 3);
+        match &stmts[0] {
+            Stmt::Local {
+                initializer:
+                    Some(Expr::Binary {
+                        op: BinOp::Pow,
+                        right,
+                        ..
+                    }),
+                ..
+            } => assert!(matches!(**right, Expr::Binary { op: BinOp::Pow, .. })),
+            other => panic!("expected right-assoc pow, got {:?}", other),
+        }
+        match &stmts[1] {
+            Stmt::Local {
+                initializer:
+                    Some(Expr::Unary {
+                        op: UnOp::Neg,
+                        expr,
+                        ..
+                    }),
+                ..
+            } => assert!(matches!(**expr, Expr::Binary { op: BinOp::Pow, .. })),
+            other => panic!("expected -(2^2), got {:?}", other),
+        }
+        match &stmts[2] {
+            Stmt::Local {
+                initializer:
+                    Some(Expr::Binary {
+                        op: BinOp::Concat,
+                        right,
+                        ..
+                    }),
+                ..
+            } => assert!(matches!(
+                **right,
+                Expr::Binary {
+                    op: BinOp::Concat,
+                    ..
+                }
+            )),
+            other => panic!("expected right-assoc concat, got {:?}", other),
+        }
+
+        // `t[cite]` is normal indexing, not swallowed by a parser hack.
+        let mut p = Parser::new("local v = t[cite]");
+        let (stmts, _) = p.parse_program().expect("t[cite] parses");
+        assert!(matches!(
+            &stmts[0],
+            Stmt::Local {
+                initializer: Some(Expr::Index { .. }),
+                ..
+            }
+        ));
+
+        // Stray top-level block terminators are rejected.
+        for bad in ["end", "local x = 1\nend", "else", "elseif", "until"] {
+            let mut p = Parser::new(bad);
+            assert!(p.parse_program().is_err(), "expected error for {:?}", bad);
+        }
+
+        // Hex literal followed by `..` concat operator.
+        let mut p = Parser::new("local s = 0x1..0x2");
+        let (stmts, _) = p.parse_program().expect("0x1..0x2 parses");
+        assert!(matches!(
+            &stmts[0],
+            Stmt::Local {
+                initializer: Some(Expr::Binary {
+                    op: BinOp::Concat,
+                    ..
+                }),
+                ..
+            }
+        ));
+
+        // Generic `for` with 3+ variables.
+        let mut p = Parser::new("for a, b, c in iter() do print(a, b, c) end");
+        let (stmts, _) = p.parse_program().expect("3-var generic for parses");
+        match &stmts[0] {
+            Stmt::For { vars, .. } => assert_eq!(vars, &["a", "b", "c"]),
+            other => panic!("expected generic for, got {:?}", other),
+        }
+
+        // Match wildcard `_`, colons inside case bodies, and Paren/Interp in guards.
+        let match_src = "\
+enum Pair
+    Mk(a, b)
+end
+match Pair.Mk(1, 2)
+    case Pair.Mk(_, _):
+        local n: int = obj:method()
+        print(n)
+    case Pair.Mk(x, y) if (f(x)) > 0 and `{y}` == \"2\":
+        print(x)
+    case _:
+        print(0)
+end
+";
+        let mut p = Parser::new(match_src);
+        let (stmts, _) = p.parse_program().expect("match cases parse");
+        assert_eq!(stmts.len(), 2);
     }
 }

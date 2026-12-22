@@ -1,0 +1,1104 @@
+-- Statement parsing.
+--
+-- `parse_statement` does the work of Rust's `parse_statement` and
+-- `parse_statement_inner` in one function, and `parse_if` includes
+-- `parse_if_rest`: each nested block costs a few VM call frames, and the
+-- VM allows 512 by default, so `MAX_PARSE_DEPTH` levels of nesting have
+-- to fit in that.
+
+local ActionHelper = require("parser/action_helper")
+local ExprP = require("parser/expr")
+local Types = require("parser/types")
+local NodeId = require("ast/node_id")
+local LiteralM = require("ast/literal")
+local ExprM = require("ast/expr")
+local StmtM = require("ast/stmt")
+local Pattern = require("ast/pattern")
+local Attr = require("ast/attr")
+local SpanM = require("ast/span")
+local Op = require("ast/op")
+
+local Expr, InterpPart = ExprM.Expr, ExprM.InterpPart
+local Stmt = StmtM.Stmt
+local Literal = LiteralM.Literal
+local AttributeArg = Attr.AttributeArg
+local BinOp = Op.BinOp
+local parse_expr = ExprP.parse_precedence
+local read_type_annotation = Types.read_type_annotation
+
+local StmtP = {}
+
+local parse_statement, parse_block_until_any
+
+local function is_word_token(tok, word: string): boolean
+    return tok != nil and (tok.kind == "keyword" or tok.kind == "name") and tok.value == word
+end
+
+local function is_symbol_token(tok, value: string): boolean
+    return tok != nil and tok.kind == "symbol" and tok.value == value
+end
+
+-- The target an expression names, or a parse error.
+local function assign_target(parser, expr)
+    local target, err = Pattern.from_expr(expr)
+    if target == nil then parser:fail(err) end
+    return target
+end
+
+-- Attributes ------------------------------------------------------------
+
+local function has_leading_attribute(parser): boolean
+    if parser:check_symbol("@") or parser:check_symbol("[") then
+        return true
+    end
+    return parser:check_symbol("#") and is_symbol_token(parser.tokens[parser.pos + 1], "[")
+end
+
+local function parse_attribute_literal(parser)
+    local tok = parser:peek()
+    if tok.kind == "string" then
+        parser.pos += 1
+        return Literal.String(tok.value)
+    elseif tok.kind == "number" then
+        parser.pos += 1
+        local lit = LiteralM.parse_number(tok.value)
+        if lit == nil then
+            parser:fail(`[line {tok.line}] invalid number literal '{tok.value}' in attribute`)
+        end
+        return lit
+    elseif tok.kind == "keyword" and tok.value == "true" then
+        parser.pos += 1
+        return Literal.Bool(true)
+    elseif tok.kind == "keyword" and tok.value == "false" then
+        parser.pos += 1
+        return Literal.Bool(false)
+    elseif tok.kind == "keyword" and tok.value == "nil" then
+        parser.pos += 1
+        return Literal.Nil
+    end
+    parser:fail(`[line {tok.line}] expected literal in attribute, got {LiteralM.debug_str(tok.value)}`)
+end
+
+local function parse_attribute_args(parser): {any}
+    local args = {}
+    if not parser:check_symbol(")") then
+        while true do
+            local tok = parser:peek()
+            local arg = nil
+            if (tok.kind == "name" or tok.kind == "keyword")
+                and is_symbol_token(parser.tokens[parser.pos + 1], "=") then
+                local key = parser:expect_name()
+                parser:expect_symbol("=")
+                arg = AttributeArg.Named(key, parse_attribute_literal(parser))
+            elseif tok.kind == "string" or tok.kind == "number"
+                or parser:check_keyword("true")
+                or parser:check_keyword("false")
+                or parser:check_keyword("nil") then
+                arg = AttributeArg.Literal(parse_attribute_literal(parser))
+            else
+                arg = AttributeArg.Ident(parser:expect_name())
+            end
+            table.insert(args, arg)
+            if not parser:match_symbol(",") or parser:check_symbol(")") then
+                break
+            end
+        end
+    end
+    parser:expect_symbol(")")
+    return args
+end
+
+local function parse_single_attribute(parser)
+    local start = parser:current_loc()
+    local name = parser:expect_name()
+    while parser:match_symbol(".") do
+        name ..= "." .. parser:expect_name()
+    end
+    local args = {}
+    if parser:match_symbol("(") then
+        args = parse_attribute_args(parser)
+    end
+    return Attr.new(name, args, SpanM.new(start, parser:current_loc()))
+end
+
+local function parse_bracketed_attribute_group(parser, out: {any})
+    if not parser:check_symbol("]") then
+        while true do
+            table.insert(out, parse_single_attribute(parser))
+            if not parser:match_symbol(",") or parser:check_symbol("]") then
+                break
+            end
+        end
+    end
+    parser:expect_symbol("]")
+end
+
+local function parse_leading_attributes(parser): {any}
+    local attrs = {}
+    while has_leading_attribute(parser) do
+        if parser:match_symbol("@") then
+            if parser:match_symbol("[") then
+                parse_bracketed_attribute_group(parser, attrs)
+            else
+                table.insert(attrs, parse_single_attribute(parser))
+            end
+        elseif parser:match_symbol("#") then
+            parser:expect_symbol("[")
+            parse_bracketed_attribute_group(parser, attrs)
+        elseif parser:match_symbol("[") then
+            parse_bracketed_attribute_group(parser, attrs)
+        end
+    end
+    return attrs
+end
+
+-- Contextual keywords -----------------------------------------------------
+
+local ASSIGNING_SYMBOLS = {
+    ["="] = true, [","] = true, ["."] = true, ["["] = true,
+    [":"] = true, ["++"] = true, ["--"] = true,
+}
+
+-- Whether a symbol after a word makes the word an ordinary name.
+local function continues_as_name(tok): boolean
+    return tok.kind == "symbol" and (ASSIGNING_SYMBOLS[tok.value] == true
+        or ActionHelper.compound_assign_binop(tok.value) != nil
+        or tok.value == "??=")
+end
+
+local function is_enum_statement(parser): boolean
+    if not parser:check_word("enum") then return false end
+    local t1 = parser.tokens[parser.pos + 1]
+    if t1 == nil or t1.kind != "name" then return false end
+    local t2 = parser.tokens[parser.pos + 2]
+    if t2 != nil and (is_symbol_token(t2, "(") or continues_as_name(t2)) then
+        return false
+    end
+    return true
+end
+
+local function is_match_statement(parser): boolean
+    if not parser:check_word("match") then return false end
+    local t1 = parser.tokens[parser.pos + 1]
+    if t1 == nil then return false end
+    if t1.kind == "symbol" then
+        if continues_as_name(t1) then return false end
+        if t1.value == "(" then
+            -- `match(x)` is a call unless a clause follows the parentheses.
+            local depth = 1
+            local i = parser.pos + 2
+            while i <= #parser.tokens and depth > 0 do
+                local tok = parser.tokens[i]
+                if tok.kind == "symbol" then
+                    if tok.value == "(" then
+                        depth += 1
+                    elseif tok.value == ")" then
+                        depth -= 1
+                    end
+                end
+                i += 1
+            end
+            if depth == 0 and i <= #parser.tokens then
+                local after = parser.tokens[i]
+                return ((after.kind == "name" or after.kind == "keyword")
+                        and (after.value == "case" or after.value == "default" or after.value == "end"))
+                    or is_symbol_token(after, "{")
+            end
+            return false
+        end
+    end
+    return true
+end
+
+-- Where a `type Name =` or `export type Name =` declaration starts:
+-- whether it is exported and how many tokens come before `type`, or nil.
+-- `type` and `export` stay ordinary names everywhere else (`type(x)`,
+-- `export = 1`).
+local function type_decl_start(parser): (boolean?, int?)
+    local function tok(i: int)
+        return parser.tokens[parser.pos + i]
+    end
+    local exported, at = false, 0
+    if is_word_token(tok(0), "export") and is_word_token(tok(1), "type") then
+        exported, at = true, 1
+    elseif not is_word_token(tok(0), "type") then
+        return nil, nil
+    end
+    local name = tok(at + 1)
+    local opens = tok(at + 2)
+    if name != nil and name.kind == "name"
+        and (is_symbol_token(opens, "=") or is_symbol_token(opens, "<")) then
+        return exported, at
+    end
+    return nil, nil
+end
+
+local function parse_type_alias(parser, exported: boolean, at: int)
+    local line = parser:peek().line
+    if exported and not parser.top_level_stmt then
+        parser:fail(`[line {line}] 'export type' is only allowed at the top level of a file`)
+    end
+    parser.pos += at + 1
+    local name_tok = parser:advance_token()
+    local name_span = SpanM.new(
+        SpanM.location(name_tok.line, name_tok.col),
+        SpanM.location(name_tok.line, name_tok.col + utf8.len(name_tok.value))
+    )
+    if parser:check_symbol("<") then
+        parser:fail(`[line {name_tok.line}] generic type aliases are not supported: '{name_tok.value}' cannot take type parameters`)
+    end
+    parser:expect_symbol("=")
+    local ty = Types.read_alias_type(parser)
+    if ty == "" then
+        parser:fail(`[line {name_tok.line}] expected a type after '=' in the declaration of '{name_tok.value}'`)
+    end
+    return Stmt.TypeAlias(name_tok.value, exported, ty, name_span, NodeId.next())
+end
+
+-- Statements --------------------------------------------------------------
+
+local function at_clause_end(parser): boolean
+    return parser:is_eof()
+        or parser:check_keyword("end")
+        or parser:check_symbol("}")
+        or parser:check_keyword("else")
+        or parser:check_keyword("elseif")
+        or parser:check_keyword("until")
+end
+
+local function at_default_clause(parser): boolean
+    return parser:check_word("default") and parser.tokens[parser.pos + 1] != nil
+        and parser.tokens[parser.pos + 1].value == ":"
+end
+
+local function parse_expr_list(parser): {any}
+    local values = { parse_expr(parser) }
+    while parser:match_symbol(",") do
+        table.insert(values, parse_expr(parser))
+    end
+    return values
+end
+
+local function parse_return(parser)
+    parser.pos += 1
+    local values = {}
+    if not at_clause_end(parser) and not parser:check_word("case") and not at_default_clause(parser) then
+        values = parse_expr_list(parser)
+    end
+    return Stmt.Return(values, NodeId.next())
+end
+
+-- The operator under a compound assignment at the cursor (`+` for `+=`),
+-- consuming it, or nil.
+local function match_compound_assignment(parser): string?
+    local token = parser:peek()
+    if token.kind != "symbol" then return nil end
+    if ActionHelper.compound_assign_binop(token.value) == nil and token.value != "??=" then
+        return nil
+    end
+    parser.pos += 1
+    return token.value:sub(1, #token.value - 1)
+end
+
+StmtP.match_compound_assignment = match_compound_assignment
+
+local function parse_expr_or_assign(parser)
+    local expr = parse_expr(parser)
+    if parser:match_symbol("++") then
+        return Stmt.Increment(assign_target(parser, expr), 1, NodeId.next())
+    end
+    if parser:match_symbol("--") then
+        return Stmt.Increment(assign_target(parser, expr), -1, NodeId.next())
+    end
+    if parser:match_symbol("=") then
+        local target = assign_target(parser, expr)
+        local value = parse_expr(parser)
+        return Stmt.Assign(target, value, false, NodeId.next())
+    end
+    if parser:check_symbol(",") then
+        local targets = { assign_target(parser, expr) }
+        while parser:match_symbol(",") do
+            table.insert(targets, assign_target(parser, parse_expr(parser)))
+        end
+        parser:expect_symbol("=")
+        local values = parse_expr_list(parser)
+        return Stmt.AssignMany(targets, values, NodeId.next())
+    end
+    local op = match_compound_assignment(parser)
+    if op != nil then
+        local target = assign_target(parser, expr)
+        local right = parse_expr(parser)
+        local bin_op = Op.binop_parse_str(op)
+        if bin_op == nil then
+            parser:fail(`[line {parser:peek().line}] unknown compound operator '{op}'`)
+        end
+        local span = parser.span_pool:get(expr.id)
+        local bin_start = span and span.start or parser:current_loc()
+        local bin_expr = Expr.Binary(expr, bin_op, right, NodeId.next())
+        parser:record_span(bin_expr.id, bin_start)
+        return Stmt.Assign(target, bin_expr, false, NodeId.next())
+    end
+    return Stmt.Expr(expr, NodeId.next())
+end
+
+local function parse_function(parser, is_const: boolean, is_global: boolean)
+    parser:expect_keyword("function")
+
+    local name = nil
+    if parser:peek().kind == "name" then
+        name = parser:expect_name()
+        while parser:match_symbol(".") do
+            name ..= "." .. parser:expect_name()
+        end
+    end
+
+    -- `function T:m(...)` is `function T.m(self, ...)`. A `:` here is a
+    -- method only when a name and `(` follow; otherwise it starts the
+    -- return type of a function written without parentheses.
+    local t1 = parser.tokens[parser.pos + 1]
+    local is_method = name != nil
+        and parser:check_symbol(":")
+        and t1 != nil and t1.kind == "name"
+        and is_symbol_token(parser.tokens[parser.pos + 2], "(")
+    if is_method then
+        parser:expect_symbol(":")
+        name = name .. "." .. parser:expect_name()
+    end
+
+    local params = {}
+    if parser:match_symbol("(") then
+        params = parser:parse_param_list()
+    end
+    if is_method then
+        table.insert(params, 1, ExprM.param("self", nil, false))
+    end
+
+    local return_type = nil
+    if parser:match_symbol(":") then
+        return_type = read_type_annotation(parser)
+    end
+
+    local close = parser:open_block(nil)
+    local body = parse_block_until_any(parser, { close })
+    parser:close_block(close)
+    return Stmt.Function(name, is_const, is_global, params, return_type, body, NodeId.next())
+end
+
+StmtP.parse_function = parse_function
+
+local function parse_binding(parser)
+    local is_const, is_global = false, false
+    while parser:check_keyword("local") or parser:check_keyword("const") or parser:check_keyword("global") do
+        is_const = is_const or parser:check_keyword("const")
+        is_global = is_global or parser:check_keyword("global")
+        parser.pos += 1
+    end
+
+    if parser:check_keyword("function") then
+        return parse_function(parser, is_const, is_global)
+    end
+
+    local name = parser:expect_name()
+    local fields = {}
+    while parser:match_symbol(".") do
+        table.insert(fields, parser:expect_name())
+    end
+    if #fields > 0 then
+        -- `const math.e = 1` assigns a field.
+        parser:expect_symbol("=")
+        local target = Expr.Variable(name, NodeId.next())
+        for _, field in ipairs(fields) do
+            target = Expr.Member(target, field, NodeId.next())
+        end
+        local assign = assign_target(parser, target)
+        return Stmt.Assign(assign, parse_expr(parser), is_const, NodeId.next())
+    end
+    if parser:check_symbol(",") then
+        local names = { name }
+        while parser:match_symbol(",") do
+            table.insert(names, parser:expect_name())
+        end
+        local initializers = {}
+        if parser:match_symbol("=") then
+            initializers = parse_expr_list(parser)
+        end
+        return Stmt.LocalMany(names, is_const, is_global, initializers, NodeId.next())
+    end
+
+    local type_name = nil
+    if parser:match_symbol(":") then
+        type_name = read_type_annotation(parser)
+    end
+    local initializer = nil
+    if parser:match_symbol("=") then
+        initializer = parse_expr(parser)
+    end
+    return Stmt.Local(name, is_const, is_global, type_name, initializer, NodeId.next())
+end
+
+StmtP.parse_binding = parse_binding
+
+local function parse_do(parser)
+    parser:expect_keyword("do")
+    local close = parser:open_block(nil)
+    local body = parse_block_until_any(parser, { close })
+    parser:close_block(close)
+    return StmtM.if_stmt(ExprM.bool(true), body, {}, nil, NodeId.next())
+end
+
+StmtP.parse_do = parse_do
+
+local IF_BRANCH_END = { "else", "elseif", "end" }
+local BRACE_END = { "}" }
+
+local function parse_if(parser)
+    parser:expect_keyword("if")
+    local condition = parse_expr(parser)
+    local else_if_branches = {}
+    local else_branch = nil
+
+    -- `if c { } elseif d { } else { }`. `else if` nests the next `if`,
+    -- which closes itself, so it reads like `elseif`.
+    if parser:match_symbol("{") then
+        local then_block = parse_block_until_any(parser, BRACE_END)
+        parser:expect_symbol_or_recover("}")
+        while parser:match_keyword("elseif") do
+            local next_condition = parse_expr(parser)
+            parser:expect_symbol("{")
+            local next_branch = parse_block_until_any(parser, BRACE_END)
+            parser:expect_symbol_or_recover("}")
+            table.insert(else_if_branches, { condition = next_condition, body = next_branch })
+        end
+        if parser:match_keyword("else") then
+            if parser:check_keyword("if") then
+                else_branch = { parse_statement(parser) }
+            else
+                parser:expect_symbol("{")
+                else_branch = parse_block_until_any(parser, BRACE_END)
+                parser:expect_symbol_or_recover("}")
+            end
+        end
+        return StmtM.if_stmt(condition, then_block, else_if_branches, else_branch, NodeId.next())
+    end
+
+    parser:expect_keyword_or_recover("then")
+    local then_branch = parse_block_until_any(parser, IF_BRANCH_END)
+    while parser:check_keyword("elseif") do
+        parser:expect_keyword("elseif")
+        local next_condition = parse_expr(parser)
+        parser:expect_keyword_or_recover("then")
+        local next_branch = parse_block_until_any(parser, IF_BRANCH_END)
+        table.insert(else_if_branches, { condition = next_condition, body = next_branch })
+    end
+    if parser:check_keyword("else") then
+        parser:expect_keyword("else")
+        else_branch = parse_block_until_any(parser, { "end" })
+    end
+    parser:expect_keyword_or_recover("end")
+    return StmtM.if_stmt(condition, then_branch, else_if_branches, else_branch, NodeId.next())
+end
+
+StmtP.parse_if = parse_if
+
+local function parse_numeric_for(parser, var: string, start)
+    parser:expect_symbol(",")
+    local finish = parse_expr(parser)
+    local step = nil
+    if parser:match_symbol(",") then
+        step = parse_expr(parser)
+    end
+    local close = parser:open_block("do")
+    local body = parse_block_until_any(parser, { close })
+    parser:close_block(close)
+    return StmtM.numeric_for(var, start, finish, step, body, NodeId.next())
+end
+
+local function parse_generic_for(parser, first_name: string)
+    local vars = { first_name }
+    while parser:match_symbol(",") do
+        if #vars >= 200 then
+            parser:fail(`[line {parser:peek().line}] too many loop variables in generic 'for'`)
+        end
+        table.insert(vars, parser:expect_name())
+    end
+    parser:expect_keyword("in")
+    local source = parse_expr(parser)
+    local close = parser:open_block("do")
+    local body = parse_block_until_any(parser, { close })
+    parser:close_block(close)
+    return Stmt.For(vars, source, body, NodeId.next())
+end
+
+local function parse_for(parser)
+    parser:expect_keyword("for")
+    local first_name = parser:expect_name()
+    if parser:match_symbol("=") then
+        local start = parse_expr(parser)
+        return parse_numeric_for(parser, first_name, start)
+    end
+    return parse_generic_for(parser, first_name)
+end
+
+StmtP.parse_for = parse_for
+
+local function parse_while(parser)
+    parser:expect_keyword("while")
+    local condition = parse_expr(parser)
+    local close = parser:open_block("do")
+    local body = parse_block_until_any(parser, { close })
+    parser:close_block(close)
+    return Stmt.While(condition, body, NodeId.next())
+end
+
+StmtP.parse_while = parse_while
+
+local function parse_repeat(parser)
+    parser:expect_keyword("repeat")
+    local body = nil
+    if parser:match_symbol("{") then
+        body = parse_block_until_any(parser, BRACE_END)
+        parser:expect_symbol_or_recover("}")
+    else
+        body = parse_block_until_any(parser, { "until" })
+    end
+    local condition = nil
+    if parser.recovering and not parser:check_keyword("until") then
+        local tok = parser:peek()
+        parser:record_error_msg(`[line {tok.line}] expected keyword "until", got {LiteralM.debug_str(tok.value)}`)
+        condition = ExprM.bool(true)
+    else
+        parser:expect_keyword("until")
+        condition = parse_expr(parser)
+    end
+    return Stmt.Repeat(body, condition, NodeId.next())
+end
+
+StmtP.parse_repeat = parse_repeat
+
+function StmtP.parse_param_list(parser): {any}
+    local params = {}
+    if parser:check_symbol(")") then
+        parser:expect_symbol(")")
+        return params
+    end
+
+    while true do
+        if parser:match_symbol("...") then
+            local type_name = nil
+            if parser:match_symbol(":") then
+                type_name = read_type_annotation(parser)
+            end
+            table.insert(params, ExprM.param("...", type_name, true))
+            parser:expect_symbol(")")
+            break
+        end
+        local name = parser:expect_name()
+        local type_name = nil
+        if parser:match_symbol(":") then
+            type_name = read_type_annotation(parser)
+        end
+        table.insert(params, ExprM.param(name, type_name, false))
+        if not parser:match_symbol(",") then
+            parser:expect_symbol(")")
+            break
+        end
+    end
+    return params
+end
+
+-- Enums -----------------------------------------------------------------------
+
+local function enum_tag_entries(enum_name: string, variant_name: string): {any}
+    return {
+        ExprM.table_entry("__enum", nil, ExprM.string(enum_name)),
+        ExprM.table_entry("__variant", nil, ExprM.string(variant_name)),
+    }
+end
+
+-- `enum Name ... end` becomes a constant table: a unit variant is a table
+-- holding its tags, and a variant with fields a constructor returning one
+-- with each field by name and by position.
+local function parse_enum(parser)
+    parser:expect_word("enum")
+    local enum_name = parser:expect_name()
+    local table_entries = {}
+
+    -- `enum E { A, B }` closes with `}`, `enum E A B end` with `end`.
+    local close = parser:open_block(nil)
+
+    while not parser:at_block_end(close) and not parser:is_eof() do
+        while parser:match_symbol(";") or parser:match_symbol(",") do end
+        if parser:at_block_end(close) then break end
+        local variant_name = parser:expect_name()
+        local fields = {}
+        if parser:match_symbol("(") then
+            if not parser:check_symbol(")") then
+                table.insert(fields, parser:expect_name())
+                while parser:match_symbol(",") do
+                    if parser:check_symbol(")") then break end
+                    table.insert(fields, parser:expect_name())
+                end
+            end
+            parser:expect_symbol(")")
+        end
+
+        if #fields == 0 then
+            local variant_table = Expr.Table(enum_tag_entries(enum_name, variant_name), NodeId.next())
+            table.insert(table_entries, ExprM.table_entry(variant_name, nil, variant_table))
+        else
+            local ret_entries = enum_tag_entries(enum_name, variant_name)
+            local params = {}
+            for _, field in ipairs(fields) do
+                table.insert(params, ExprM.param(field, nil, false))
+                table.insert(ret_entries, ExprM.table_entry(field, nil, Expr.Variable(field, NodeId.next())))
+                table.insert(ret_entries, ExprM.positional(Expr.Variable(field, NodeId.next())))
+            end
+            local ret_stmt = Stmt.Return({ Expr.Table(ret_entries, NodeId.next()) }, NodeId.next())
+            local constructor = Expr.Function(params, { ret_stmt }, NodeId.next())
+            table.insert(table_entries, ExprM.table_entry(variant_name, nil, constructor))
+        end
+
+        while parser:match_symbol(";") or parser:match_symbol(",") do end
+    end
+
+    parser:close_block(close)
+
+    local initializer = Expr.Table(table_entries, NodeId.next())
+    return Stmt.Local(enum_name, true, false, nil, initializer, NodeId.next())
+end
+
+StmtP.parse_enum = parse_enum
+
+-- Match -------------------------------------------------------------------------
+
+-- Whether `tok`, right after a call `name(...)`, continues the guard, so
+-- that the `:` before the name was a method call.
+local function is_case_guard_continuation(tok): boolean
+    if tok == nil then return false end
+    if tok.kind == "symbol" then
+        local v = tok.value
+        return v == ":" or v == "." or v == "[" or v == "("
+            or ActionHelper.infix_binding_power(v) != nil
+    end
+    return tok.kind == "keyword" and ActionHelper.infix_binding_power(tok.value) != nil
+end
+
+-- The index after the `)` that closes the `(` right before `i`.
+local function skip_call_args(parser, i: int): int
+    local depth = 1
+    while i <= #parser.tokens and depth > 0 do
+        local tok = parser.tokens[i]
+        if is_symbol_token(tok, "(") then
+            depth += 1
+        elseif is_symbol_token(tok, ")") then
+            depth -= 1
+        end
+        i += 1
+    end
+    return i
+end
+
+-- The index of the `:` that ends a `case` head: the first one at bracket
+-- depth 0 that is not a method call inside the guard, so
+-- `case x if t:m() > 0:` keeps `t:m()` a method call.
+local function find_case_colon(parser): int?
+    local depth = 0
+    local i = parser.pos
+    while i <= #parser.tokens do
+        local tok = parser.tokens[i]
+        if tok.kind == "symbol" then
+            local v = tok.value
+            if v == "(" or v == "[" or v == "{" then
+                depth += 1
+            elseif v == ")" or v == "]" or v == "}" then
+                -- A closer with nothing open ends the enclosing block, such
+                -- as the `}` of `match x { ... }`.
+                if depth == 0 then return nil end
+                depth -= 1
+            elseif v == ":" and depth == 0 then
+                local t1 = parser.tokens[i + 1]
+                if t1 == nil or t1.kind != "name" or not is_symbol_token(parser.tokens[i + 2], "(") then
+                    return i
+                end
+                local after = skip_call_args(parser, i + 3)
+                if not is_case_guard_continuation(parser.tokens[after]) then
+                    return i
+                end
+                i = after
+                continue
+            end
+        end
+        if depth == 0 and (tok.kind == "name" or tok.kind == "keyword")
+            and (tok.value == "case" or tok.value == "default" or tok.value == "end") then
+            return nil
+        end
+        i += 1
+    end
+    return nil
+end
+
+local function binary(left, op, right)
+    return Expr.Binary(left, op, right, NodeId.next())
+end
+
+-- `type(v) == "table" and v.__variant == variant`
+local function variant_check(match_var, variant_name: string)
+    local is_table = binary(
+        Expr.Call(Expr.Variable("type", NodeId.next()), { match_var() }, NodeId.next()),
+        BinOp.Eq,
+        ExprM.string("table")
+    )
+    local check_variant = binary(
+        Expr.Member(match_var(), "__variant", NodeId.next()),
+        BinOp.Eq,
+        ExprM.string(variant_name)
+    )
+    return binary(is_table, BinOp.And, check_variant)
+end
+
+local function enum_check(match_var, enum_name: string)
+    return binary(Expr.Member(match_var(), "__enum", NodeId.next()), BinOp.Eq, ExprM.string(enum_name))
+end
+
+local function parse_variant_pattern_args(parser, match_var, enum_name: string?, variant_name: string)
+    local condition = variant_check(match_var, variant_name)
+    if enum_name != nil then
+        condition = binary(condition, BinOp.And, enum_check(match_var, enum_name))
+    end
+
+    local bindings = {}
+    local arg_idx = 1
+    if not parser:check_symbol(")") then
+        while true do
+            if parser:match_word("_") then
+                -- Wildcard
+            elseif parser:peek().kind == "number"
+                or parser:peek().kind == "string"
+                or parser:check_keyword("true")
+                or parser:check_keyword("false")
+                or parser:check_keyword("nil") then
+                local lit = parse_expr(parser)
+                local field_access = Expr.Index(match_var(), ExprM.int(arg_idx), NodeId.next())
+                condition = binary(condition, BinOp.And, binary(field_access, BinOp.Eq, lit))
+            else
+                local var_name = parser:expect_name()
+                local field_access = Expr.Index(match_var(), ExprM.int(arg_idx), NodeId.next())
+                table.insert(bindings, Stmt.Local(var_name, false, false, nil, field_access, NodeId.next()))
+            end
+            arg_idx += 1
+            if not parser:match_symbol(",") then break end
+        end
+    end
+    parser:expect_symbol(")")
+    return condition, bindings
+end
+
+-- The condition a `case` pattern tests and the locals it binds.
+local function parse_pattern_test(parser, match_var_name: string)
+    local function match_var()
+        return Expr.Variable(match_var_name, NodeId.next())
+    end
+    local function equals(right)
+        return binary(match_var(), BinOp.Eq, right)
+    end
+
+    if parser:match_keyword("true") then
+        return equals(ExprM.bool(true)), {}
+    end
+    if parser:match_keyword("false") then
+        return equals(ExprM.bool(false)), {}
+    end
+    if parser:match_keyword("nil") then
+        return equals(ExprM.nil_()), {}
+    end
+    if parser:peek().kind == "number" or parser:peek().kind == "string" then
+        return equals(parse_expr(parser)), {}
+    end
+
+    local first_name = parser:expect_name()
+    if parser:match_symbol(".") then
+        local second_name = parser:expect_name()
+        if parser:match_symbol("(") then
+            return parse_variant_pattern_args(parser, match_var, first_name, second_name)
+        end
+        -- A unit variant: a tagged table, or the very value `Enum.Variant`.
+        local table_cond = binary(variant_check(match_var, second_name), BinOp.And, enum_check(match_var, first_name))
+        local direct_eq = equals(Expr.Member(Expr.Variable(first_name, NodeId.next()), second_name, NodeId.next()))
+        return binary(table_cond, BinOp.Or, direct_eq), {}
+    end
+    if parser:match_symbol("(") then
+        return parse_variant_pattern_args(parser, match_var, nil, first_name)
+    end
+    local binding = Stmt.Local(first_name, false, false, nil, match_var(), NodeId.next())
+    return ExprM.bool(true), { binding }
+end
+
+-- Whether statements read or assign a variable called `name`, whichever
+-- scope it belongs to. Rust uses its visitor; there is none here, so this goes
+-- through every table in the tree, without recursing.
+local function mentions(body: {any}, name: string): boolean
+    local pending = { body }
+    while #pending > 0 do
+        local node = table.remove(pending)
+        local v = node.__variant
+        -- An `Expr` or an `AssignTarget`.
+        if v == "Variable" and node.name == name then return true end
+        for key, value in pairs(node) do
+            -- Nodes hold every field by name and by position (see `ast/expr`).
+            if type(value) == "table" and (v == nil or type(key) == "string") then
+                table.insert(pending, value)
+            end
+        end
+    end
+    return false
+end
+
+-- `expr` with each variable `from` replaced by `to`. Nodes are not changed
+-- in place (see `ast/expr`), so the parts that change are rebuilt.
+--
+-- A function gets a local `from` at the top of its body instead, so that its
+-- own declarations of that name and assignments to it work as usual. `id` is
+-- the id of the local that `from` is in the case body.
+local function substitute_expr(expr, from: string, to, id: int)
+    local v = expr.__variant
+    if v == "Variable" then
+        if expr.name == from then return to end
+        return expr
+    elseif v == "Paren" then
+        return Expr.Paren(substitute_expr(expr.expr, from, to, id), expr.id)
+    elseif v == "Interp" then
+        local parts = {}
+        for i, part in ipairs(expr.parts) do
+            if part.__variant == "Expr" then
+                part = InterpPart.Expr(substitute_expr(part.expr, from, to, id))
+            end
+            parts[i] = part
+        end
+        return Expr.Interp(parts, expr.id)
+    elseif v == "Unary" then
+        return Expr.Unary(expr.op, substitute_expr(expr.expr, from, to, id), expr.id)
+    elseif v == "Binary" then
+        return Expr.Binary(substitute_expr(expr.left, from, to, id), expr.op, substitute_expr(expr.right, from, to, id), expr.id)
+    elseif v == "Call" then
+        local args = {}
+        for i, arg in ipairs(expr.args) do
+            args[i] = substitute_expr(arg, from, to, id)
+        end
+        return Expr.Call(substitute_expr(expr.callee, from, to, id), args, expr.id)
+    elseif v == "MethodCall" then
+        local args = {}
+        for i, arg in ipairs(expr.args) do
+            args[i] = substitute_expr(arg, from, to, id)
+        end
+        return Expr.MethodCall(substitute_expr(expr.object, from, to, id), expr.method, args, expr.id)
+    elseif v == "Member" then
+        return Expr.Member(substitute_expr(expr.object, from, to, id), expr.field, expr.id)
+    elseif v == "Index" then
+        return Expr.Index(substitute_expr(expr.object, from, to, id), substitute_expr(expr.index, from, to, id), expr.id)
+    elseif v == "Table" then
+        local entries = {}
+        for i, entry in ipairs(expr.entries) do
+            local computed = entry.computed
+            if computed != nil then
+                computed = substitute_expr(computed, from, to, id)
+            end
+            entries[i] = ExprM.table_entry(entry.key, computed, substitute_expr(entry.value, from, to, id))
+        end
+        return Expr.Table(entries, expr.id)
+    elseif v == "Function" then
+        for _, param in ipairs(expr.params) do
+            if param.name == from then return expr end
+        end
+        if not mentions(expr.body, from) then return expr end
+        local body = { Stmt.Local(from, false, false, nil, to, id) }
+        for _, stmt in ipairs(expr.body) do
+            table.insert(body, stmt)
+        end
+        return Expr.Function(expr.params, body, expr.id)
+    end
+    return expr
+end
+
+StmtP.substitute_expr = substitute_expr
+
+-- The statements of one clause, up to the next clause or `close`.
+local function parse_clause_body(parser, close: string, into: {any}): {any}
+    while not parser:check_word("case") and not parser:check_word("default")
+        and not parser:at_block_end(close) and not parser:is_eof() do
+        table.insert(into, parse_statement(parser))
+    end
+    return into
+end
+
+-- The pattern, guard and `:` of a `case`. `case_colon_pos` marks the `:`
+-- that ends it, so it is not read as a method call.
+local function parse_case_head(parser, match_var_name: string)
+    local condition, bindings = parse_pattern_test(parser, match_var_name)
+    if parser:match_word("if") then
+        local guard = parse_expr(parser)
+        for _, b in ipairs(bindings) do
+            if b.__variant == "Local" and b.initializer != nil then
+                guard = substitute_expr(guard, b.name, b.initializer, b.id)
+            end
+        end
+        condition = binary(condition, BinOp.And, guard)
+    end
+    parser:expect_symbol(":")
+    return condition, bindings
+end
+
+-- `match` lowers to a `do` block holding the value in a local and an
+-- `if` chain over the cases.
+local function parse_match(parser)
+    parser:expect_word("match")
+    local target_expr = parse_expr(parser)
+
+    local match_var_id = NodeId.next()
+    local match_var_name = `__match_val_{match_var_id}`
+
+    local cases = {}
+    local default_body = nil
+    -- `match x { case ... }` closes with `}`, `match x case ... end` with `end`.
+    local close = parser:open_block(nil)
+
+    while not parser:at_block_end(close) and not parser:is_eof() do
+        if parser:match_word("default") then
+            parser:expect_symbol(":")
+            default_body = parse_clause_body(parser, close, {})
+        elseif parser:match_word("case") then
+            if parser:match_word("_") then
+                parser:expect_symbol(":")
+                default_body = parse_clause_body(parser, close, {})
+            else
+                parser.case_colon_pos = find_case_colon(parser)
+                local ok, condition, bindings = parser:try(parse_case_head, parser, match_var_name)
+                parser.case_colon_pos = nil
+                if not ok then parser:fail(condition) end
+                table.insert(cases, { condition = condition, body = parse_clause_body(parser, close, bindings) })
+            end
+        else
+            parser:fail(`[line {parser:peek().line}] expected 'case', 'default', or '{close}' in match statement`)
+        end
+    end
+
+    parser:close_block(close)
+
+    local inner_if = nil
+    if #cases == 0 then
+        if default_body != nil then
+            inner_if = StmtM.if_stmt(ExprM.bool(true), default_body, {}, nil, NodeId.next())
+        else
+            inner_if = Stmt.Expr(ExprM.nil_(), NodeId.next())
+        end
+    else
+        local first = table.remove(cases, 1)
+        inner_if = StmtM.if_stmt(first.condition, first.body, cases, default_body, NodeId.next())
+    end
+
+    local holder = Stmt.Local(match_var_name, true, false, nil, target_expr, NodeId.next())
+    return StmtM.if_stmt(ExprM.bool(true), { holder, inner_if }, {}, nil, NodeId.next())
+end
+
+StmtP.parse_match = parse_match
+
+-- Statements and blocks -----------------------------------------------------
+
+parse_statement = function(parser)
+    local start = parser:current_loc()
+    local attrs = parse_leading_attributes(parser)
+    if #attrs > 0 and (at_clause_end(parser) or parser:check_word("case") or at_default_clause(parser)) then
+        parser:fail(`[line {parser:peek().line}] attribute must be followed by a statement or declaration`)
+    end
+    parser:enter()
+
+    -- Only the statement the program loop just started is top level.
+    local top_level = parser.top_level_stmt
+    parser.top_level_stmt = false
+    local exported, at = type_decl_start(parser)
+    local stmt = nil
+    if exported != nil then
+        parser.top_level_stmt = top_level
+        stmt = parse_type_alias(parser, exported, at)
+    elseif is_enum_statement(parser) then
+        stmt = parse_enum(parser)
+    elseif is_match_statement(parser) then
+        stmt = parse_match(parser)
+    elseif parser:check_keyword("do") then
+        stmt = parse_do(parser)
+    elseif parser:check_keyword("local") or parser:check_keyword("const") or parser:check_keyword("global") then
+        stmt = parse_binding(parser)
+    elseif parser:check_keyword("function") then
+        stmt = parse_function(parser, false, false)
+    elseif parser:check_keyword("if") then
+        stmt = parse_if(parser)
+    elseif parser:check_keyword("for") then
+        stmt = parse_for(parser)
+    elseif parser:check_keyword("while") then
+        stmt = parse_while(parser)
+    elseif parser:check_keyword("repeat") then
+        stmt = parse_repeat(parser)
+    elseif parser:check_keyword("return") then
+        stmt = parse_return(parser)
+    elseif parser:check_keyword("break") then
+        parser.pos += 1
+        stmt = Stmt.Break(NodeId.next())
+    elseif parser:check_keyword("continue") then
+        parser.pos += 1
+        stmt = Stmt.Continue(NodeId.next())
+    else
+        stmt = parse_expr_or_assign(parser)
+    end
+
+    parser.depth -= 1
+    parser:record_span(stmt.id, start)
+    if #attrs > 0 then
+        parser.attribute_pool:insert(stmt.id, attrs)
+    end
+    return stmt
+end
+
+StmtP.parse_statement = parse_statement
+
+-- Statements up to one of `end_words` (keywords, or `}`), which is not consumed.
+-- While recovering, a statement that fails is recorded and skipped.
+parse_block_until_any = function(parser, end_words: {string}): {any}
+    local block = {}
+    while not parser:is_eof() do
+        if parser:check_symbol(";") then
+            parser.pos += 1
+            continue
+        end
+        local hit = false
+        for _, word in ipairs(end_words) do
+            if parser:at_block_end(word) then
+                hit = true
+                break
+            end
+        end
+        if hit then break end
+
+        if parser.recovering then
+            local stmt_start = parser.pos
+            local depth = parser.depth
+            local ok, stmt = parser:try(parse_statement, parser)
+            if ok then
+                table.insert(block, stmt)
+            else
+                parser.depth = depth
+                parser:record_error_msg(stmt)
+                parser:synchronize_from(stmt_start, end_words)
+            end
+        else
+            table.insert(block, parse_statement(parser))
+        end
+    end
+    return block
+end
+
+StmtP.parse_block_until_any = parse_block_until_any
+
+function StmtP.parse_block_until(parser, end_kw: string): {any}
+    return parse_block_until_any(parser, { end_kw })
+end
+
+return StmtP

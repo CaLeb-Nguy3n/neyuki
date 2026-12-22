@@ -89,7 +89,7 @@ src/
 ├── main.rs            the command-line interface
 ├── parser/, lexer.rs  tokenizer and parser
 ├── ast/               syntax tree, spans and visitors
-├── sema/              scopes, const and type checks
+├── sema/              scopes, const, type and match checks
 ├── lint/              `neyuki lint`
 ├── compiler/          constant folding, SSA IR, optimization passes, register allocation, codegen
 ├── bytecode/          instruction format, serializer, verifier, disassembler
@@ -98,6 +98,7 @@ src/
 ├── repl.rs, dap.rs    REPL and debug adapter
 └── diagnostics/
 lib/                   bundled @neyuki/* modules written in Neyuki
+bootstrap/             the compiler written in Neyuki, a port of src/ that compiles itself
 include/neyuki_ext.h   the C ABI for native extensions
 crates/neyuki-ext/     the Rust SDK for native extensions and packages
 tests/                 .nyk test scripts (`neyuki test`)

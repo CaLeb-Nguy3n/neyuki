@@ -1,0 +1,969 @@
+-- Bytecode from IR: register assignment, instruction selection and jump
+-- patching, ported from `src/compiler/ir/codegen.rs`.
+--
+-- Bytecode instructions are tables whose `op` names the Rust
+-- `Instruction` variant, with its fields under the Rust names.
+
+local IntM = require("compiler/int")
+local InstM = require("compiler/ir/inst")
+local CfgM = require("compiler/ir/cfg")
+local AnalysisM = require("compiler/ir/analysis")
+local ProtoM = require("compiler/proto")
+
+local for_each_use = InstM.for_each_use
+local for_each_def = InstM.for_each_def
+local def_var = InstM.def_var
+local is_debug_marker = InstM.is_debug_marker
+
+local CodegenM = {}
+
+local MULTRET = 255
+local U8_MAX = 255
+
+-- Registers --------------------------------------------------------------------
+
+local Regs = {}
+Regs.__index = Regs
+
+local function regs_from(mapping, next_reg: int)
+    local map = {}
+    for k, v in pairs(mapping) do
+        map[k] = v
+    end
+    return setmetatable({ map = map, next_reg = next_reg, exhausted = false }, Regs)
+end
+
+function Regs:get(var: int, proto): int
+    local r = self.map[var]
+    if r != nil then return r end
+    r = self.next_reg
+    if self.next_reg == U8_MAX then self.exhausted = true end
+    self.next_reg = math.min(self.next_reg + 1, U8_MAX)
+    if self.next_reg > proto.max_registers then proto.max_registers = self.next_reg end
+    self.map[var] = r
+    return r
+end
+
+function Regs:reserve(size: int, proto): int
+    local base = self.next_reg
+    if self.next_reg + size > U8_MAX then self.exhausted = true end
+    self.next_reg = math.min(self.next_reg + size, U8_MAX)
+    if self.next_reg > proto.max_registers then proto.max_registers = self.next_reg end
+    return base
+end
+
+function Regs:bind(var: int, reg: int, proto)
+    reg = reg & 0xFF
+    self.map[var] = reg
+    local needed = math.min(reg + 1, U8_MAX)
+    if needed > self.next_reg then self.next_reg = needed end
+    if self.next_reg > proto.max_registers then proto.max_registers = self.next_reg end
+end
+
+-- Helpers ----------------------------------------------------------------------
+
+local function emit(proto, inst): int
+    return ProtoM.emit(proto, inst)
+end
+
+local function spread_slots(src): int
+    if src.k == "Call" then
+        local nested = 0
+        if src.trailing != nil then nested = spread_slots(src.trailing) end
+        return math.min(1 + #src.args + nested, U8_MAX)
+    end
+    return 1
+end
+
+local function emit_spread_source(src, at: int, want: int, regs, proto)
+    if src.k == "Call" then
+        local rc = regs:get(src.callee, proto)
+        if rc != at then emit(proto, { op = "Move", dst = at, src = rc }) end
+        for i, arg in ipairs(src.args) do
+            local ra = regs:get(arg, proto)
+            local target = (at + i) & 0xFF
+            if ra != target then emit(proto, { op = "Move", dst = target, src = ra }) end
+        end
+        local argc
+        if src.trailing != nil then
+            emit_spread_source(src.trailing, (at + 1 + #src.args) & 0xFF, MULTRET, regs, proto)
+            argc = MULTRET
+        else
+            argc = #src.args
+        end
+        emit(proto, { op = "Call", callee = at, argc = argc, retc = want })
+    else
+        -- A count of 0 also copies every vararg.
+        local count = want == MULTRET and 0 or want
+        emit(proto, { op = "Vararg", dst = at, count = count })
+    end
+end
+
+local SWAPPED = { Eq = "Eq", Ne = "Ne", Lt = "Gt", Le = "Ge", Gt = "Lt", Ge = "Le" }
+local IMM_RHS = { Add = true, Sub = true, Mul = true, Eq = true, Ne = true, Lt = true, Le = true, Gt = true, Ge = true }
+
+-- `select_binop_imm`: the register operand, the immediate operand and the
+-- operator to use with the immediate, or nil.
+local function select_imm(op: string, lhs: int, rhs: int, const_ints)
+    if lhs == rhs then return nil end
+    local imm = const_ints[rhs]
+    if imm != nil then
+        if IMM_RHS[op] then return lhs, rhs, op, imm end
+        if (op == "Shl" or op == "Shr") and imm >= 0 and imm <= 63 then return lhs, rhs, op, imm end
+        return nil
+    end
+    imm = const_ints[lhs]
+    if imm != nil then
+        local swapped = SWAPPED[op]
+        if swapped != nil then return rhs, lhs, swapped, imm end
+    end
+    return nil
+end
+
+local COMPARISON = { Eq = true, Ne = true, Lt = true, Le = true, Gt = true, Ge = true }
+local CONST_FORM = { Add = true, Sub = true, Mul = true, IDiv = true, Mod = true, Eq = true, Ne = true, Lt = true, Le = true, Gt = true, Ge = true }
+
+local JUMP_IF_FALSE = {
+    Test = true,
+    Eq = true,
+    Ne = true,
+    Lt = true,
+    Le = true,
+    Gt = true,
+    Ge = true,
+    EqI = true,
+    NeI = true,
+    LtI = true,
+    LeI = true,
+    GtI = true,
+    GeI = true,
+    EqK = true,
+    NeK = true,
+    LtK = true,
+    LeK = true,
+    GtK = true,
+    GeK = true,
+}
+
+-- The field holding a branch's offset (`branch_offset`), or nil.
+local function branch_field(inst): string?
+    if inst.op == "Jump" then return "offset" end
+    if JUMP_IF_FALSE[inst.op] then return "jump_if_false" end
+    return nil
+end
+
+local function emit_comparison(proto, cmp, dst: int, next_idx: int?, next_inst, single, regs, patches, skipped)
+    if next_inst != nil and next_inst.op == "JumpIfFalse" and next_inst.cond == dst and single then
+        local ip = emit(proto, cmp)
+        table.insert(patches, { ip, next_inst.target })
+        skipped[next_idx] = true
+        return
+    end
+    local rd = regs:get(dst, proto)
+    local false_jump = emit(proto, cmp)
+    emit(proto, { op = "LoadBool", dst = rd, val = true })
+    local skip = emit(proto, { op = "Jump", offset = 1 })
+    local false_target = #proto.instructions
+    proto.instructions[false_jump + 1].jump_if_false = IntM.wrap_i16(false_target - (false_jump + 1))
+    emit(proto, { op = "LoadBool", dst = rd, val = false })
+    local skip_target = #proto.instructions
+    proto.instructions[skip + 1].offset = IntM.wrap_i16(skip_target - (skip + 1))
+end
+
+local PLACES_FREELY = {
+    LoadConst = true,
+    LoadNil = true,
+    Move = true,
+    UnOp = true,
+    NewTable = true,
+    GetTable = true,
+    GetImport = true,
+    GetGlobal = true,
+    GetUpval = true,
+    Closure = true,
+}
+
+local function places_freely(inst): boolean
+    if PLACES_FREELY[inst.op] then return true end
+    return inst.op == "BinOp" and not COMPARISON[inst.bop]
+end
+
+local CW_STOPS = {
+    Label = true,
+    Jump = true,
+    JumpIfFalse = true,
+    Call = true,
+    Spread = true,
+    ForPrep = true,
+    ForLoop = true,
+    TForCall = true,
+    TForLoop = true,
+    Return = true,
+    CloseUpvals = true,
+}
+
+local UNSAFE_CONSUMER = {
+    Call = true,
+    Spread = true,
+    ForPrep = true,
+    ForLoop = true,
+    TForCall = true,
+    TForLoop = true,
+    Closure = true,
+}
+
+local REG_BINOPS = {
+    Add = true,
+    Sub = true,
+    Mul = true,
+    Div = true,
+    IDiv = true,
+    Mod = true,
+    Pow = true,
+    BitAnd = true,
+    BitOr = true,
+    BitXor = true,
+    Shl = true,
+    Shr = true,
+    LShl = true,
+    LShr = true,
+    Concat = true,
+    Coalesce = true,
+}
+
+local UNOPS = { Neg = "Unm", Not = "Not", Len = "Len", BitNot = "BitNot" }
+
+local function emit_parallel_moves(proto, moves)
+    local pending = {}
+    for _, m in ipairs(moves) do
+        if m[1] != m[2] then table.insert(pending, { m[1], m[2] }) end
+    end
+    while #pending > 0 do
+        local ready = nil
+        for i, m in ipairs(pending) do
+            local read = false
+            for _, o in ipairs(pending) do
+                if o[2] == m[1] then
+                    read = true
+                    break
+                end
+            end
+            if not read then
+                ready = i
+                break
+            end
+        end
+        if ready != nil then
+            local m = table.remove(pending, ready)
+            emit(proto, { op = "Move", dst = m[1], src = m[2] })
+        else
+            local scratch = proto.max_registers
+            if scratch == U8_MAX then
+                return "register allocation failure: no scratch register"
+            end
+            proto.max_registers += 1
+            local parked = pending[1][2]
+            emit(proto, { op = "Move", dst = scratch, src = parked })
+            for _, m in ipairs(pending) do
+                if m[2] == parked then m[2] = scratch end
+            end
+        end
+    end
+    return nil
+end
+
+-- Lowering ---------------------------------------------------------------------
+
+local MAX_IR_DEPTH = 64
+
+-- Binds each single-use temporary defined in `insts[floor..index)` for the
+-- call reading `callee` and `args` straight into its call-window slot.
+local function bind_window_slots(insts, floor: int, index: int, callee: int, args, cw: int, regs, proto, single_use, pinned)
+    for j = floor, index - 1 do
+        local def = insts[j]
+        local var = def_var(def)
+        if var != nil and places_freely(def) and single_use(var) and not pinned[var] then
+            local slot = nil
+            if var == callee then
+                slot = 0
+            else
+                for k, a in ipairs(args) do
+                    if a == var then
+                        slot = math.min(k, U8_MAX)
+                        break
+                    end
+                end
+            end
+            if slot != nil then regs:bind(var, math.min(cw + slot, U8_MAX), proto) end
+        end
+    end
+end
+
+-- The state shared by the emitters below: `proto`, `regs`, `insts`, the
+-- call window `cw`, the constant tables and their predicates, the jump
+-- `patches` and `label_positions`, `capture_regs`, `skipped`, `line`,
+-- `open_locals` and `import_sites`.
+
+local function emit_binop(G, inst, next_idx: int?, next_inst)
+    local proto, regs = G.proto, G.regs
+    local bop, dst, lhs, rhs = inst.bop, inst.dst, inst.lhs, inst.rhs
+    local reg_var, _imm_var, imm_op, imm = select_imm(bop, lhs, rhs, G.const_ints)
+    if reg_var != nil then
+        local ra = regs:get(reg_var, proto)
+        if COMPARISON[imm_op] then
+            local cmp = { op = imm_op .. "I", a = ra, imm = imm, jump_if_false = 0 }
+            emit_comparison(proto, cmp, dst, next_idx, next_inst, G.single_use(dst), regs, G.patches, G.skipped)
+        else
+            local rd = regs:get(dst, proto)
+            emit(proto, { op = imm_op .. "I", dst = rd, a = ra, imm = imm })
+        end
+    elseif lhs != rhs and CONST_FORM[bop] and G.k_only(rhs) then
+        local rd = regs:get(dst, proto)
+        local ra = regs:get(lhs, proto)
+        local k = ProtoM.add_constant(proto, G.const_vals[rhs])
+        if COMPARISON[bop] then
+            local cmp = { op = bop .. "K", a = ra, k = k, jump_if_false = 0 }
+            emit_comparison(proto, cmp, dst, next_idx, next_inst, G.single_use(dst), regs, G.patches, G.skipped)
+        else
+            emit(proto, { op = bop .. "K", dst = rd, a = ra, k = k })
+        end
+    else
+        local rd = regs:get(dst, proto)
+        local ra = regs:get(lhs, proto)
+        local rb = regs:get(rhs, proto)
+        if COMPARISON[bop] then
+            local cmp = { op = bop, a = ra, b = rb, jump_if_false = 0 }
+            emit_comparison(proto, cmp, dst, next_idx, next_inst, G.single_use(dst), regs, G.patches, G.skipped)
+        elseif REG_BINOPS[bop] then
+            emit(proto, { op = bop, dst = rd, a = ra, b = rb })
+        end
+    end
+end
+
+local function emit_results(G, dsts: {int})
+    local proto, regs, cw = G.proto, G.regs, G.cw
+    for slot, d in ipairs(dsts) do
+        local rd = regs:get(d, proto)
+        local src = (cw + slot - 1) & 0xFF
+        if rd != src then emit(proto, { op = "Move", dst = rd, src = src }) end
+    end
+end
+
+local function emit_spread(G, inst)
+    local proto, regs, cw = G.proto, G.regs, G.cw
+    local sink = inst.sink
+    local produce_at, want
+    if sink.k == "Call" then
+        produce_at, want = (cw + 1 + #sink.fixed_args) & 0xFF, MULTRET
+    elseif sink.k == "Return" then
+        produce_at, want = (cw + #sink.values) & 0xFF, MULTRET
+    elseif sink.k == "List" then
+        produce_at, want = cw, MULTRET
+    else
+        produce_at, want = cw, #sink.dsts
+    end
+    emit_spread_source(inst.source, produce_at, want, regs, proto)
+    if sink.k == "Call" then
+        local rc = regs:get(sink.callee, proto)
+        emit(proto, { op = "Move", dst = cw, src = rc })
+        for i, arg in ipairs(sink.fixed_args) do
+            local ra = regs:get(arg, proto)
+            emit(proto, { op = "Move", dst = (cw + i) & 0xFF, src = ra })
+        end
+        emit(proto, { op = "Call", callee = cw, argc = MULTRET, retc = sink.retc })
+        emit_results(G, sink.dsts)
+    elseif sink.k == "List" then
+        local rt = regs:get(sink.table, proto)
+        emit(proto, { op = "SetList", table = rt, base = produce_at, count = MULTRET })
+    elseif sink.k == "Return" then
+        for i, v in ipairs(sink.values) do
+            local rv = regs:get(v, proto)
+            local dst = (cw + i - 1) & 0xFF
+            if rv != dst then emit(proto, { op = "Move", dst = dst, src = rv }) end
+        end
+        emit(proto, { op = "Return", base = cw, count = MULTRET })
+    else
+        emit_results(G, sink.dsts)
+    end
+end
+
+local function emit_load_const(G, inst)
+    local proto = G.proto
+    local dst = inst.dst
+    if G.key_only(dst) or G.imm_only(dst) or G.k_only(dst) then return end
+    local r = G.regs:get(dst, proto)
+    local val = inst.val
+    if val.c == "Nil" then
+        emit(proto, { op = "LoadNil", dst = r })
+    elseif val.c == "Bool" then
+        emit(proto, { op = "LoadBool", dst = r, val = val.v })
+    elseif val.c == "Int" and IntM.to_i32(val.v) != nil then
+        emit(proto, { op = "LoadInt", dst = r, val = val.v })
+    else
+        local k = ProtoM.add_constant(proto, val)
+        emit(proto, { op = "LoadK", dst = r, k = k })
+    end
+end
+
+local function emit_return(G, inst): string?
+    local proto, regs = G.proto, G.regs
+    local vars = inst.vars
+    if #vars == 0 then
+        if proto.max_registers == 0 then proto.max_registers = 1 end
+        emit(proto, { op = "LoadNil", dst = 0 })
+        emit(proto, { op = "Return", base = 0, count = 1 })
+    elseif #vars == 1 then
+        emit(proto, { op = "Return", base = regs:get(vars[1], proto), count = 1 })
+    else
+        local base = regs:get(vars[1], proto)
+        local moves = {}
+        for i = 2, #vars do
+            table.insert(moves, { (base + i - 1) & 0xFF, regs:get(vars[i], proto) })
+        end
+        local err = emit_parallel_moves(proto, moves)
+        if err != nil then return err end
+        local needed = base + #vars
+        if needed > proto.max_registers then proto.max_registers = needed & 0xFF end
+        emit(proto, { op = "Return", base = base, count = #vars & 0xFF })
+    end
+    return nil
+end
+
+local function emit_table_op(G, inst)
+    local proto, regs = G.proto, G.regs
+    local key = G.const_keys[inst.key]
+    if inst.op == "GetTable" then
+        local rd = regs:get(inst.dst, proto)
+        local rt = regs:get(inst.table, proto)
+        if key != nil then
+            local key_k = ProtoM.add_constant(proto, ProtoM.str(key))
+            emit(proto, { op = "GetTableK", dst = rd, table = rt, key_k = key_k })
+        else
+            local rk = regs:get(inst.key, proto)
+            emit(proto, { op = "GetTable", dst = rd, table = rt, key = rk })
+        end
+    elseif key != nil then
+        local rt = regs:get(inst.table, proto)
+        local rv = regs:get(inst.val, proto)
+        local key_k = ProtoM.add_constant(proto, ProtoM.str(key))
+        emit(proto, { op = "SetTableK", table = rt, key_k = key_k, val = rv })
+    else
+        local rt = regs:get(inst.table, proto)
+        local rk = regs:get(inst.key, proto)
+        local rv = regs:get(inst.val, proto)
+        emit(proto, { op = "SetTable", table = rt, key = rk, val = rv })
+    end
+end
+
+local function emit_call(G, inst)
+    local proto, regs, cw = G.proto, G.regs, G.cw
+    local rc = regs:get(inst.callee, proto)
+    if rc != cw then emit(proto, { op = "Move", dst = cw, src = rc }) end
+    for i, arg in ipairs(inst.args) do
+        local ra = regs:get(arg, proto)
+        local target = (cw + i) & 0xFF
+        if ra != target then emit(proto, { op = "Move", dst = target, src = ra }) end
+    end
+    emit(proto, { op = "Call", callee = cw, argc = #inst.args & 0xFF, retc = inst.retc })
+    emit_results(G, inst.dsts)
+end
+
+local function emit_closure(G, inst)
+    local proto, regs = G.proto, G.regs
+    local rd = regs:get(inst.dst, proto)
+    local resolved = {}
+    for i, cap in ipairs(inst.captures) do
+        if cap != false then
+            resolved[i] = regs:get(cap, proto)
+        else
+            resolved[i] = false
+        end
+    end
+    G.capture_regs[inst.proto_idx] = resolved
+    emit(proto, { op = "Closure", dst = rd, proto_idx = inst.proto_idx })
+end
+
+local function emit_import(G, inst)
+    local proto = G.proto
+    local rd = G.regs:get(inst.dst, proto)
+    local mod_k = ProtoM.add_constant(proto, ProtoM.str(inst.module))
+    local field_k = ProtoM.add_constant(proto, ProtoM.str(inst.field))
+    if G.import_sites == 65535 then
+        emit(proto, { op = "GetGlobal", dst = rd, name_k = mod_k })
+        emit(proto, { op = "GetTableK", dst = rd, table = rd, key_k = field_k })
+    else
+        emit(proto, { op = "GetImport", dst = rd, mod_k = mod_k, field_k = field_k, site = G.import_sites })
+        G.import_sites += 1
+    end
+end
+
+local function emit_debug(G, inst)
+    local proto = G.proto
+    if inst.op == "DebugLocal" then
+        local reg = G.regs.map[inst.var]
+        if reg != nil then
+            table.insert(G.open_locals, { inst.var, #proto.local_names + 1 })
+            ProtoM.push_local(proto, inst.name, reg, #proto.instructions)
+        end
+        return
+    end
+    local open = G.open_locals
+    local pc = #proto.instructions
+    for _, v in ipairs(inst.vars) do
+        for pos = #open, 1, -1 do
+            if open[pos][1] == v then
+                local entry = table.remove(open, pos)
+                proto.local_names[entry[2]].to_pc = pc
+                break
+            end
+        end
+    end
+end
+
+local function emit_jump(G, op: string, fields, label: int)
+    fields.op = op
+    local ip = emit(G.proto, fields)
+    table.insert(G.patches, { ip, label })
+end
+
+-- Emits the bytecode for one IR instruction; returns an error or nil.
+local function emit_inst(G, inst, next_idx: int?, next_inst): string?
+    local proto, regs = G.proto, G.regs
+    local op = inst.op
+    if op == "Label" then
+        G.label_positions[inst.label] = #proto.instructions
+    elseif op == "LoadConst" then
+        emit_load_const(G, inst)
+    elseif op == "LoadNil" then
+        emit(proto, { op = "LoadNil", dst = regs:get(inst.dst, proto) })
+    elseif op == "Move" then
+        local rd = regs:get(inst.dst, proto)
+        local rs = regs:get(inst.src, proto)
+        if rd != rs then emit(proto, { op = "Move", dst = rd, src = rs }) end
+    elseif op == "BinOp" then
+        emit_binop(G, inst, next_idx, next_inst)
+    elseif op == "UnOp" then
+        local rd = regs:get(inst.dst, proto)
+        local rs = regs:get(inst.src, proto)
+        emit(proto, { op = UNOPS[inst.uop], dst = rd, src = rs })
+    elseif op == "NewTable" then
+        local rd = regs:get(inst.dst, proto)
+        emit(proto, { op = "NewTable", dst = rd, array_cap = inst.array_cap, fields_cap = inst.fields_cap })
+    elseif op == "GetTable" or op == "SetTable" then
+        emit_table_op(G, inst)
+    elseif op == "AppendArray" then
+        local rt = regs:get(inst.table, proto)
+        local rs = regs:get(inst.src, proto)
+        emit(proto, { op = "AppendArray", table = rt, src = rs })
+    elseif op == "GetGlobal" then
+        local rd = regs:get(inst.dst, proto)
+        local k = ProtoM.add_constant(proto, ProtoM.str(inst.name))
+        emit(proto, { op = "GetGlobal", dst = rd, name_k = k })
+    elseif op == "GetImport" then
+        emit_import(G, inst)
+    elseif op == "SetGlobal" then
+        local rs = regs:get(inst.src, proto)
+        local k = ProtoM.add_constant(proto, ProtoM.str(inst.name))
+        emit(proto, { op = "SetGlobal", src = rs, name_k = k })
+    elseif op == "GetUpval" then
+        local rd = regs:get(inst.dst, proto)
+        emit(proto, { op = "GetUpval", dst = rd, upval_idx = inst.index })
+    elseif op == "SetUpval" then
+        local rs = regs:get(inst.src, proto)
+        emit(proto, { op = "SetUpval", src = rs, upval_idx = inst.index })
+    elseif op == "Closure" then
+        emit_closure(G, inst)
+    elseif op == "Spread" then
+        emit_spread(G, inst)
+    elseif op == "Vararg" then
+        local rd = regs:get(inst.dst, proto)
+        emit(proto, { op = "Vararg", dst = rd, count = inst.count })
+    elseif op == "ForPrep" or op == "ForLoop" or op == "TForLoop" then
+        emit_jump(G, op, { base = regs:get(inst.base, proto), jump = 0 }, inst.jump)
+    elseif op == "TForCall" then
+        local rb = regs:get(inst.base, proto)
+        emit(proto, { op = "TForCall", base = rb, retc = #inst.vars & 0xFF })
+    elseif op == "CloseUpvals" then
+        for _, v in ipairs(inst.vars) do
+            emit(proto, { op = "CloseUpval", reg = regs:get(v, proto) })
+        end
+    elseif op == "Call" then
+        emit_call(G, inst)
+    elseif op == "Return" then
+        return emit_return(G, inst)
+    elseif op == "Jump" then
+        emit_jump(G, "Jump", { offset = 0 }, inst.label)
+    elseif op == "JumpIfFalse" then
+        emit_jump(G, "Test", { reg = regs:get(inst.cond, proto), jump_if_false = 0 }, inst.target)
+    elseif op == "Phi" then
+        local first = inst.incoming[1]
+        if first != nil then
+            local rd = regs:get(inst.dst, proto)
+            local rs = regs:get(first[2], proto)
+            if rd != rs then emit(proto, { op = "Move", dst = rd, src = rs }) end
+        end
+    elseif op == "Line" then
+        G.line = inst.line
+    elseif op == "DebugLocal" or op == "DebugScopeEnd" then
+        emit_debug(G, inst)
+    end
+    return nil
+end
+
+-- Emits every instruction of the function; returns an error or nil.
+local function emit_all(G): string?
+    local insts, proto, regs, skipped = G.insts, G.proto, G.regs, G.skipped
+    local n_insts = #insts
+    for index, inst in ipairs(insts) do
+        if not skipped[index] then
+            local first_new = #proto.instructions
+            local next_idx, next_inst = nil, nil
+            for j = index + 1, n_insts do
+                if not is_debug_marker(insts[j]) then
+                    next_idx, next_inst = j, insts[j]
+                    break
+                end
+            end
+            -- `t = <expr>; v = t` with `t` used nowhere else writes `v`
+            -- directly.
+            if places_freely(inst) and next_inst != nil and next_inst.op == "Move" then
+                local v, t = next_inst.dst, next_inst.src
+                if v != t and def_var(inst) == t and G.single_use(t)
+                    and (not InstM.uses_var(inst, v) or inst.op != "Closure") then
+                    local rv = regs:get(v, proto)
+                    regs:bind(t, rv, proto)
+                    skipped[next_idx] = true
+                end
+            end
+            local err = emit_inst(G, inst, next_idx, next_inst)
+            if err != nil then return err end
+            local line = G.line
+            for slot = first_new + 1, #proto.lines do
+                proto.lines[slot] = line
+            end
+        end
+    end
+    return nil
+end
+
+local function function_to_proto(func, depth: int)
+    if depth >= MAX_IR_DEPTH then
+        return nil, "IR lowering depth limit (" .. tostring(MAX_IR_DEPTH) .. ") exceeded: function nesting too deep"
+    end
+    local proto = ProtoM.new(func.name, func.num_params, func.is_vararg)
+    for i, u in ipairs(func.upvalues) do
+        proto.upvalues[i] = { in_stack = u.in_stack, index = u.index }
+    end
+    for i, n in ipairs(func.upvalue_names) do
+        proto.upvalue_names[i] = n
+    end
+    -- The stored CFG always matches the flattened instructions it was
+    -- flattened from (`matches_flat_instructions`).
+    local cfg = func.cfg ?? CfgM.build_cfg(func.instructions)
+    local alloc = AnalysisM.allocate_registers(cfg, func.num_params)
+    local regs
+    if alloc != nil then
+        regs = regs_from(alloc.mapping, alloc.max_registers)
+    else
+        local params = {}
+        for i = 0, func.num_params - 1 do
+            params[i] = i
+        end
+        regs = regs_from(params, func.num_params)
+    end
+    if regs.next_reg > proto.max_registers then proto.max_registers = regs.next_reg end
+
+    local insts = func.instructions
+    for _, inst in ipairs(insts) do
+        for_each_use(inst, function(v) regs:get(v, proto) end)
+        for_each_def(inst, function(v) regs:get(v, proto) end)
+    end
+
+    local pinned = {}
+    for _, inst in ipairs(insts) do
+        local op = inst.op
+        if op == "ForPrep" then
+            local rb = regs:reserve(4, proto)
+            regs:bind(inst.base, rb, proto)
+            regs:bind(inst.limit, rb + 1, proto)
+            regs:bind(inst.step, rb + 2, proto)
+            regs:bind(inst.loop_var, rb + 3, proto)
+            pinned[inst.base] = true
+            pinned[inst.limit] = true
+            pinned[inst.step] = true
+            pinned[inst.loop_var] = true
+        elseif op == "TForCall" then
+            local rb = regs:reserve(math.min(3 + #inst.vars, U8_MAX), proto)
+            regs:bind(inst.base, rb, proto)
+            regs:bind(inst.state, rb + 1, proto)
+            regs:bind(inst.ctrl, rb + 2, proto)
+            pinned[inst.base] = true
+            pinned[inst.state] = true
+            pinned[inst.ctrl] = true
+            for i, v in ipairs(inst.vars) do
+                regs:bind(v, rb + 2 + i, proto)
+                pinned[v] = true
+            end
+        elseif op == "DebugLocal" then
+            pinned[inst.var] = true
+        elseif op == "DebugScopeEnd" then
+            if inst.keep_alive then
+                for _, v in ipairs(inst.vars) do
+                    pinned[v] = true
+                end
+            end
+        elseif op == "Closure" then
+            for _, v in ipairs(inst.captures) do
+                if v != false then pinned[v] = true end
+            end
+        end
+    end
+
+    local call_slots = nil
+    for _, inst in ipairs(insts) do
+        local slots = nil
+        if inst.op == "Call" then
+            slots = math.min(1 + math.max(#inst.args, inst.retc), U8_MAX)
+        elseif inst.op == "Spread" then
+            local produced = spread_slots(inst.source)
+            local sink = inst.sink
+            if sink.k == "Values" then
+                slots = math.max(produced, #sink.dsts)
+            else
+                local consumed = 0
+                if sink.k == "Call" then
+                    consumed = math.max(math.min(1 + #sink.fixed_args, U8_MAX), math.min(1 + sink.retc, U8_MAX))
+                elseif sink.k == "Return" then
+                    consumed = #sink.values
+                end
+                slots = math.min(consumed + produced, U8_MAX)
+            end
+        end
+        if slots != nil and (call_slots == nil or slots > call_slots) then call_slots = slots end
+    end
+    local cw = nil
+    if call_slots != nil then cw = regs:reserve(call_slots, proto) end
+    if regs.exhausted then
+        return nil, "register allocation failure: " .. (func.name ?? "<anonymous>") .. " needs more than 255 registers"
+    end
+
+    local capture_regs = {}
+    local label_positions = {}
+    local patches = {}
+
+    local use_count, def_count = {}, {}
+    local const_keys, const_ints, const_vals = {}, {}, {}
+    for _, inst in ipairs(insts) do
+        for_each_use(inst, function(v) use_count[v] = (use_count[v] ?? 0) + 1 end)
+        for_each_def(inst, function(v) def_count[v] = (def_count[v] ?? 0) + 1 end)
+        if inst.op == "LoadConst" then
+            local val = inst.val
+            const_vals[inst.dst] = val
+            if val.c == "String" then
+                const_keys[inst.dst] = val.v
+            elseif val.c == "Int" then
+                local imm = IntM.to_i16(val.v)
+                if imm != nil then const_ints[inst.dst] = imm end
+            end
+        end
+    end
+    local function single_use(v: int): boolean
+        return use_count[v] == 1
+    end
+    for v, _ in pairs(const_keys) do
+        if def_count[v] != 1 then const_keys[v] = nil end
+    end
+    for v, _ in pairs(const_ints) do
+        if def_count[v] != 1 or pinned[v] then const_ints[v] = nil end
+    end
+    for v, _ in pairs(const_vals) do
+        if def_count[v] != 1 or pinned[v] then const_vals[v] = nil end
+    end
+    local key_uses, imm_uses, k_uses = {}, {}, {}
+    if next(const_keys) != nil or next(const_ints) != nil or next(const_vals) != nil then
+        for _, inst in ipairs(insts) do
+            local op = inst.op
+            if op == "GetTable" then
+                if inst.table != inst.key and const_keys[inst.key] != nil then
+                    key_uses[inst.key] = (key_uses[inst.key] ?? 0) + 1
+                end
+            elseif op == "SetTable" then
+                if inst.table != inst.key and inst.val != inst.key and const_keys[inst.key] != nil then
+                    key_uses[inst.key] = (key_uses[inst.key] ?? 0) + 1
+                end
+            elseif op == "BinOp" then
+                local _reg, imm_var = select_imm(inst.bop, inst.lhs, inst.rhs, const_ints)
+                if imm_var != nil then
+                    imm_uses[imm_var] = (imm_uses[imm_var] ?? 0) + 1
+                elseif inst.lhs != inst.rhs and CONST_FORM[inst.bop] and const_vals[inst.rhs] != nil then
+                    k_uses[inst.rhs] = (k_uses[inst.rhs] ?? 0) + 1
+                end
+            elseif op == "DebugLocal" then
+                local v = inst.var
+                key_uses[v] = nil
+                const_keys[v] = nil
+                imm_uses[v] = nil
+                k_uses[v] = nil
+                const_vals[v] = nil
+            end
+        end
+    end
+    local function key_only(v: int): boolean
+        return const_keys[v] != nil and (key_uses[v] ?? 0) == (use_count[v] ?? 0)
+    end
+    local function imm_only(v: int): boolean
+        return const_ints[v] != nil and (imm_uses[v] ?? 0) == (use_count[v] ?? 0)
+    end
+    local function k_only(v: int): boolean
+        return const_vals[v] != nil and (k_uses[v] ?? 0) == (use_count[v] ?? 0)
+    end
+
+    if cw != nil then
+        local last_window_use = nil
+        for index, inst in ipairs(insts) do
+            local op = inst.op
+            if op == "Label" then
+                last_window_use = index
+            elseif op == "Call" then
+                local floor = (last_window_use ?? 0) + 1
+                bind_window_slots(insts, floor, index, inst.callee, inst.args, cw, regs, proto, single_use, pinned)
+                last_window_use = index
+            elseif op == "Spread" then
+                local src, sink = inst.source, inst.sink
+                if src.k == "Call" and src.trailing == nil
+                    and (sink.k == "List" or (sink.k == "Return" and #sink.values == 0)) then
+                    local floor = (last_window_use ?? 0) + 1
+                    bind_window_slots(insts, floor, index, src.callee, src.args, cw, regs, proto, single_use, pinned)
+                end
+                last_window_use = index
+            end
+        end
+        for index, inst in ipairs(insts) do
+            if inst.op == "Call" and #inst.dsts == 1 then
+                local d = inst.dsts[1]
+                if def_count[d] == 1 and single_use(d) and not pinned[d] then
+                    for j = index + 1, #insts do
+                        local later = insts[j]
+                        if not is_debug_marker(later) then
+                            if InstM.uses_var(later, d) then
+                                local safe
+                                if UNSAFE_CONSUMER[later.op] then
+                                    safe = false
+                                elseif later.op == "Return" then
+                                    safe = #later.vars == 1
+                                else
+                                    safe = true
+                                end
+                                if safe then regs:bind(d, cw, proto) end
+                                break
+                            end
+                            if CW_STOPS[later.op] then break end
+                            local clobbers = false
+                            for_each_def(later, function(dv)
+                                if regs.map[dv] == cw then clobbers = true end
+                            end)
+                            if clobbers then break end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local G = {
+        proto = proto,
+        regs = regs,
+        insts = insts,
+        cw = cw,
+        const_keys = const_keys,
+        const_ints = const_ints,
+        const_vals = const_vals,
+        single_use = single_use,
+        key_only = key_only,
+        imm_only = imm_only,
+        k_only = k_only,
+        skipped = {},
+        line = 1,
+        open_locals = {},
+        label_positions = label_positions,
+        patches = patches,
+        import_sites = 0,
+        capture_regs = capture_regs,
+    }
+    local emit_err = emit_all(G)
+    if emit_err != nil then return nil, emit_err end
+    local open_locals = G.open_locals
+    local end_pc = #proto.instructions
+    for _, entry in ipairs(open_locals) do
+        proto.local_names[entry[2]].to_pc = end_pc
+    end
+
+    local code = proto.instructions
+    for _, patch in ipairs(patches) do
+        local ip, label = patch[1], patch[2]
+        local target = label_positions[label]
+        if target != nil then
+            local offset = IntM.wrap_i16(target - (ip + 1))
+            local inst = code[ip + 1]
+            local field = branch_field(inst)
+            if field != nil then
+                inst[field] = offset
+            elseif inst.op == "ForPrep" or inst.op == "ForLoop" or inst.op == "TForLoop" then
+                inst.jump = offset
+            end
+        end
+    end
+
+    -- Jump threading: a branch landing on a `Jump` goes where that leads.
+    local count = #code
+    for ip = 0, count - 1 do
+        local inst = code[ip + 1]
+        local field = branch_field(inst)
+        if field != nil then
+            local t = ip + 1 + inst[field]
+            if t >= 0 and t < count and code[t + 1].op == "Jump" then
+                local current = t
+                local target = current
+                local visited = { [ip] = true }
+                while not visited[target] and target < count do
+                    visited[target] = true
+                    local ti = code[target + 1]
+                    if ti.op == "Jump" then
+                        local nxt = target + 1 + ti.offset
+                        if nxt >= 0 and nxt < count then
+                            target = nxt
+                        else
+                            break
+                        end
+                    else
+                        break
+                    end
+                end
+                if target != current then
+                    inst[field] = IntM.wrap_i16(target - (ip + 1))
+                end
+            end
+        end
+    end
+
+    for index, child in ipairs(func.protos) do
+        local child_proto, err = function_to_proto(child, depth + 1)
+        if child_proto == nil then return nil, err end
+        local resolved = capture_regs[index - 1]
+        if resolved != nil then
+            for slot, up in ipairs(child_proto.upvalues) do
+                local reg = resolved[slot]
+                if reg != nil and reg != false then up.index = reg end
+            end
+        end
+        table.insert(proto.protos, child_proto)
+    end
+    return proto
+end
+
+-- Lowers an IR module to its main `Proto`, or nil and an error.
+function CodegenM.ir_to_bytecode(module)
+    return function_to_proto(module.main, 0)
+end
+
+return CodegenM

@@ -2465,6 +2465,17 @@ print(\"then print\")
 io.stdout:write(\"chained\"):write(\"!\\n\")
 print(fs.join(\"a\", \"b/\", \"c.wav\"), fs.extension(\"x/boom.wav\"), fs.basename(\"x/y.txt\"), fs.dirname(\"x/y.txt\"))
 print(fs.exists(\"definitely/not/here.txt\"), fs.isDir(\".\"), fs.info(\"definitely/not/here\"))
+local wb = buffer.create(4)
+buffer.writeu8(wb, 0, 0x89)
+buffer.writeu8(wb, 1, 0x00)
+buffer.writeu8(wb, 2, 0xff)
+buffer.writeu8(wb, 3, 0x42)
+local tmp_bin = fs.join(os.getenv(\"TMPDIR\") ?? os.getenv(\"TEMP\") ?? \"/tmp\", \"neyuki_write_buffer_parity.bin\")
+fs.writeBuffer(tmp_bin, wb)
+local rb = fs.readBuffer(tmp_bin)
+fs.remove(tmp_bin)
+print(buffer.len(rb), buffer.readu8(rb, 0), buffer.readu8(rb, 1), buffer.readu8(rb, 2), buffer.readu8(rb, 3))
+print(select(2, pcall(fs.writeBuffer, tmp_bin, \"nope\")))
 print(string.upper(\"via require\"), tbl.concat({ 1, 2 }, \"-\"), io.stdout.name)
 ",
         Expect::SameAsVm,
@@ -3278,6 +3289,12 @@ print(json.encode({ 1, 2, 3 }), json.encode({}), json.encode(json.array()))
 print(json.encode({ b = 1, a = 2, c = { x = true, y = json.null } }))
 print(json.encode({ b = 1, a = 2 }, { indent = 2 }))
 print(json.encode({ 1, 2 }, { indent = \"\\t\" }))
+print(json.encode({ a = { b = { 1, 2 }, c = {} }, d = json.array() }, { indent = 2 }))
+print(json.encode({ a = { 1, { x = true } } }, { indent = \"\\t\" }))
+print(json.encode({ only = 1 }, { sortKeys = false }))
+local unsorted = json.encode({ b = 1, a = 2 }, { sortKeys = false })
+local decoded_unsorted = json.decode(unsorted)
+print(decoded_unsorted.a, decoded_unsorted.b, #unsorted)
 
 local t = json.decode('{\"a\":1,\"b\":[true,false,null,\"hi\\\\uD83D\\\\uDE00\"],\"c\":null}')
 print(t.a, t.b[1], t.b[2], t.b[3], t.b[4], t.c)
@@ -3287,12 +3304,20 @@ print(kept.k == json.null, tostring(json.null), getmetatable(json.null), json.en
 local obj = setmetatable({ v = 7 }, { __tojson = function(self) return { wrapped = self.v } end })
 print(json.encode(obj))
 
+local deep = {}
+local cur = deep
+for i = 1, 257 do
+    cur[1] = {}
+    cur = cur[1]
+end
+
 local cyc = {}
 cyc.self = cyc
 local bad_tojson = setmetatable({}, { __tojson = function(self) return self end })
 local function err(...) print(select(2, pcall(...))) end
 err(json.encode, cyc)
 err(json.encode, bad_tojson)
+err(json.encode, deep)
 err(json.encode, 0 / 0)
 err(json.encode, 1 / 0)
 err(json.encode, print)
@@ -3302,6 +3327,7 @@ err(json.decode)
 err(json.decode, 123)
 err(json.decode, \"01\")
 err(json.decode, \"{bad}\")
+err(json.decode, string.rep(\"[\", 257) .. string.rep(\"]\", 257))
 err(json.array, json.null)
 err(json.array, 42)
 ",
@@ -3503,6 +3529,75 @@ print(log.s3, log.b3)
 local function err(...) print(select(2, pcall(...))) end
 err(http.decode, \"%ZZ\")
 err(http.listen, { host = \"127.0.0.1\", port = 70000 })
+",
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
+fn toml_csv_yaml_match_the_vm() {
+    check_extern_case(
+        "toml_csv_yaml",
+        "\
+local toml = require(\"@neyuki/toml\")
+local csv = require(\"@neyuki/csv\")
+local yaml = require(\"@neyuki/yaml\")
+
+-- TOML decode + encode
+local tdoc = toml.decode([==[
+title = \"neyuki\"
+count = 0x2a
+flag = true
+when = 2026-12-20 08:30Z
+[server]
+host.name = 'localhost'
+ports = [80, 443]
+[[items]]
+name = \"a\"
+[[items]]
+name = \"b\"
+]==])
+print(tdoc.title, tdoc.count, tdoc.flag, tdoc.when, tdoc.server.host.name, tdoc.server.ports[2], tdoc.items[2].name)
+print(toml.encode({ b = 1, a = \"hi\", sub = { x = true }, list = { { k = 1 }, { k = 2 } } }))
+
+-- CSV decode + encode
+local rows = csv.decode(\"name,note\\r\\nalice,\\\"hi, \\\"\\\"bob\\\"\\\"\\\"\\r\\n\\r\\ncharlie,ok\\n\", { header = true })
+print(#rows, rows[1].name, rows[1].note, rows[2].name, rows[2].note)
+local semi = csv.decode(\"1;2;3\\n4;5;6\", { delimiter = \";\" })
+print(semi[1][2], semi[2][3])
+print(csv.encode({ { b = 2, a = \"x,y\" }, { b = 3, a = \"z\" } }, { columns = { \"a\", \"b\" } }))
+print(csv.encode({ { \"\" }, { \"a\", 10, true } }))
+
+-- YAML decode, decodeAll, shared null sentinel, anchors/merges, encode
+print(yaml.null == json.null, tostring(yaml.null))
+local ydoc = yaml.decode([[
+defaults: &def
+  host: localhost
+  port: 5432
+service:
+  <<: *def
+  port: 6432
+  empty: ~
+  norway: NO
+  hex: 0xFF
+  oct: 0o755
+  arr: [1, 2, 3]
+]], { keepNull = true })
+print(ydoc.service.host, ydoc.service.port, ydoc.service.empty == yaml.null, ydoc.service.norway, ydoc.service.hex, ydoc.service.oct, ydoc.service.arr[3])
+local docs = yaml.decodeAll(\"---\\na: 1\\n---\\nb: 2\\n\")
+print(#docs, docs[1].a, docs[2].b)
+print(yaml.encode({ b = \"yes\", a = { 1, 2 }, empty = yaml.null, note = \"line1\\nline2\\n\" }, { indent = 2 }))
+print(yaml.encode(json.array()))
+
+-- Error cases
+local function err(...) print(select(2, pcall(...))) end
+err(toml.decode, \"a = 1\\na = 2\")
+err(toml.encode, { 1, 2 })
+err(csv.decode, '\"unclosed')
+err(csv.decode, \"a,a\\n1,2\", { header = true })
+err(yaml.decode, \"a: 1\\na: 2\")
+err(yaml.decode, \"---\\n1\\n---\\n2\")
+err(yaml.encode, 1, { indent = 9 })
 ",
         Expect::SameAsVm,
     );

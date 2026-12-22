@@ -1,0 +1,629 @@
+-- High-level IR: the syntax tree with its sugar removed, ported from
+-- `src/compiler/hir/` (`lower.rs` and `desugar.rs`).
+--
+-- A statement is `{ hir_id, source_id, line, kind }` and an expression
+-- `{ hir_id, source_id, kind }`, where `kind` is a table whose `tag` names
+-- the Rust variant and whose other fields are the variant's. The desugaring
+-- passes replace a node's `kind` in place, as Rust assigns `expr.kind`.
+-- Literals stay `Literal` values and operators `BinOp`/`UnOp` values.
+
+local Ast = require("ast/mod")
+
+local Literal = Ast.Literal
+local BinOp = Ast.BinOp
+
+local HirM = {}
+
+-- Lowering ---------------------------------------------------------------------
+
+local Lowerer = {}
+Lowerer.__index = Lowerer
+
+local function new_lowerer(lines)
+    return setmetatable({ lines = lines, next_id = 0 }, Lowerer)
+end
+
+function Lowerer:alloc_id(): int
+    local id = self.next_id
+    self.next_id += 1
+    return id
+end
+
+function Lowerer:line_of(id: int): int
+    if self.lines == nil then return 0 end
+    return self.lines[id] ?? 0
+end
+
+function Lowerer:make_expr(source_id: int, kind)
+    return { hir_id = self:alloc_id(), source_id = source_id, kind = kind }
+end
+
+function Lowerer:lower_block(stmts: {any}): {any}
+    local out = {}
+    for _, stmt in ipairs(stmts) do
+        local h = self:lower_stmt(stmt)
+        if h != nil then table.insert(out, h) end
+    end
+    return out
+end
+
+function Lowerer:lower_list(exprs: {any}): {any}
+    local out = {}
+    for i, e in ipairs(exprs) do
+        out[i] = self:lower_expr(e)
+    end
+    return out
+end
+
+-- `rsplit_once('.')`: the text before and after the last dot.
+local function rsplit_dot(s: string): (string?, string?)
+    local i = #s
+    while i >= 1 do
+        if s:sub(i, i) == "." then
+            return s:sub(1, i - 1), s:sub(i + 1)
+        end
+        i -= 1
+    end
+    return nil, nil
+end
+
+local function split_dots(s: string): {string}
+    local out = {}
+    local start = 1
+    while true do
+        local i = s:find(".", start, true)
+        if i == nil then
+            table.insert(out, s:sub(start))
+            return out
+        end
+        table.insert(out, s:sub(start, i - 1))
+        start = i + 1
+    end
+end
+
+function Lowerer:lower_stmt(stmt)
+    local source_id = stmt.id
+    local line = self:line_of(source_id)
+    local v = stmt.__variant
+    local kind
+    if v == "TypeAlias" then
+        -- Type declarations are erased.
+        return nil
+    elseif v == "Local" then
+        local init = nil
+        if stmt.initializer != nil then init = self:lower_expr(stmt.initializer) end
+        kind = {
+            tag = "Local",
+            name = stmt.name,
+            is_const = stmt.is_const,
+            is_global = stmt.is_global,
+            type_name = stmt.type_name,
+            initializer = init,
+        }
+    elseif v == "LocalMany" then
+        kind = {
+            tag = "LocalMany",
+            names = stmt.names,
+            is_const = stmt.is_const,
+            is_global = stmt.is_global,
+            initializers = self:lower_list(stmt.initializers),
+        }
+    elseif v == "Assign" then
+        local target = self:lower_lvalue(stmt.target)
+        kind = { tag = "Assign", target = target, value = self:lower_expr(stmt.value), is_const = stmt.is_const }
+    elseif v == "AssignMany" then
+        local targets = {}
+        for i, t in ipairs(stmt.targets) do
+            targets[i] = self:lower_lvalue(t)
+        end
+        kind = { tag = "AssignMany", targets = targets, values = self:lower_list(stmt.values) }
+    elseif v == "Increment" then
+        local target = stmt.target
+        if target.__variant == "Variable" then
+            -- `x++` is `x = x + 1`.
+            local var_expr = self:make_expr(source_id, { tag = "Variable", name = target.name })
+            local delta = self:make_expr(source_id, { tag = "Literal", lit = Literal.Int(stmt.amount) })
+            local sum = self:make_expr(source_id, { tag = "Binary", left = var_expr, op = BinOp.Add, right = delta })
+            kind = { tag = "Assign", target = { tag = "Variable", name = target.name }, value = sum, is_const = false }
+        else
+            kind = { tag = "Increment", target = self:lower_lvalue(target), amount = stmt.amount }
+        end
+    elseif v == "Function" then
+        local path, field = nil, nil
+        if stmt.name != nil then path, field = rsplit_dot(stmt.name) end
+        if path != nil then
+            -- `function a.b.c()` is `a.b.c = function() ... end`.
+            local segments = split_dots(path)
+            local obj = self:make_expr(source_id, { tag = "Variable", name = segments[1] })
+            for i = 2, #segments do
+                obj = self:make_expr(source_id, { tag = "Member", object = obj, field = segments[i] })
+            end
+            local body = self:lower_block(stmt.body)
+            local closure = self:make_expr(source_id, { tag = "Function", params = stmt.params, body = body })
+            kind = {
+                tag = "Assign",
+                target = { tag = "Member", object = obj, field = field },
+                value = closure,
+                is_const = stmt.is_const,
+            }
+        else
+            kind = {
+                tag = "Function",
+                name = stmt.name,
+                is_const = stmt.is_const,
+                is_global = stmt.is_global,
+                params = stmt.params,
+                return_type = stmt.return_type,
+                body = self:lower_block(stmt.body),
+            }
+        end
+    elseif v == "If" then
+        -- `elseif` chains become nested `if`s in `else` branches.
+        local data = stmt.data
+        local current_else = nil
+        if data.else_branch != nil then current_else = self:lower_block(data.else_branch) end
+        local branches = data.else_if_branches
+        for i = #branches, 1, -1 do
+            local cond = branches[i].condition
+            local cond_id = cond.id
+            local elif_stmt = {
+                hir_id = self:alloc_id(),
+                source_id = cond_id,
+                line = self:line_of(cond_id),
+                kind = nil,
+            }
+            local condition = self:lower_expr(cond)
+            local then_branch = self:lower_block(branches[i].body)
+            elif_stmt.kind = { tag = "If", condition = condition, then_branch = then_branch, else_branch = current_else }
+            current_else = { elif_stmt }
+        end
+        local condition = self:lower_expr(data.condition)
+        local then_branch = self:lower_block(data.then_branch)
+        kind = { tag = "If", condition = condition, then_branch = then_branch, else_branch = current_else }
+    elseif v == "For" then
+        local source = self:lower_expr(stmt.source)
+        kind = { tag = "For", vars = stmt.vars, source = source, body = self:lower_block(stmt.body) }
+    elseif v == "NumericFor" then
+        local data = stmt.data
+        local step
+        if data.step != nil then
+            step = self:lower_expr(data.step)
+        else
+            step = self:make_expr(source_id, { tag = "Literal", lit = Literal.Int(1) })
+        end
+        local start = self:lower_expr(data.start)
+        local finish = self:lower_expr(data["end"])
+        kind = {
+            tag = "NumericFor",
+            var = data.var,
+            start = start,
+            ["end"] = finish,
+            step = step,
+            body = self:lower_block(data.body),
+        }
+    elseif v == "While" then
+        local cond = self:lower_expr(stmt.condition)
+        kind = { tag = "While", condition = cond, body = self:lower_block(stmt.body) }
+    elseif v == "Repeat" then
+        local body = self:lower_block(stmt.body)
+        kind = { tag = "Repeat", body = body, condition = self:lower_expr(stmt.condition) }
+    elseif v == "Return" then
+        kind = { tag = "Return", values = self:lower_list(stmt.values) }
+    elseif v == "Break" then
+        kind = { tag = "Break" }
+    elseif v == "Continue" then
+        kind = { tag = "Continue" }
+    elseif v == "Goto" then
+        kind = { tag = "Goto", label = stmt.label }
+    elseif v == "Label" then
+        kind = { tag = "Label", label = stmt.name }
+    else
+        -- Expr
+        kind = { tag = "Expr", expr = self:lower_expr(stmt.expr) }
+    end
+    return { hir_id = self:alloc_id(), source_id = source_id, line = line, kind = kind }
+end
+
+function Lowerer:lower_lvalue(target)
+    local v = target.__variant
+    if v == "Variable" then
+        return { tag = "Variable", name = target.name }
+    elseif v == "Member" then
+        return { tag = "Member", object = self:lower_expr(target.object), field = target.field }
+    end
+    local object = self:lower_expr(target.object)
+    return { tag = "Index", object = object, index = self:lower_expr(target.index) }
+end
+
+function Lowerer:lower_expr(expr)
+    local source_id = expr.id
+    local v = expr.__variant
+    local kind
+    if v == "Literal" then
+        kind = { tag = "Literal", lit = expr.value }
+    elseif v == "Interp" then
+        return self:lower_interp(expr.parts, source_id)
+    elseif v == "Variable" then
+        kind = { tag = "Variable", name = expr.name }
+    elseif v == "Vararg" then
+        kind = { tag = "Vararg" }
+    elseif v == "Member" then
+        kind = { tag = "Member", object = self:lower_expr(expr.object), field = expr.field }
+    elseif v == "Index" then
+        local object = self:lower_expr(expr.object)
+        kind = { tag = "Index", object = object, index = self:lower_expr(expr.index) }
+    elseif v == "Call" then
+        local callee = self:lower_expr(expr.callee)
+        kind = { tag = "Call", callee = callee, args = self:lower_list(expr.args) }
+    elseif v == "MethodCall" then
+        local object = self:lower_expr(expr.object)
+        kind = { tag = "MethodCall", object = object, method = expr.method, args = self:lower_list(expr.args) }
+    elseif v == "Function" then
+        kind = { tag = "Function", params = expr.params, body = self:lower_block(expr.body) }
+    elseif v == "Paren" then
+        kind = { tag = "Paren", expr = self:lower_expr(expr.expr) }
+    elseif v == "Unary" then
+        kind = { tag = "Unary", op = expr.op, expr = self:lower_expr(expr.expr) }
+    elseif v == "Binary" then
+        local left = self:lower_expr(expr.left)
+        kind = { tag = "Binary", left = left, op = expr.op, right = self:lower_expr(expr.right) }
+    else
+        -- Table
+        local entries = {}
+        for i, e in ipairs(expr.entries) do
+            local computed = nil
+            if e.computed != nil then computed = self:lower_expr(e.computed) end
+            entries[i] = { key = e.key, computed = computed, value = self:lower_expr(e.value) }
+        end
+        kind = { tag = "Table", entries = entries }
+    end
+    return self:make_expr(source_id, kind)
+end
+
+-- String interpolation becomes a chain of `..`. A leading `""` keeps a
+-- template that starts with `{x}` converting `x` to text.
+function Lowerer:lower_interp(parts: {any}, source_id: int)
+    if #parts == 0 then
+        return self:make_expr(source_id, { tag = "Literal", lit = Literal.String("") })
+    end
+    local acc = nil
+    if parts[1].__variant == "Expr" then
+        acc = self:make_expr(source_id, { tag = "Literal", lit = Literal.String("") })
+    end
+    for _, part in ipairs(parts) do
+        local item
+        if part.__variant == "Literal" then
+            item = self:make_expr(source_id, { tag = "Literal", lit = Literal.String(part.value) })
+        else
+            item = self:lower_expr(part.expr)
+        end
+        if acc == nil then
+            acc = item
+        else
+            acc = self:make_expr(source_id, { tag = "Binary", left = acc, op = BinOp.Concat, right = item })
+        end
+    end
+    return acc
+end
+
+-- Desugaring -------------------------------------------------------------------
+
+local function lit_truthy(lit): boolean
+    local k = lit.__variant
+    if k == "Nil" then return false end
+    if k == "Bool" then return lit.value end
+    return true
+end
+
+local block_has_loop_ctrl
+
+block_has_loop_ctrl = function(stmts: {any}): boolean
+    for _, stmt in ipairs(stmts) do
+        local k = stmt.kind
+        local t = k.tag
+        if t == "Break" or t == "Continue" then
+            return true
+        elseif t == "Block" then
+            if block_has_loop_ctrl(k.body) then return true end
+        elseif t == "If" then
+            if block_has_loop_ctrl(k.then_branch) then return true end
+            if k.else_branch != nil and block_has_loop_ctrl(k.else_branch) then return true end
+        end
+    end
+    return false
+end
+
+local function is_static_string(expr): boolean
+    local k = expr.kind
+    return k.tag == "Literal" and k.lit.__variant == "String"
+end
+
+local MULTI = { Call = true, MethodCall = true, Vararg = true }
+
+-- Takes an operand out of `and`/`or`/`??`. A call or `...` is wrapped in
+-- `Paren` to keep the truncation to one value.
+local function take_single_value(expr)
+    local kind = expr.kind
+    expr.kind = { tag = "Literal", lit = Literal.Nil }
+    if MULTI[kind.tag] then
+        return {
+            tag = "Paren",
+            expr = { hir_id = expr.hir_id, source_id = expr.source_id, kind = kind },
+        }
+    end
+    return kind
+end
+
+local COMPARISON = { Eq = true, Ne = true, Lt = true, Le = true, Gt = true, Ge = true }
+
+local function is_known_boolean(expr): boolean
+    local k = expr.kind
+    if k.tag == "Literal" then return k.lit.__variant == "Bool" end
+    if k.tag == "Unary" then return k.op.__variant == "Not" end
+    if k.tag == "Binary" then return COMPARISON[k.op.__variant] == true end
+    return false
+end
+
+local stmt_has_label
+
+local function block_has_label(stmts: {any}): boolean
+    for _, s in ipairs(stmts) do
+        if stmt_has_label(s) then return true end
+    end
+    return false
+end
+
+stmt_has_label = function(stmt): boolean
+    local k = stmt.kind
+    local t = k.tag
+    if t == "Label" then return true end
+    if t == "Block" or t == "While" or t == "Repeat" or t == "For" or t == "NumericFor" then
+        return block_has_label(k.body)
+    end
+    if t == "If" then
+        if block_has_label(k.then_branch) then return true end
+        return k.else_branch != nil and block_has_label(k.else_branch)
+    end
+    return false
+end
+
+local function eval_static_truthy(expr): boolean?
+    if expr.kind.tag == "Literal" then return lit_truthy(expr.kind.lit) end
+    return nil
+end
+
+local optimize_block
+
+local function optimize_expr(expr, o1: boolean)
+    local k = expr.kind
+    local t = k.tag
+    if t == "Member" then
+        optimize_expr(k.object, o1)
+    elseif t == "Index" then
+        optimize_expr(k.object, o1)
+        optimize_expr(k.index, o1)
+    elseif t == "Call" then
+        optimize_expr(k.callee, o1)
+        for _, a in ipairs(k.args) do optimize_expr(a, o1) end
+    elseif t == "MethodCall" then
+        optimize_expr(k.object, o1)
+        for _, a in ipairs(k.args) do optimize_expr(a, o1) end
+    elseif t == "Function" then
+        optimize_block(k.body, o1)
+    elseif t == "Paren" then
+        optimize_expr(k.expr, o1)
+    elseif t == "Unary" then
+        local inner = k.expr
+        optimize_expr(inner, o1)
+        if not o1 then return end
+        local op = k.op.__variant
+        local ik = inner.kind
+        if op == "Not" then
+            if ik.tag == "Literal" then
+                expr.kind = { tag = "Literal", lit = Literal.Bool(not lit_truthy(ik.lit)) }
+            elseif ik.tag == "Unary" and ik.op.__variant == "Not" and is_known_boolean(ik.expr) then
+                local double_inner = ik.expr
+                local replacement = double_inner.kind
+                double_inner.kind = { tag = "Literal", lit = Literal.Nil }
+                expr.kind = replacement
+            end
+        elseif op == "Len" then
+            if ik.tag == "Literal" and ik.lit.__variant == "String" then
+                expr.kind = { tag = "Literal", lit = Literal.Int(#ik.lit.value) }
+            end
+        elseif op == "Neg" then
+            if ik.tag == "Literal" then
+                local lk = ik.lit.__variant
+                if lk == "Int" then
+                    expr.kind = { tag = "Literal", lit = Literal.Int(-ik.lit.value) }
+                elseif lk == "Float" then
+                    expr.kind = { tag = "Literal", lit = Literal.Float(-ik.lit.value) }
+                end
+            end
+        else
+            -- BitNot
+            if ik.tag == "Literal" and ik.lit.__variant == "Int" then
+                expr.kind = { tag = "Literal", lit = Literal.Int(~ik.lit.value) }
+            end
+        end
+    elseif t == "Binary" then
+        local left, right = k.left, k.right
+        optimize_expr(left, o1)
+        optimize_expr(right, o1)
+        if not o1 then return end
+        local op = k.op.__variant
+        local lk, rk = left.kind, right.kind
+        if op == "And" then
+            if lk.tag == "Literal" then
+                if not lit_truthy(lk.lit) then
+                    expr.kind = { tag = "Literal", lit = lk.lit }
+                else
+                    expr.kind = take_single_value(right)
+                end
+            end
+        elseif op == "Or" then
+            if lk.tag == "Literal" then
+                if lit_truthy(lk.lit) then
+                    expr.kind = { tag = "Literal", lit = lk.lit }
+                else
+                    expr.kind = take_single_value(right)
+                end
+            end
+        elseif op == "Coalesce" then
+            if lk.tag == "Literal" then
+                if lk.lit.__variant == "Nil" then
+                    expr.kind = take_single_value(right)
+                else
+                    expr.kind = { tag = "Literal", lit = lk.lit }
+                end
+            end
+        elseif op == "Concat" then
+            local l_str = lk.tag == "Literal" and lk.lit.__variant == "String"
+            local r_str = rk.tag == "Literal" and rk.lit.__variant == "String"
+            if l_str and r_str then
+                expr.kind = { tag = "Literal", lit = Literal.String(lk.lit.value .. rk.lit.value) }
+            elseif l_str and lk.lit.value == "" and is_static_string(right) then
+                local rhs = right.kind
+                right.kind = { tag = "Literal", lit = Literal.Nil }
+                expr.kind = rhs
+            elseif r_str and rk.lit.value == "" and is_static_string(left) then
+                local lhs = left.kind
+                left.kind = { tag = "Literal", lit = Literal.Nil }
+                expr.kind = lhs
+            end
+        end
+    elseif t == "Table" then
+        for _, entry in ipairs(k.entries) do
+            if entry.computed != nil then optimize_expr(entry.computed, o1) end
+            optimize_expr(entry.value, o1)
+        end
+    end
+end
+
+local function optimize_lvalue(lv, o1: boolean)
+    if lv.tag == "Member" then
+        optimize_expr(lv.object, o1)
+    elseif lv.tag == "Index" then
+        optimize_expr(lv.object, o1)
+        optimize_expr(lv.index, o1)
+    end
+end
+
+local TERMINATOR = { Return = true, Break = true, Continue = true, Goto = true }
+
+-- Optimizes a statement in place. Returns false when it is to be dropped.
+local function optimize_stmt(stmt, o1: boolean): boolean
+    local k = stmt.kind
+    local t = k.tag
+    if t == "Local" then
+        if k.initializer != nil then optimize_expr(k.initializer, o1) end
+    elseif t == "LocalMany" then
+        for _, e in ipairs(k.initializers) do optimize_expr(e, o1) end
+    elseif t == "Assign" then
+        optimize_lvalue(k.target, o1)
+        optimize_expr(k.value, o1)
+    elseif t == "AssignMany" then
+        for _, target in ipairs(k.targets) do optimize_lvalue(target, o1) end
+        for _, e in ipairs(k.values) do optimize_expr(e, o1) end
+    elseif t == "Increment" then
+        optimize_lvalue(k.target, o1)
+    elseif t == "Function" then
+        optimize_block(k.body, o1)
+    elseif t == "Block" then
+        optimize_block(k.body, o1)
+        if o1 then
+            if #k.body == 0 then return false end
+            if #k.body == 1 and k.body[1].kind.tag == "Block" then
+                stmt.kind = k.body[1].kind
+            end
+        end
+    elseif t == "If" then
+        optimize_expr(k.condition, o1)
+        optimize_block(k.then_branch, o1)
+        if k.else_branch != nil then optimize_block(k.else_branch, o1) end
+        if o1 then
+            local cond_val = eval_static_truthy(k.condition)
+            if cond_val == true then
+                if k.else_branch == nil or not block_has_label(k.else_branch) then
+                    stmt.kind = { tag = "Block", body = k.then_branch }
+                end
+            elseif cond_val == false and not block_has_label(k.then_branch) then
+                if k.else_branch != nil then
+                    stmt.kind = { tag = "Block", body = k.else_branch }
+                else
+                    return false
+                end
+            end
+        end
+    elseif t == "For" then
+        optimize_expr(k.source, o1)
+        optimize_block(k.body, o1)
+    elseif t == "NumericFor" then
+        optimize_expr(k.start, o1)
+        optimize_expr(k["end"], o1)
+        optimize_expr(k.step, o1)
+        optimize_block(k.body, o1)
+    elseif t == "While" then
+        optimize_expr(k.condition, o1)
+        optimize_block(k.body, o1)
+        if o1 then
+            local ck = k.condition.kind
+            local never = ck.tag == "Literal"
+            and (ck.lit.__variant == "Nil" or (ck.lit.__variant == "Bool" and not ck.lit.value))
+            if never and not block_has_label(k.body) then return false end
+        end
+    elseif t == "Repeat" then
+        optimize_block(k.body, o1)
+        optimize_expr(k.condition, o1)
+        if o1 and eval_static_truthy(k.condition) == true
+            and not block_has_label(k.body)
+            and not block_has_loop_ctrl(k.body) then
+            local inner = k.body
+            k.body = {}
+            if #inner == 0 then return false end
+            stmt.kind = { tag = "Block", body = inner }
+        end
+    elseif t == "Return" then
+        for _, e in ipairs(k.values) do optimize_expr(e, o1) end
+    elseif t == "Expr" then
+        optimize_expr(k.expr, o1)
+    end
+    return true
+end
+
+optimize_block = function(stmts: {any}, o1: boolean)
+    local out = {}
+    local dead_after_term = false
+    for _, stmt in ipairs(stmts) do
+        local skip = false
+        if dead_after_term then
+            if stmt.kind.tag == "Label" then
+                dead_after_term = false
+            elseif not stmt_has_label(stmt) then
+                skip = true
+            else
+                dead_after_term = false
+            end
+        end
+        if not skip and optimize_stmt(stmt, o1) then
+            if o1 and TERMINATOR[stmt.kind.tag] then
+                dead_after_term = true
+            end
+            table.insert(out, stmt)
+        end
+    end
+    -- Replace the contents in place: callers hold this list.
+    for i = #stmts, 1, -1 do stmts[i] = nil end
+    for i, s in ipairs(out) do stmts[i] = s end
+end
+
+-- Lowers statements to HIR and runs the normalization passes for
+-- `opt_level` ("O0" or "O1").
+function HirM.lower_ast(stmts: {any}, lines, opt_level: string)
+    local lowerer = new_lowerer(lines)
+    local items = lowerer:lower_block(stmts)
+    optimize_block(items, opt_level == "O1")
+    return { items = items }
+end
+
+return HirM

@@ -130,4 +130,42 @@ while size == nil do task.wait(0.01) end
 assert(size == 1024 * 1024 + 3, "readBuffer reads large files inside a task")
 fs.remove(big)
 
+-- writeBuffer: arbitrary binary bytes, overwrite/truncate, large buffer in task, errors
+local binPath = dir .. "-write.bin"
+local raw = buffer.create(4)
+buffer.writeu8(raw, 0, 0x89)
+buffer.writeu8(raw, 1, 0x00)
+buffer.writeu8(raw, 2, 0xff)
+buffer.writeu8(raw, 3, 0xfe)
+fs.writeBuffer(binPath, raw)
+local readBack = fs.readBuffer(binPath)
+assert(buffer.len(readBack) == 4, "writeBuffer writes exact byte count")
+assert(buffer.readu8(readBack, 0) == 0x89 and buffer.readu8(readBack, 1) == 0x00, "writeBuffer keeps NUL and high bytes")
+assert(buffer.readu8(readBack, 2) == 0xff and buffer.readu8(readBack, 3) == 0xfe, "writeBuffer keeps trailing non-UTF-8 bytes")
+
+local shorter = buffer.fromstring("ok")
+fs.writeBuffer(binPath, shorter)
+assert(buffer.tostring(fs.readBuffer(binPath)) == "ok", "writeBuffer truncates existing files")
+fs.remove(binPath)
+
+local bigWrite = dir .. "-big-write.bin"
+local bigBuf = buffer.create(1024 * 1024 + 5)
+buffer.writeu8(bigBuf, 0, 0xab)
+buffer.writeu8(bigBuf, 1024 * 1024 + 4, 0xcd)
+local wrote = false
+task.spawn(function()
+    fs.writeBuffer(bigWrite, bigBuf)
+    wrote = true
+end)
+while not wrote do task.wait(0.01) end
+local bigBack = fs.readBuffer(bigWrite)
+assert(buffer.len(bigBack) == 1024 * 1024 + 5 and buffer.readu8(bigBack, 0) == 0xab and buffer.readu8(bigBack, 1024 * 1024 + 4) == 0xcd, "writeBuffer writes large buffers inside a task")
+fs.remove(bigWrite)
+
+assert(not try(fs.writeBuffer, nil, raw), "writeBuffer needs a path")
+assert(not try(fs.writeBuffer, binPath, nil), "writeBuffer needs data")
+assert(not try(fs.writeBuffer, binPath, "not a buffer"), "writeBuffer rejects strings")
+local okBadDir, badDirErr = try(fs.writeBuffer, dir .. "/missing_sub/file.bin", raw)
+assert(not okBadDir and string.find(badDirErr, "cannot write", 1, true) != nil, "writeBuffer reports I/O errors")
+
 print("[pass] fs operations")

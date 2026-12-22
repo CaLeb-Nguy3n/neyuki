@@ -1,0 +1,327 @@
+-- Type annotations.
+--
+-- `Record` keeps its fields as a list of `{ name, ty }` records, which Rust
+-- writes as `(String, TypeExpr)` pairs.
+
+enum TypeExpr
+    Named(name),
+    Nil,
+    Never,
+    Optional(inner),
+    Array(inner),
+    Tuple(elems),
+    Record(fields),
+    Table(key, val),
+    Function(params, ret),
+    Union(types),
+    Any,
+end
+
+local byte, sub = string.byte, string.sub
+
+-- Token kinds; an identifier is `{ kind = "ident", text = ... }`.
+local ARROW, PIPE, COLON, COMMA, QUESTION = "->", "|", ":", ",", "?"
+local LPAREN, RPAREN, LBRACKET, RBRACKET, LBRACE, RBRACE = "(", ")", "[", "]", "{", "}"
+local DOTDOTDOT, EOF = "...", "eof"
+
+local SINGLE = {
+    [124] = PIPE, [58] = COLON, [44] = COMMA, [63] = QUESTION,
+    [40] = LPAREN, [41] = RPAREN, [91] = LBRACKET, [93] = RBRACKET,
+    [123] = LBRACE, [125] = RBRACE,
+}
+
+local function is_space(b: int): boolean
+    -- Rust's `u8::is_ascii_whitespace`: space, \t, \n, \x0C, \r.
+    return b == 32 or b == 9 or b == 10 or b == 12 or b == 13
+end
+
+local function tokenize(input: string): {any}
+    local tokens = {}
+    local len = #input
+    local i = 1
+
+    local function arrow_at(j: int): boolean
+        return byte(input, j) == 45 and j + 1 <= len and byte(input, j + 1) == 62
+    end
+    local function dots_at(j: int): boolean
+        return byte(input, j) == 46 and j + 2 <= len
+            and byte(input, j + 1) == 46 and byte(input, j + 2) == 46
+    end
+
+    while i <= len do
+        local b = byte(input, i)
+        if is_space(b) then
+            i += 1
+        elseif arrow_at(i) then
+            table.insert(tokens, { kind = ARROW })
+            i += 2
+        elseif dots_at(i) then
+            table.insert(tokens, { kind = DOTDOTDOT })
+            i += 3
+        elseif SINGLE[b] then
+            table.insert(tokens, { kind = SINGLE[b] })
+            i += 1
+        else
+            local start = i
+            while i <= len do
+                local c = byte(input, i)
+                if is_space(c) or SINGLE[c] or arrow_at(i) or dots_at(i) then
+                    break
+                end
+                i += 1
+            end
+            if start < i then
+                table.insert(tokens, { kind = "ident", text = sub(input, start, i - 1) })
+            else
+                i += 1
+            end
+        end
+    end
+    table.insert(tokens, { kind = EOF })
+    return tokens
+end
+
+local TypeParser = {}
+TypeParser.__index = TypeParser
+
+local EOF_TOKEN = { kind = EOF }
+
+function TypeParser:peek()
+    return self.tokens[self.pos] ?? EOF_TOKEN
+end
+
+function TypeParser:peek_ahead(offset: int)
+    return self.tokens[self.pos + offset] ?? EOF_TOKEN
+end
+
+function TypeParser:advance()
+    local tok = self.tokens[self.pos]
+    if tok == nil then return EOF_TOKEN end
+    self.pos += 1
+    return tok
+end
+
+function TypeParser:check(kind: string): boolean
+    return self:peek().kind == kind
+end
+
+function TypeParser:eat(kind: string): boolean
+    if self:check(kind) then
+        self:advance()
+        return true
+    end
+    return false
+end
+
+-- How deeply a type may nest; anything deeper reads as `any`.
+local MAX_TYPE_DEPTH = 64
+
+function TypeParser:parse_type()
+    if self.depth >= MAX_TYPE_DEPTH then
+        self.pos = #self.tokens + 1
+        return TypeExpr.Any
+    end
+    self.depth += 1
+    local ty = self:parse_union()
+    self.depth -= 1
+    return ty
+end
+
+function TypeParser:parse_union()
+    local first = self:parse_function()
+    if not self:check(PIPE) then
+        return first
+    end
+    local variants = { first }
+    while self:eat(PIPE) do
+        table.insert(variants, self:parse_function())
+    end
+    local flat = {}
+    for _, v in ipairs(variants) do
+        if v.__variant == "Union" then
+            for _, nested in ipairs(v.types) do
+                table.insert(flat, nested)
+            end
+        else
+            table.insert(flat, v)
+        end
+    end
+    return TypeExpr.Union(flat)
+end
+
+function TypeParser:parse_function()
+    local lhs = self:parse_postfix()
+    if self:eat(ARROW) then
+        local ret = self:parse_type()
+        local params = { lhs }
+        if lhs.__variant == "Tuple" then
+            params = lhs.elems
+        elseif lhs.__variant == "Nil" then
+            params = {}
+        end
+        return TypeExpr.Function(params, ret)
+    end
+    return lhs
+end
+
+function TypeParser:parse_postfix()
+    local ty = self:parse_primary()
+    local opt_depth = 0
+    while self:eat(QUESTION) do
+        if self.depth + opt_depth < MAX_TYPE_DEPTH then
+            ty = TypeExpr.Optional(ty)
+            opt_depth += 1
+        end
+    end
+    return ty
+end
+
+-- Comma-separated types up to `close`, which is consumed if present.
+function TypeParser:parse_list(close: string, named_params: boolean): {any}
+    local elems = {}
+    while true do
+        if self:check(close) or self:check(EOF) then break end
+        -- `name: Type` in a function signature; the name is dropped.
+        if named_params and self:check("ident") and self:peek_ahead(1).kind == COLON then
+            self:advance()
+            self:advance()
+        end
+        table.insert(elems, self:parse_type())
+        if not self:eat(COMMA) then break end
+    end
+    self:eat(close)
+    return elems
+end
+
+function TypeParser:parse_primary()
+    local tok = self:peek()
+    local kind = tok.kind
+    if kind == DOTDOTDOT then
+        self:advance()
+        if self:check("ident") then
+            self:advance()
+        end
+        return TypeExpr.Any
+    end
+    if kind == "ident" then
+        self:advance()
+        local lower = tok.text:lower()
+        if lower == "any" then return TypeExpr.Any end
+        if lower == "nil" then return TypeExpr.Nil end
+        if lower == "never" or lower == "void" then return TypeExpr.Never end
+        return TypeExpr.Named(tok.text)
+    end
+    if kind == LPAREN then
+        self:advance()
+        if self:eat(RPAREN) then
+            return TypeExpr.Tuple({})
+        end
+        local elems = self:parse_list(RPAREN, true)
+        if #elems == 1 then return elems[1] end
+        return TypeExpr.Tuple(elems)
+    end
+    if kind == LBRACKET then
+        self:advance()
+        if self:eat(RBRACKET) then
+            return TypeExpr.Array(TypeExpr.Any)
+        end
+        local elems = self:parse_list(RBRACKET, false)
+        if #elems == 1 then return TypeExpr.Array(elems[1]) end
+        return TypeExpr.Tuple(elems)
+    end
+    if kind == LBRACE then
+        self:advance()
+        if self:eat(RBRACE) then
+            return TypeExpr.Table(TypeExpr.Any, TypeExpr.Any)
+        end
+        if self:check(LBRACKET) then
+            -- Key-value map: `{[k]: v}`
+            self:advance()
+            local key = self:parse_type()
+            self:eat(RBRACKET)
+            self:eat(COLON)
+            local val = self:parse_type()
+            self:eat(COMMA)
+            self:eat(RBRACE)
+            return TypeExpr.Table(key, val)
+        end
+        if self:check("ident") and self:peek_ahead(1).kind == COLON then
+            -- Record `{ field: Type, ... }`
+            local fields = {}
+            while not self:check(RBRACE) and not self:check(EOF) do
+                local name_tok = self:advance()
+                if name_tok.kind == "ident" then
+                    self:eat(COLON)
+                    table.insert(fields, { name = name_tok.text, ty = self:parse_type() })
+                    if not self:eat(COMMA) then break end
+                end
+            end
+            self:eat(RBRACE)
+            return TypeExpr.Record(fields)
+        end
+        -- Array in brace syntax: `{T}`
+        local elem = self:parse_type()
+        self:eat(RBRACE)
+        return TypeExpr.Array(elem)
+    end
+    self:advance()
+    return TypeExpr.Any
+end
+
+local TyM = { TypeExpr = TypeExpr }
+
+-- Parses an annotation as written. It never fails: what it cannot read
+-- becomes `Any`.
+function TyM.parse(s: string)
+    local trimmed = s:trim()
+    if trimmed == "" then
+        return TypeExpr.Any
+    end
+    local parser = setmetatable({ tokens = tokenize(trimmed), pos = 1, depth = 0 }, TypeParser)
+    return parser:parse_type()
+end
+
+function TyM.is_optional(ty): boolean
+    return ty.__variant == "Optional"
+end
+
+function TyM.is_any(ty): boolean
+    return ty.__variant == "Any"
+end
+
+function TyM.is_nil(ty): boolean
+    return ty.__variant == "Nil"
+end
+
+local function join(list: {any}, sep: string, f): string
+    local out = {}
+    for _, item in ipairs(list) do
+        table.insert(out, f(item))
+    end
+    return table.concat(out, sep)
+end
+
+function TyM.to_string(ty): string
+    local v = ty.__variant
+    if v == "Named" then return ty.name end
+    if v == "Nil" then return "nil" end
+    if v == "Never" then return "never" end
+    if v == "Optional" then return TyM.to_string(ty.inner) .. "?" end
+    if v == "Array" then return "[" .. TyM.to_string(ty.inner) .. "]" end
+    if v == "Tuple" then return "(" .. join(ty.elems, ", ", TyM.to_string) .. ")" end
+    if v == "Record" then
+        return "{" .. join(ty.fields, ", ", function(f)
+            return f.name .. ": " .. TyM.to_string(f.ty)
+        end) .. "}"
+    end
+    if v == "Table" then
+        return "{[" .. TyM.to_string(ty.key) .. "]: " .. TyM.to_string(ty.val) .. "}"
+    end
+    if v == "Function" then
+        return "(" .. join(ty.params, ", ", TyM.to_string) .. ") -> " .. TyM.to_string(ty.ret)
+    end
+    if v == "Union" then return join(ty.types, " | ", TyM.to_string) end
+    return "any"
+end
+
+return TyM

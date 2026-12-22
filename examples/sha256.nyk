@@ -131,7 +131,7 @@ end
 for _, message in {"", "abc", "The quick brown fox jumps over the lazy dog"} do
     local ours = sha256(message)
     local native = crypto.hash(message, "sha256")
-        local status = "MISMATCH"
+    local status = "MISMATCH"
     if (ours == native) then status = "ok" end
     print(string.format("%-45s %s %s", "\"" .. message .. "\"", ours, status))
 end

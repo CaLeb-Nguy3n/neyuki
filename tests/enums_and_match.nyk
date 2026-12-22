@@ -165,5 +165,68 @@ assert(checktype({}, "dict") == true, "checktype table/dict")
 assert(asserttype(42, "int") == 42, "asserttype int")
 assert(assert_type(42, "int") == 42, "assert_type int alias")
 
+-- Test 10: the order `neyuki lint` relies on to call a case unreachable:
+-- `_` and `default` run last wherever they are written, and the last one wins
+local function default_first(v)
+    match v {
+        case _: return "first default"
+        case 1: return "one"
+        default: return "last default"
+    }
+end
+assert(default_first(1) == "one", "a case after `_` still runs")
+assert(default_first(2) == "last default", "the last default is used")
+
+-- Test 11: a name takes any value, a variant without its enum any enum's
+enum Ring { Circle(r), Gap }
+enum Disc { Circle(r), Gap }
+local function first_match(v)
+    match v {
+        case Ring.Circle(1): return "ring of 1"
+        case Circle(r): return r
+        case other: return other
+        case Disc.Gap: return "unreachable"
+    }
+end
+assert(first_match(Ring.Circle(1)) == "ring of 1", "payload value")
+assert(first_match(Ring.Circle(2)) == 2, "bare variant matches Ring")
+assert(first_match(Disc.Circle(1)) == 1, "bare variant matches Disc")
+assert(first_match(Disc.Gap) == Disc.Gap, "a name comes before later cases")
+
+-- Test 12: a match that covers nothing for a value does nothing
+local function uncovered(v)
+    match v {
+        case Ring.Gap: return "gap"
+    }
+    return "fell through"
+end
+assert(uncovered(Ring.Circle(1)) == "fell through", "non-exhaustive match")
+
+-- Test 13: a function inside a guard sees the names of the pattern
+enum Figure { Circle(r), Rect(w, h) }
+local function call(f, ...) return f(...) end
+local function guarded(v)
+    match v {
+        case Figure.Circle(r) if (function() return r end)() > 3: return "big"
+        case Figure.Circle(r) if call(function() return call(function() return r end) end) == 3: return "nested"
+        case Figure.Circle(r) if call(function(r) return r end, 7) == r + 5: return "param"
+        case Figure.Circle(r) if call(function() r = r + 10; return r end) == 11: return `assigned {r}`
+        case Figure.Rect(w, h) if call(function() local w = 1; return w + h end) == 3: return "own local"
+        case Figure.Rect(w, h) if call(function() return w * h end) > w + h: return "both"
+        case other if call(function() return type(other) end) == "number": return other
+        default: return "none"
+    }
+end
+assert(guarded(Figure.Circle(4)) == "big", "function in a guard")
+assert(guarded(Figure.Circle(3)) == "nested", "nested functions in a guard")
+assert(guarded(Figure.Circle(2)) == "param", "a parameter hides the pattern name")
+local one = Figure.Circle(1)
+assert(guarded(one) == "assigned 1", "the case body has the matched value")
+assert(one.r == 1 and one[1] == 1, "assigning a pattern name leaves the value alone")
+assert(guarded(Figure.Rect(9, 2)) == "own local", "a local hides the pattern name")
+assert(guarded(Figure.Rect(3, 4)) == "both", "two pattern names")
+assert(guarded(5) == 5, "a name that takes any value")
+assert(guarded(Figure.Rect(1, 1)) == "none", "no guard holds")
+
 print("[pass] all enum and match tests passed")
 

@@ -1,0 +1,179 @@
+-- Parse errors and their diagnostics.
+--
+-- Rust's `to_diagnostic` is left out until the diagnostics module is ported.
+
+local _Lexer = require("lexer")
+
+enum ErrorCode
+    UnexpectedToken,
+    UnfinishedConstruct,
+    InvalidAssignment,
+    TypeSyntaxError,
+    ExpectedIdentifier,
+    UnmatchedDelimiter,
+    GeneralSyntaxError,
+end
+
+local CODE_NUMBERS = {
+    UnexpectedToken = 1001,
+    UnfinishedConstruct = 1002,
+    InvalidAssignment = 1003,
+    TypeSyntaxError = 1004,
+    ExpectedIdentifier = 1005,
+    UnmatchedDelimiter = 1006,
+    GeneralSyntaxError = 1099,
+}
+
+export type DiagnosticLabel = {
+    line: int,
+    col: int,
+    len: int,
+    message: string,
+    is_primary: boolean,
+}
+
+export type ParseError = {
+    line: int,
+    col: int,
+    code: ErrorCode,
+    message: string,
+    hint: string?,
+    labels: {DiagnosticLabel},
+}
+
+local ErrorM = { ErrorCode = ErrorCode }
+
+function ErrorM.code_number(code): int
+    return CODE_NUMBERS[code.__variant]
+end
+
+-- `E1001` and so on.
+function ErrorM.code_as_str(code): string
+    return `E{CODE_NUMBERS[code.__variant]}`
+end
+
+-- The code the compiler and LSP diagnostics use for this one.
+function ErrorM.code_to_diag_code(code): string
+    if code.__variant == "UnexpectedToken" then
+        return "E0051"
+    end
+    return "E0050"
+end
+
+local ErrorMethods = {}
+ErrorMethods.__index = ErrorMethods
+
+function ErrorM.with_code(line: int, col: int, code, message: string): ParseError
+    return setmetatable({
+        line = line,
+        col = col,
+        code = code,
+        message = message,
+        hint = nil,
+        labels = {},
+    }, ErrorMethods)
+end
+
+function ErrorM.new(line: int, col: int, message: string): ParseError
+    return ErrorM.with_code(line, col, ErrorCode.GeneralSyntaxError, message)
+end
+
+function ErrorM.with_hint(line: int, col: int, message: string, hint: string): ParseError
+    local err = ErrorM.new(line, col, message)
+    err.hint = hint
+    return err
+end
+
+function ErrorMethods:add_label(line: int, col: int, len: int, message: string, is_primary: boolean)
+    table.insert(self.labels, {
+        line = line,
+        col = col,
+        len = len == 0 and 1 or len,
+        message = message,
+        is_primary = is_primary,
+    })
+end
+
+function ErrorMethods:format_diagnostic(source_line: string?): string
+    local out = `[{ErrorM.code_as_str(self.code)}] [line {self.line}:{self.col}] {self.message}`
+    if source_line != nil then
+        out ..= "\n" .. source_line .. "\n" .. string.rep(" ", math.max(self.col - 1, 0)) .. "^"
+    end
+    for _, label in ipairs(self.labels) do
+        out ..= `\n  --> line {label.line}:{label.col}: {label.message}`
+    end
+    if self.hint != nil then
+        out ..= "\nHint: " .. self.hint
+    end
+    return out
+end
+
+function ErrorMethods:to_string(): string
+    return `[line {self.line}] {self.message}`
+end
+
+ErrorMethods.__tostring = ErrorMethods.to_string
+
+local function contains(haystack: string, needle: string): boolean
+    return haystack:find(needle, 1, true) != nil
+end
+
+-- Builds a structured `ParseError` from a parser message like
+-- `[line 4] expected symbol ")"` and the current lookahead token.
+function ErrorM.from_parser_message(raw: string, tok: _Lexer.Token): ParseError
+    local line = math.max(tok.line, 1)
+    local message = raw
+    local l, m = raw:match("^%[line (%+?%d+)%] (.*)$")
+    if l != nil then
+        line = tonumber(l)
+        message = m
+    end
+
+    local col = 1
+    local len = 1
+    if line == tok.line then
+        if tok.col > 0 then col = tok.col end
+        len = math.max(utf8.len(tok.value) ?? #tok.value, 1)
+    end
+
+    local code = ErrorCode.GeneralSyntaxError
+    if contains(message, "expected name") or contains(message, "expected identifier") then
+        code = ErrorCode.ExpectedIdentifier
+    elseif contains(message, "unfinished")
+        or contains(message, "expected keyword \"end\"")
+        or contains(message, "expected symbol \")\"")
+        or contains(message, "expected symbol \"}\"")
+        or contains(message, "expected symbol \"]\"") then
+        code = ErrorCode.UnfinishedConstruct
+    elseif contains(message, "unmatched") or contains(message, "at top level") then
+        code = ErrorCode.UnmatchedDelimiter
+    elseif contains(message, "assignment") or contains(message, "assign target") then
+        code = ErrorCode.InvalidAssignment
+    elseif contains(message, "type") and not contains(message, "type alias") then
+        code = ErrorCode.TypeSyntaxError
+    elseif contains(message, "unexpected token") then
+        code = ErrorCode.UnexpectedToken
+    end
+
+    local hint = nil
+    if contains(message, "expected keyword \"end\"") then
+        hint = "add a matching 'end' to close this block"
+    elseif contains(message, "expected symbol \")\"") then
+        hint = "close the parenthesized expression or argument list with ')'"
+    elseif contains(message, "expected symbol \"}\"") then
+        hint = "close the table or block with '}'"
+    elseif contains(message, "expected symbol \"]\"") then
+        hint = "close the bracketed index or attribute with ']'"
+    elseif contains(message, "expected keyword \"then\"") then
+        hint = "add 'then' (or a '{' block) after the condition"
+    elseif contains(message, "expected keyword \"do\"") then
+        hint = "add 'do' (or a '{' block) before the loop body"
+    end
+
+    local err = ErrorM.with_code(line, col, code, message)
+    err.hint = hint
+    err:add_label(line, col, len, "syntax error", true)
+    return err
+end
+
+return ErrorM

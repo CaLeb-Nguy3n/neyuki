@@ -1,0 +1,281 @@
+-- String literals and interpolation.
+--
+-- Rust's `Result<String, String>` becomes `(string?, string?)`: the value on
+-- success, or `nil` and the error message.
+
+local _Scanner = require("parser/tokenizer/scanner")
+
+local byte = string.byte
+
+local function is_ascii_digit(ch: string): boolean
+    if #ch != 1 then return false end
+    local b = byte(ch)
+    return b >= 48 and b <= 57
+end
+
+-- Parses `text` as a hex number the way Rust's `from_str_radix(text, 16)`
+-- does: hex digits with an optional leading `+`. Returns nil when it is not
+-- one, or when it has more than `max_digits` significant digits (Rust fails
+-- on overflow; this also keeps `tonumber` from wrapping).
+local function parse_hex(text: string, max_digits: int): int?
+    if not text:match("^%+?%x+$") then return nil end
+    local digits = text:gsub("^%+", ""):gsub("^0+", "")
+    if #digits > max_digits then return nil end
+    if digits == "" then return 0 end
+    return tonumber(digits, 16)
+end
+
+local function push_part(encoded: {string}, tag: string, text: string)
+    if tag == "L" and text == "" then
+        return
+    end
+    table.insert(encoded, tag)
+    table.insert(encoded, tostring(#text)) -- length in bytes
+    table.insert(encoded, ":")
+    table.insert(encoded, text)
+end
+
+local StringEngine = {}
+
+function StringEngine.is_string_start(ch: string): boolean
+    return ch == '"' or ch == "'"
+end
+
+function StringEngine.is_long_bracket_start(scanner: _Scanner.Scanner): boolean
+    local next_ch = scanner:peek_next()
+    return scanner:peek() == "[" and (next_ch == "[" or next_ch == "=")
+end
+
+function StringEngine.is_interp_start(ch: string): boolean
+    return ch == "`"
+end
+
+-- Decodes the escape after a backslash into `out`: the C escapes,
+-- `\ddd` (decimal, up to 255), `\xHH`, `\u{H...}`, `\z` (skips the
+-- whitespace that follows) and a backslash before a line break (keeps
+-- the break). Any other character stands for itself, so `\"`, `\{` and
+-- `` \` `` work. Returns an error message, or nil on success.
+local function scan_escape(scanner: _Scanner.Scanner, out: {string}): string?
+    if scanner:is_at_end() then
+        return `[line {scanner:line()}] unfinished string escape at EOF`
+    end
+    -- The caller has already consumed the backslash, so it sits one
+    -- column back; `esc_start` is where the escape's own text begins.
+    local esc_line = scanner:line()
+    local esc_col = math.max(scanner:col() - 1, 1)
+    local esc_start = scanner:pos()
+    local esc = scanner:advance()
+
+    if esc == "a" then
+        table.insert(out, "\a")
+    elseif esc == "b" then
+        table.insert(out, "\b")
+    elseif esc == "f" then
+        table.insert(out, "\f")
+    elseif esc == "n" then
+        table.insert(out, "\n")
+    elseif esc == "r" then
+        table.insert(out, "\r")
+    elseif esc == "t" then
+        table.insert(out, "\t")
+    elseif esc == "v" then
+        table.insert(out, "\v")
+    elseif is_ascii_digit(esc) then
+        local value = byte(esc) - 48
+        for _ = 1, 2 do
+            if scanner:is_at_end() then break end
+            local d = scanner:peek()
+            if not is_ascii_digit(d) then break end
+            value = value * 10 + (byte(d) - 48)
+            scanner:advance()
+        end
+        if value > 255 then
+            return `[line {scanner:line()}] invalid escape \\{value}: decimal escapes go up to 255`
+        end
+        if value >= 0x80 then
+            scanner:warn_escape(esc_line, esc_col, "\\" .. scanner:slice_from(esc_start), value)
+        end
+        table.insert(out, utf8.char(value))
+    elseif esc == "x" then
+        local hi = scanner:advance()
+        local lo = scanner:advance()
+        local hex = hi .. lo
+        local value = parse_hex(hex, 2)
+        if value == nil then
+            return `[line {scanner:line()}] invalid escape \\x{hex}: expected two hex digits`
+        end
+        if value >= 0x80 then
+            scanner:warn_escape(esc_line, esc_col, "\\" .. scanner:slice_from(esc_start), value)
+        end
+        table.insert(out, utf8.char(value))
+    elseif esc == "u" and scanner:peek() == "{" then
+        scanner:advance()
+        local parts = {}
+        while not scanner:is_at_end() and scanner:peek() != "}" do
+            table.insert(parts, scanner:advance())
+        end
+        local digits = table.concat(parts)
+        if scanner:peek() != "}" then
+            return `[line {scanner:line()}] unfinished escape \\u\{{digits}`
+        end
+        scanner:advance()
+        local value = parse_hex(digits, 8)
+        if value == nil or value > 0x10FFFF or (value >= 0xD800 and value <= 0xDFFF) then
+            return `[line {scanner:line()}] invalid escape \\u\{{digits}\}: not a Unicode scalar value`
+        end
+        table.insert(out, utf8.char(value))
+    elseif esc == "z" then
+        while not scanner:is_at_end() do
+            local c = scanner:peek()
+            if c != " " and c != "\t" and c != "\r" and c != "\n" then break end
+            scanner:advance()
+        end
+    elseif esc == "\r" then
+        if scanner:peek() == "\n" then
+            scanner:advance()
+        end
+        table.insert(out, "\n")
+    else
+        table.insert(out, esc)
+    end
+    return nil
+end
+
+function StringEngine.scan_quoted_string(scanner: _Scanner.Scanner, quote: string): (string?, string?)
+    local start_line = scanner:line()
+    scanner:advance() -- consume opening quote
+    local out = {}
+
+    while not scanner:is_at_end() do
+        local ch = scanner:advance()
+        if ch == quote then
+            return table.concat(out)
+        end
+        if ch == "\\" then
+            local err = scan_escape(scanner, out)
+            if err then return nil, err end
+        else
+            table.insert(out, ch)
+        end
+    end
+
+    return nil, `[line {start_line}] unfinished string literal`
+end
+
+function StringEngine.scan_long_bracket(scanner: _Scanner.Scanner): (string?, string?)
+    local start_pos = scanner:current_pos()
+    local start_line = scanner:line()
+    if scanner:peek() != "[" then
+        return nil, `[line {start_line}] long bracket expected`
+    end
+    scanner:advance()
+
+    local level = 0
+    while not scanner:is_at_end() and scanner:peek() == "=" do
+        level += 1
+        scanner:advance()
+    end
+
+    if scanner:peek() != "[" then
+        scanner:restore(start_pos)
+        return nil, `[line {start_line}] long bracket expected`
+    end
+    scanner:advance()
+
+    -- Skip an immediately following newline, if any
+    if scanner:peek() == "\r" then
+        scanner:advance()
+    end
+    if scanner:peek() == "\n" then
+        scanner:advance()
+    end
+
+    local closer = "]" .. string.rep("=", level) .. "]"
+    local content_start = scanner:pos()
+    local found = false
+
+    while not scanner:is_at_end() do
+        if scanner:starts_with(closer) then
+            found = true
+            break
+        end
+        scanner:advance()
+    end
+
+    if not found then
+        scanner:restore(start_pos)
+        return nil, `[line {start_line}] unfinished long bracket`
+    end
+
+    local content = scanner:slice_from(content_start)
+    scanner:advance_bytes(#closer)
+    return content
+end
+
+-- The source of an interpolated expression up to its closing brace,
+-- stepping over braces in nested tables and in string literals.
+local function scan_interp_expression(scanner: _Scanner.Scanner, start_line: int): (string?, string?)
+    local depth = 1
+    local source = {}
+    while not scanner:is_at_end() do
+        local c = scanner:advance()
+        if c == "{" then
+            depth += 1
+            table.insert(source, c)
+        elseif c == "}" then
+            depth -= 1
+            if depth == 0 then
+                return table.concat(source)
+            end
+            table.insert(source, c)
+        elseif c == '"' or c == "'" then
+            table.insert(source, c)
+            while not scanner:is_at_end() do
+                local inner = scanner:advance()
+                table.insert(source, inner)
+                if inner == "\\" and not scanner:is_at_end() then
+                    table.insert(source, scanner:advance())
+                elseif inner == c then
+                    break
+                end
+            end
+        else
+            table.insert(source, c)
+        end
+    end
+    return nil, `[line {start_line}] unfinished expression in interpolated string`
+end
+
+-- Scans a backtick string into its parts, encoded for the parser as
+-- `L<len>:<text>` for literal text (escapes already decoded) and
+-- `E<len>:<source>` for an expression in braces, with lengths in bytes,
+-- so no character in the text can be mistaken for a delimiter.
+function StringEngine.scan_interpolated_string(scanner: _Scanner.Scanner): (string?, string?)
+    local start_line = scanner:line()
+    scanner:advance() -- consume opening backtick
+    local encoded = {}
+    local literal = {}
+
+    while not scanner:is_at_end() do
+        local ch = scanner:advance()
+        if ch == "`" then
+            push_part(encoded, "L", table.concat(literal))
+            return table.concat(encoded)
+        elseif ch == "\\" then
+            local err = scan_escape(scanner, literal)
+            if err then return nil, err end
+        elseif ch == "{" then
+            push_part(encoded, "L", table.concat(literal))
+            literal = {}
+            local expression, err = scan_interp_expression(scanner, start_line)
+            if expression == nil then return nil, err end
+            push_part(encoded, "E", expression)
+        else
+            table.insert(literal, ch)
+        end
+    end
+
+    return nil, `[line {start_line}] unfinished interpolated string`
+end
+
+return StringEngine

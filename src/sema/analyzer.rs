@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use crate::ast::attr::{Attribute, AttributeArg, AttributePool};
 use crate::ast::expr::{Expr, Param};
 use crate::ast::literal::Literal;
+use crate::ast::matching::MatchPool;
 use crate::ast::pattern::AssignTarget;
 use crate::ast::span::SpanPool;
 use crate::ast::stmt::Stmt;
@@ -77,6 +78,7 @@ pub struct SemanticAnalyzer<'a> {
     pub(super) current_line: u32,
     pub(super) spans: Option<&'a SpanPool>,
     pub(super) attributes: Option<&'a AttributePool>,
+    pub(super) matches: Option<&'a MatchPool>,
 }
 
 impl<'a> SemanticAnalyzer<'a> {
@@ -91,6 +93,7 @@ impl<'a> SemanticAnalyzer<'a> {
             current_line: 1,
             spans: None,
             attributes: None,
+            matches: None,
         }
     }
 
@@ -107,13 +110,20 @@ impl<'a> SemanticAnalyzer<'a> {
         self
     }
 
+    /// Attaches the parsed `enum` and `match` statements, which the tree only
+    /// holds in lowered form.
+    pub fn with_matches(mut self, matches: &'a MatchPool) -> Self {
+        self.matches = Some(matches);
+        self
+    }
+
     fn stmt_attrs(&self, stmt: &Stmt) -> &[Attribute] {
         self.attributes
             .map(|pool| pool.get(stmt.node_id()))
             .unwrap_or(&[])
     }
 
-    fn allows_rule(&self, stmt: &Stmt, rule: &str) -> bool {
+    pub(super) fn allows_rule(&self, stmt: &Stmt, rule: &str) -> bool {
         self.stmt_attrs(stmt)
             .iter()
             .any(|attr| attr.name == "allow" && attr.has_ident_arg(rule))
@@ -278,8 +288,17 @@ impl<'a> SemanticAnalyzer<'a> {
                 initializer,
                 ..
             } => {
+                // A name bound by a `match` pattern knows where it is written,
+                // and its guard no longer reads it (see `PatternBinding`).
+                let binding = self.matches.and_then(|m| m.get_binding(stmt.node_id()));
+                let span = match binding {
+                    Some(binding) => self.diagnostic_span(binding.span),
+                    None => self.find_ident_span(name),
+                };
+                let allow_unused = allow_unused || binding.is_some_and(|b| b.used_in_guard);
                 self.analyze_local(
                     name,
+                    span,
                     *is_const,
                     *is_global,
                     type_name.as_deref(),
@@ -288,6 +307,11 @@ impl<'a> SemanticAnalyzer<'a> {
                     allow_shadow,
                     deprecated,
                 );
+                if let Some(decl) = self.matches.and_then(|m| m.get_enum(stmt.node_id()))
+                    && let Some(sym) = self.scope_mgr.lookup_mut(name)
+                {
+                    sym.enum_decl = Some(decl.clone());
+                }
             }
             Stmt::LocalMany {
                 names,
@@ -382,6 +406,9 @@ impl<'a> SemanticAnalyzer<'a> {
                 self.current_return_type = prev_ret;
             }
             Stmt::If { data, .. } => {
+                if let Some(decl) = self.matches.and_then(|m| m.get_match(stmt.node_id())) {
+                    self.check_match(stmt, decl);
+                }
                 self.analyze_if_stmt(data);
             }
             Stmt::While {
@@ -636,6 +663,7 @@ impl<'a> SemanticAnalyzer<'a> {
     fn analyze_local(
         &mut self,
         name: &str,
+        span: Span,
         is_const: bool,
         is_global: bool,
         type_name: Option<&str>,
@@ -644,7 +672,6 @@ impl<'a> SemanticAnalyzer<'a> {
         allow_shadow: bool,
         deprecated: Option<String>,
     ) {
-        let span = self.find_ident_span(name);
         if !is_global && !allow_shadow {
             self.check_shadowing(name, span);
         }

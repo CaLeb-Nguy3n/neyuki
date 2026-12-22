@@ -1,0 +1,145 @@
+-- Type annotation parsing.
+--
+-- Annotations stay source text in the tree; `TypeExpr` is parsed from that
+-- text when something needs the structure.
+
+local Ty = require("ast/ty")
+
+local STOP_KEYWORDS = {
+    ["end"] = true, ["do"] = true, ["then"] = true, ["else"] = true,
+    ["elseif"] = true, ["until"] = true, ["return"] = true, ["local"] = true,
+    ["const"] = true, ["global"] = true, ["if"] = true, ["for"] = true,
+    ["while"] = true, ["repeat"] = true,
+}
+
+local STOP_SYMBOLS = { ["="] = true, [","] = true, [")"] = true, [";"] = true, ["}"] = true }
+
+-- Whether `text` starts with a letter, digit or `_`. Rust asks
+-- `char::is_alphanumeric`; any non-ASCII character counts here.
+local function starts_alphanumeric(text: string): boolean
+    local b = string.byte(text, 1)
+    if b == nil then return false end
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        or b == 95 or b >= 0x80
+end
+
+local function read_type_tokens(parser, continue_lines: boolean): {string}
+    local parts = {}
+    local braces, brackets, parens = 0, 0, 0
+    local last_line = nil
+    while not parser:is_eof() do
+        local token = parser:peek()
+        local nested = braces > 0 or brackets > 0 or parens > 0
+        local last = parts[#parts]
+        if not nested and last_line != nil and last_line != token.line then
+            local joins = continue_lines
+                and ((last == "|" or last == "->")
+                    or (token.kind == "symbol" and (token.value == "|" or token.value == "->")))
+            if not joins then break end
+        end
+        -- Types never put two names side by side, so a name right after a
+        -- complete type starts the body: `function f(): () x = 1 end`.
+        -- Likewise a `{` there opens a brace body: `function f(): T { }`.
+        if not nested and last != nil then
+            local complete = last == ")" or last == "}" or last == "]" or last == "?"
+                or starts_alphanumeric(last)
+            if token.kind == "name" and complete then
+                break
+            end
+            if token.kind == "symbol" and token.value == "{"
+                and (complete or last == ">" or last == ">>") then
+                break
+            end
+        end
+        last_line = token.line
+        if token.kind == "symbol" then
+            if not nested and STOP_SYMBOLS[token.value] then
+                break
+            end
+            local v = token.value
+            if v == "{" then
+                braces += 1
+            elseif v == "}" and braces > 0 then
+                braces -= 1
+            elseif v == "[" then
+                brackets += 1
+            elseif v == "]" and brackets > 0 then
+                brackets -= 1
+            elseif v == "(" then
+                parens += 1
+            elseif v == ")" and parens > 0 then
+                parens -= 1
+            end
+        end
+        if token.kind == "keyword" and braces == 0 and brackets == 0 and parens == 0
+            and STOP_KEYWORDS[token.value] then
+            break
+        end
+        table.insert(parts, parser:advance_token().value)
+    end
+    return parts
+end
+
+-- Joins type tokens with spaces, keeping `m.Foo` together.
+local function join_type_tokens(parts: {string}): string
+    local out = {}
+    for i, part in ipairs(parts) do
+        local glued = part == "." or (i > 1 and parts[i - 1] == ".")
+        if i > 1 and not glued then
+            table.insert(out, " ")
+        end
+        table.insert(out, part)
+    end
+    return table.concat(out)
+end
+
+local TIGHT_BEFORE = { [","] = true, [":"] = true, [")"] = true, ["]"] = true, ["?"] = true, ["."] = true }
+local TIGHT_AFTER = { ["("] = true, ["["] = true, ["."] = true, ["..."] = true }
+
+-- Lays type tokens out the way a type is written: `{ x: number, y: number }`,
+-- `(a: number) -> string?`.
+local function pretty_type_tokens(parts: {string}): string
+    local out = {}
+    for i, part in ipairs(parts) do
+        if i > 1 then
+            local prev = parts[i - 1]
+            local tight = TIGHT_BEFORE[part] or TIGHT_AFTER[prev] or (prev == "{" and part == "}")
+            if not tight then
+                table.insert(out, " ")
+            end
+        end
+        table.insert(out, part)
+    end
+    return table.concat(out)
+end
+
+local TypesP = {}
+
+-- Reads the tokens of an annotation up to the next statement delimiter
+-- and returns them as text.
+function TypesP.read_type_annotation(parser): string
+    return join_type_tokens(read_type_tokens(parser, false))
+end
+
+-- Like `read_type_annotation`, for the right side of a `type` alias: the
+-- type may continue on the next line after an operator or before one, and
+-- the text is laid out as it is usually written.
+function TypesP.read_alias_type(parser): string
+    local parts = read_type_tokens(parser, true)
+    -- `type T =` may put a `|` before the first variant.
+    if parts[1] == "|" then
+        table.remove(parts, 1)
+    end
+    return pretty_type_tokens(parts)
+end
+
+-- Parses a structured `TypeExpr` from the current token stream.
+function TypesP.parse_type_expr(parser)
+    local raw = TypesP.read_type_annotation(parser)
+    if raw:trim() == "" then
+        return Ty.TypeExpr.Any
+    end
+    return Ty.parse(raw)
+end
+
+return TypesP

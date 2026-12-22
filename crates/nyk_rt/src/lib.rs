@@ -12,9 +12,10 @@
 //! `rawset`, `rawlen`), metatables, the `math`, `string`, `table`,
 //! `buffer`, `os`, `coroutine`, `task`, `bit`, `utf8` and `json` libraries (see
 //! `stdlib.rs`), the natives that the bundled `@neyuki/io`, `@neyuki/fs`,
-//! `@neyuki/net`, `@neyuki/crypto` and `@neyuki/http` modules are written on,
-//! assets embedded in the executable (see `fslib.rs`), `require` of the modules
-//! the program was built with and of native packages (see `extlib.rs`) work.
+//! `@neyuki/net`, `@neyuki/crypto`, `@neyuki/http`, `@neyuki/toml`,
+//! `@neyuki/csv` and `@neyuki/yaml` modules are written on, assets embedded in
+//! the executable (see `fslib.rs`), `require` of the modules the program was
+//! built with and of native packages (see `extlib.rs`) work.
 //!
 //! # ABI
 //!
@@ -81,6 +82,7 @@ mod bitlib;
 mod bufferlib;
 mod corolib;
 mod cryptolib;
+mod csvlib;
 mod extlib;
 mod fslib;
 mod httplib;
@@ -93,7 +95,9 @@ mod stdlib;
 mod strlib;
 mod tablelib;
 mod tasklib;
+mod tomllib;
 mod utf8lib;
+mod yamllib;
 
 pub const TAG_NIL: u8 = 0;
 pub const TAG_BOOL: u8 = 1;
@@ -664,7 +668,7 @@ fn native_require(args: &[NykVal]) -> Cow<'_, [NykVal]> {
             "cannot find module '{}': it is not compiled into this executable (a native build \
              has the modules that require() names with a constant string or a constant start, \
              the native packages it requires, the math, string, table, buffer, os, \
-             coroutine, task, bit, utf8 and json libraries, @neyuki/io, @neyuki/fs, @neyuki/net, @neyuki/crypto and @neyuki/http, but no other \
+             coroutine, task, bit, utf8 and json libraries, @neyuki/io, @neyuki/fs, @neyuki/net, @neyuki/crypto, @neyuki/http, @neyuki/toml, @neyuki/csv and @neyuki/yaml, but no other \
              standard library modules yet)",
             String::from_utf8_lossy(name_bytes)
         ));
@@ -1483,11 +1487,17 @@ struct NativeEntry {
 }
 
 /// The native with index `idx`: the core builtins in [`NATIVES`] come
-/// first, then the library functions of [`stdlib::LIB_NATIVES`].
+/// first, then [`stdlib::LIB_NATIVES`], then any opt-in bundled natives
+/// registered by `main` (`__nyk_init_net`, `__nyk_init_http`).
 fn native_entry(idx: usize) -> Option<&'static NativeEntry> {
-    NATIVES
-        .get(idx)
-        .or_else(|| stdlib::LIB_NATIVES.get(idx.checked_sub(NATIVES.len())?))
+    if let Some(entry) = NATIVES.get(idx) {
+        return Some(entry);
+    }
+    let idx = idx - NATIVES.len();
+    if let Some(entry) = stdlib::LIB_NATIVES.get(idx) {
+        return Some(entry);
+    }
+    stdlib::extra_entry(idx - stdlib::LIB_NATIVES.len())
 }
 
 /// The global native called `name`, as a value.
@@ -1496,6 +1506,7 @@ fn global_native(name: &[u8]) -> Option<NykVal> {
         .iter()
         .chain(stdlib::LIB_NATIVES)
         .position(|entry| entry.global && entry.name.as_bytes() == name)
+        .or_else(|| stdlib::extra_global(name))
         .map(NykVal::native)
 }
 

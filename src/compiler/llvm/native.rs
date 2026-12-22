@@ -38,7 +38,8 @@ project file under the constant start of a built name (require(`dir/{x}`))
 too, the libraries of the native packages it requires (for the target)
 are embedded, and so are
 the standard libraries math, string, table, buffer, os, coroutine, task, bit, utf8, json,
-@neyuki/io, @neyuki/fs, @neyuki/net, @neyuki/crypto and @neyuki/http. The project's assets ([app] assets in neyuki.toml, else the
+@neyuki/io, @neyuki/fs, @neyuki/net, @neyuki/crypto, @neyuki/http, @neyuki/toml, @neyuki/csv
+and @neyuki/yaml. The project's assets ([app] assets in neyuki.toml, else the
 assets directory if there is one, plus every --asset) are embedded in the
 executable, where fs.read and fs.readBuffer find them.
 
@@ -220,13 +221,16 @@ pub fn emit_cli(args: &[String]) -> Result<(), String> {
 /// The system libraries the Rust standard library inside `libnyk_rt.a`
 /// needs, as `cargo rustc --release --manifest-path crates/nyk_rt/Cargo.toml
 /// -- --print native-static-libs` reports them for `triple`, or
-/// `$NEYUKI_RT_NATIVE_LIBS` (separated by spaces) when set.
-fn native_libs(triple: &str) -> Vec<String> {
+/// `$NEYUKI_RT_NATIVE_LIBS` (separated by spaces) when set. On ELF targets
+/// (Linux, musl, Android), `-lssl -lcrypto` are only linked when `uses_tls`
+/// is true (`@neyuki/net` or `@neyuki/http`), and `-Wl,--gc-sections` drops
+/// the unreferenced TLS code from `libnyk_rt.a` on all other builds.
+fn native_libs(triple: &str, uses_tls: bool) -> Vec<String> {
     if let Ok(libs) = std::env::var("NEYUKI_RT_NATIVE_LIBS") {
         return libs.split_whitespace().map(str::to_string).collect();
     }
-    let libs: &[&str] = if triple.contains("apple") {
-        &[
+    let libs: Vec<&str> = if triple.contains("apple") {
+        vec![
             "-lSystem",
             "-lc",
             "-lm",
@@ -236,7 +240,7 @@ fn native_libs(triple: &str) -> Vec<String> {
             "CoreFoundation",
         ]
     } else if triple.contains("windows") && triple.contains("gnu") {
-        &[
+        vec![
             "-lkernel32",
             "-ladvapi32",
             "-lntdll",
@@ -252,7 +256,7 @@ fn native_libs(triple: &str) -> Vec<String> {
             "-lmsvcrt",
         ]
     } else if triple.contains("windows") {
-        &[
+        vec![
             "-lkernel32",
             "-ladvapi32",
             "-lntdll",
@@ -266,13 +270,25 @@ fn native_libs(triple: &str) -> Vec<String> {
             "-lncrypt",
         ]
     } else if triple.contains("android") {
-        &["-ldl", "-llog", "-lm", "-lc"]
+        let mut list = vec!["-Wl,--gc-sections"];
+        if uses_tls {
+            list.extend(["-lssl", "-lcrypto"]);
+        }
+        list.extend(["-ldl", "-llog", "-lm", "-lc"]);
+        list
     } else if triple.contains("musl") {
-        &["-lssl", "-lcrypto", "-lc", "-lm"]
+        let mut list = vec!["-Wl,--gc-sections"];
+        if uses_tls {
+            list.extend(["-lssl", "-lcrypto"]);
+        }
+        list.extend(["-lc", "-lm"]);
+        list
     } else {
-        &[
-            "-lssl",
-            "-lcrypto",
+        let mut list = vec!["-Wl,--gc-sections"];
+        if uses_tls {
+            list.extend(["-lssl", "-lcrypto"]);
+        }
+        list.extend([
             "-lgcc_s",
             "-lutil",
             "-lrt",
@@ -280,9 +296,10 @@ fn native_libs(triple: &str) -> Vec<String> {
             "-lm",
             "-ldl",
             "-lc",
-        ]
+        ]);
+        list
     };
-    libs.iter().map(|lib| lib.to_string()).collect()
+    libs.into_iter().map(str::to_string).collect()
 }
 
 /// Finds `libnyk_rt.a` (`nyk_rt.lib` for msvc): `--rt-lib`, else
@@ -567,7 +584,7 @@ fn run_native_build(
             .push(Node::note(format!("... {} more", assets.len() - SHOWN), ""));
     }
 
-    let ll = progress.run(&mut steps.emit, || {
+    let (ll, uses_tls) = progress.run(&mut steps.emit, || {
         let units: Vec<ModuleUnit> = project
             .modules
             .iter()
@@ -577,6 +594,7 @@ fn run_native_build(
                 paths: &module.paths,
             })
             .collect();
+        let (init_net, init_http) = crate::compiler::llvm::emit::tls_modules(&units);
         let options = LlvmOptions {
             runtime: RuntimeMode::Extern,
             target: Some(target.clone()),
@@ -594,7 +612,7 @@ fn run_native_build(
             plural(functions, "function", "functions"),
             format_size(ll.len() as u64)
         );
-        Ok((ll, detail))
+        Ok(((ll, init_net || init_http), detail))
     })?;
 
     let rt_lib = progress.run(&mut steps.runtime, || {
@@ -640,7 +658,7 @@ fn run_native_build(
                 .arg(&target.triple)
                 .arg(&obj_path)
                 .arg(safe_clang_path(&rt_lib))
-                .args(native_libs(&target.triple))
+                .args(native_libs(&target.triple, uses_tls))
                 .arg("-o")
                 .arg(safe_clang_path(output));
             run_tool(link, "linking with the runtime")?;
@@ -795,12 +813,24 @@ mod tests {
             PathBuf::from("/abs/-lib.a")
         );
 
-        let android = native_libs("aarch64-linux-android");
+        let android = native_libs("aarch64-linux-android", false);
         assert!(!android.iter().any(|l| l == "-lpthread" || l == "-lrt"));
+        assert!(!android.iter().any(|l| l == "-lssl" || l == "-lcrypto"));
         assert!(android.iter().any(|l| l == "-lc"));
 
-        let musl = native_libs("x86_64-unknown-linux-musl");
+        let musl = native_libs("x86_64-unknown-linux-musl", false);
         assert!(!musl.iter().any(|l| l == "-lgcc_s" || l == "-lutil"));
+        assert!(!musl.iter().any(|l| l == "-lssl" || l == "-lcrypto"));
         assert!(musl.iter().any(|l| l == "-lc"));
+
+        let musl_tls = native_libs("x86_64-unknown-linux-musl", true);
+        assert!(musl_tls.iter().any(|l| l == "-lssl"));
+        assert!(musl_tls.iter().any(|l| l == "-lcrypto"));
+
+        let linux = native_libs("x86_64-unknown-linux-gnu", false);
+        assert!(!linux.iter().any(|l| l == "-lssl" || l == "-lcrypto"));
+        let linux_tls = native_libs("x86_64-unknown-linux-gnu", true);
+        assert!(linux_tls.iter().any(|l| l == "-lssl"));
+        assert!(linux_tls.iter().any(|l| l == "-lcrypto"));
     }
 }

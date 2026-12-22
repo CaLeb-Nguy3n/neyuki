@@ -1,0 +1,59 @@
+-- Keywords and identifiers.
+
+local _Scanner = require("parser/tokenizer/scanner")
+
+local byte = string.byte
+
+local function is_alpha(b: int): boolean
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) -- A-Z, a-z
+end
+
+local function is_digit(b: int): boolean
+    return b >= 48 and b <= 57 -- 0-9
+end
+
+local KEYWORDS = {
+    ["and"] = true, ["break"] = true, ["const"] = true, ["continue"] = true,
+    ["defer"] = true, ["do"] = true, ["else"] = true, ["elseif"] = true,
+    ["end"] = true, ["false"] = true, ["for"] = true, ["function"] = true,
+    ["global"] = true, ["if"] = true, ["in"] = true, ["local"] = true,
+    ["nil"] = true, ["not"] = true, ["or"] = true, ["repeat"] = true,
+    ["return"] = true, ["then"] = true, ["true"] = true, ["type"] = true,
+    ["until"] = true, ["while"] = true,
+}
+
+local WordEngine = {}
+
+-- `ch` is one character as returned by `Scanner:peek`.
+function WordEngine.is_identifier_start(ch: string): boolean
+    if #ch != 1 then return false end
+    local b = byte(ch)
+    return is_alpha(b) or b == 95 -- '_'
+end
+
+function WordEngine.is_identifier_continue(ch: string): boolean
+    if #ch != 1 then return false end
+    local b = byte(ch)
+    return is_alpha(b) or is_digit(b) or b == 95
+end
+
+function WordEngine.scan_word(scanner: _Scanner.Scanner): string
+    local start = scanner:pos()
+    while not scanner:is_at_end() and WordEngine.is_identifier_continue(scanner:peek()) do
+        scanner:advance()
+    end
+    return scanner:slice_from(start)
+end
+
+function WordEngine.is_keyword(word: string): boolean
+    return KEYWORDS[word] == true
+end
+
+function WordEngine.classify_word(word: string): string
+    if WordEngine.is_keyword(word) then
+        return "keyword"
+    end
+    return "name"
+end
+
+return WordEngine

@@ -1,0 +1,48 @@
+-- The syntax tree.
+--
+-- Rust's `fold`, `visitor`, `visitor_mut` and `pretty` modules are not
+-- ported yet: the lexer and parser do not use them.
+
+local Attr = require("ast/attr")
+local Decl = require("ast/decl")
+local Eq = require("ast/eq")
+local ExprM = require("ast/expr")
+local LiteralM = require("ast/literal")
+local ModuleM = require("ast/module")
+local NodeId = require("ast/node_id")
+local Op = require("ast/op")
+local Pattern = require("ast/pattern")
+local SpanM = require("ast/span")
+local StmtM = require("ast/stmt")
+local Ty = require("ast/ty")
+
+return {
+    -- The sum types.
+    AssignOp = Op.AssignOp,
+    AssignTarget = Pattern.AssignTarget,
+    AttributeArg = Attr.AttributeArg,
+    BinOp = Op.BinOp,
+    CompoundOp = Op.CompoundOp,
+    Decl = Decl.Decl,
+    Expr = ExprM.Expr,
+    InterpPart = ExprM.InterpPart,
+    Literal = LiteralM.Literal,
+    Stmt = StmtM.Stmt,
+    TypeExpr = Ty.TypeExpr,
+    UnOp = Op.UnOp,
+
+    -- The modules, for the helpers that go with each type.
+    attr = Attr,
+    decl = Decl,
+    expr = ExprM,
+    literal = LiteralM,
+    module = ModuleM,
+    node_id = NodeId,
+    op = Op,
+    pattern = Pattern,
+    span = SpanM,
+    stmt = StmtM,
+    ty = Ty,
+
+    equal = Eq.equal,
+}

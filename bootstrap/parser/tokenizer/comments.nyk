@@ -1,0 +1,56 @@
+-- Comments and doc comments.
+
+local _Scanner = require("parser/tokenizer/scanner")
+local StringEngine = require("parser/tokenizer/strings")
+
+export type DocComment = {
+    line: int,
+    tag: string?,
+    text: string,
+}
+
+local CommentEngine = {}
+
+function CommentEngine.is_comment_start(scanner: _Scanner.Scanner, is_at_line_or_whitespace_start: boolean): boolean
+    return is_at_line_or_whitespace_start and scanner:starts_with("--")
+end
+
+function CommentEngine.scan_comment(scanner: _Scanner.Scanner): DocComment?
+    if not scanner:starts_with("--") then return nil end
+
+    local start_line = scanner:line()
+    scanner:advance() -- first '-'
+    scanner:advance() -- second '-'
+
+    -- Doc comment "---"
+    local is_doc = scanner:peek() == "-" and scanner:peek_next() != "-"
+    if is_doc then
+        scanner:advance()
+    end
+
+    -- Long bracket comment --[=[ ... ]=]
+    if scanner:peek() == "[" then
+        local saved = scanner:current_pos()
+        local content = StringEngine.scan_long_bracket(scanner)
+        if content != nil then
+            return { line = start_line, tag = nil, text = content }
+        end
+        scanner:restore(saved)
+    end
+
+    -- Single line comment
+    local text_start = scanner:pos()
+    while not scanner:is_at_end() and scanner:peek() != "\n" do
+        scanner:advance()
+    end
+    local line_text = scanner:slice_from(text_start):trim()
+
+    local tag = nil
+    if is_doc and line_text:startswith("@") then
+        tag = line_text:match("^%S+")
+    end
+
+    return { line = start_line, tag = tag, text = line_text }
+end
+
+return CommentEngine

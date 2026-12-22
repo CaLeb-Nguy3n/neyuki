@@ -1,7 +1,9 @@
-//! Semantic checks: scopes, `const`, types, arity and dead code.
+//! Semantic checks: scopes, `const`, types, arity, dead code and `match`
+//! coverage.
 
 pub mod analyzer;
 pub mod diagnostics;
+pub mod exhaustive;
 pub mod generics;
 pub mod infer;
 pub mod scope;
@@ -45,6 +47,24 @@ pub fn analyze_with_spans_and_attrs(
     let mut analyzer = SemanticAnalyzer::new(source)
         .with_spans(spans)
         .with_attributes(attributes);
+    analyzer.analyze_program(statements);
+    analyzer.diagnostics
+}
+
+/// Like `analyze_with_spans_and_attrs`, also checking the cases of each
+/// `match`. Those checks only warn, so a plain run, which drops warnings,
+/// does without them.
+pub fn analyze_for_lint(
+    statements: &[Stmt],
+    source: &str,
+    spans: &crate::ast::span::SpanPool,
+    attributes: &crate::ast::attr::AttributePool,
+    matches: &crate::ast::matching::MatchPool,
+) -> Vec<Diagnostic> {
+    let mut analyzer = SemanticAnalyzer::new(source)
+        .with_spans(spans)
+        .with_attributes(attributes)
+        .with_matches(matches);
     analyzer.analyze_program(statements);
     analyzer.diagnostics
 }

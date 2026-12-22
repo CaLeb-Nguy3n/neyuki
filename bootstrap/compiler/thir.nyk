@@ -1,0 +1,189 @@
+-- Typed HIR, ported from `src/compiler/thir/`, as far as the bytecode
+-- needs it.
+--
+-- Rust's THIR pairs every node with a static type and a lexical binding.
+-- The types only feed the LLVM backend, and MIR lowering resolves names on
+-- its own, so the one thing the bytecode takes from THIR is whether a
+-- `module.field` read names a module no local binds (`is_module_import`).
+-- This pass walks the HIR with THIR's scopes, in THIR's order, and sets
+-- that flag on each `Member` expression in place.
+
+local ThirM = {}
+
+local Resolver = {}
+Resolver.__index = Resolver
+
+local function new_resolver()
+    return setmetatable({ scopes = { {} } }, Resolver)
+end
+
+function Resolver:enter_scope()
+    table.insert(self.scopes, {})
+end
+
+function Resolver:exit_scope()
+    if #self.scopes > 1 then
+        table.remove(self.scopes)
+    end
+end
+
+-- `alloc_binding`: globals get no local binding.
+function Resolver:bind(name: string, is_global: boolean)
+    if not is_global then
+        self.scopes[#self.scopes][name] = true
+    end
+end
+
+function Resolver:is_bound(name: string): boolean
+    for i = #self.scopes, 1, -1 do
+        if self.scopes[i][name] then return true end
+    end
+    return false
+end
+
+function Resolver:block(stmts: {any})
+    for _, s in ipairs(stmts) do
+        self:stmt(s)
+    end
+end
+
+function Resolver:list(exprs: {any})
+    for _, e in ipairs(exprs) do
+        self:expr(e)
+    end
+end
+
+function Resolver:function_parts(params: {any}, body: {any})
+    -- `enter_fn` opens a scope of its own.
+    self:enter_scope()
+    for _, p in ipairs(params) do
+        if not p.variadic then self:bind(p.name, false) end
+    end
+    self:block(body)
+    self:exit_scope()
+end
+
+function Resolver:lvalue(lv)
+    if lv.tag == "Member" then
+        self:expr(lv.object)
+    elseif lv.tag == "Index" then
+        self:expr(lv.object)
+        self:expr(lv.index)
+    end
+end
+
+function Resolver:stmt(stmt)
+    local k = stmt.kind
+    local t = k.tag
+    if t == "Local" then
+        if k.initializer != nil then self:expr(k.initializer) end
+        self:bind(k.name, k.is_global)
+    elseif t == "LocalMany" then
+        self:list(k.initializers)
+        for _, name in ipairs(k.names) do
+            self:bind(name, k.is_global)
+        end
+    elseif t == "Assign" then
+        self:expr(k.value)
+        self:lvalue(k.target)
+    elseif t == "AssignMany" then
+        self:list(k.values)
+        for _, target in ipairs(k.targets) do
+            self:lvalue(target)
+        end
+    elseif t == "Increment" then
+        self:lvalue(k.target)
+    elseif t == "Function" then
+        -- Bound before the body, so recursive calls see it; a `global
+        -- function` is assigned to the global instead.
+        if k.name != nil and not k.is_global then
+            self:bind(k.name, false)
+        end
+        self:function_parts(k.params, k.body)
+    elseif t == "Block" then
+        self:enter_scope()
+        self:block(k.body)
+        self:exit_scope()
+    elseif t == "If" then
+        self:expr(k.condition)
+        self:enter_scope()
+        self:block(k.then_branch)
+        self:exit_scope()
+        if k.else_branch != nil then
+            self:enter_scope()
+            self:block(k.else_branch)
+            self:exit_scope()
+        end
+    elseif t == "For" then
+        self:expr(k.source)
+        self:enter_scope()
+        for _, name in ipairs(k.vars) do
+            self:bind(name, false)
+        end
+        self:block(k.body)
+        self:exit_scope()
+    elseif t == "NumericFor" then
+        self:expr(k.start)
+        self:expr(k["end"])
+        self:expr(k.step)
+        self:enter_scope()
+        self:bind(k.var, false)
+        self:block(k.body)
+        self:exit_scope()
+    elseif t == "While" then
+        self:expr(k.condition)
+        self:enter_scope()
+        self:block(k.body)
+        self:exit_scope()
+    elseif t == "Repeat" then
+        self:enter_scope()
+        self:block(k.body)
+        self:expr(k.condition)
+        self:exit_scope()
+    elseif t == "Return" then
+        self:list(k.values)
+    elseif t == "Expr" then
+        self:expr(k.expr)
+    end
+end
+
+function Resolver:expr(expr)
+    local k = expr.kind
+    local t = k.tag
+    if t == "Paren" then
+        self:expr(k.expr)
+    elseif t == "Member" then
+        self:expr(k.object)
+        local obj = k.object.kind
+        k.is_module_import = obj.tag == "Variable" and not self:is_bound(obj.name)
+    elseif t == "Index" then
+        self:expr(k.object)
+        self:expr(k.index)
+    elseif t == "Call" then
+        self:expr(k.callee)
+        self:list(k.args)
+    elseif t == "MethodCall" then
+        self:expr(k.object)
+        self:list(k.args)
+    elseif t == "Function" then
+        self:function_parts(k.params, k.body)
+    elseif t == "Unary" then
+        self:expr(k.expr)
+    elseif t == "Binary" then
+        self:expr(k.left)
+        self:expr(k.right)
+    elseif t == "Table" then
+        for _, e in ipairs(k.entries) do
+            if e.computed != nil then self:expr(e.computed) end
+            self:expr(e.value)
+        end
+    end
+end
+
+-- Resolves `module` in place and returns it.
+function ThirM.lower_hir_to_thir(module)
+    new_resolver():block(module.items)
+    return module
+end
+
+return ThirM

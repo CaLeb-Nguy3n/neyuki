@@ -202,6 +202,48 @@ A braced `if` uses braces for every branch, and `else if` works like `elseif` th
 
 `for k, v in t` walks any table: the array part in order, then the other keys. It also accepts an iterator function such as the ones `gmatch`, `fs.lines` and `utf8.codes` return, and `pairs(t)` or `ipairs(t)` as in Lua. `break` leaves a loop and `continue` skips to its next iteration.
 
+## Enums and pattern matching
+
+`enum` declares a set of variants, each with or without fields. A variant with fields is called to make a value; one without is a value itself.
+
+```lua
+enum Shape { Circle(r), Rect(w, h), Empty }
+
+local function area(shape)
+    match shape {
+        case Shape.Circle(r) if r < 0: error(`negative radius {r}`)
+        case Shape.Circle(r): return math.pi * r ^ 2
+        case Shape.Rect(w, h): return w * h
+        case Shape.Empty: return 0
+    }
+end
+print(area(Shape.Rect(2, 3))) --> 6
+```
+
+`match` tries its cases from top to bottom and runs the first that fits. A pattern is one of:
+
+- a number, string, `true`, `false` or `nil`, which fits an equal value;
+- `Shape.Circle(r)`, which fits that variant and binds its fields by position. A field may also be `_` (ignored) or a literal it has to equal. `Shape.Circle` alone ignores the fields, and `Circle(r)` fits a `Circle` of any enum;
+- a name, which fits **any** value and binds it. `case limit:` does not compare with an existing variable `limit`; `case n if n == limit:` does.
+
+`if` after a pattern adds a condition. `default:` (or `case _:`) runs when no case fits, wherever it is written. Without one, a value that fits no case skips the whole `match`.
+
+### Coverage
+
+`neyuki lint` and the language server check the cases of every `match`. Both checks are warnings, so the script still runs.
+
+A `match` that names a variant of an enum but not all of them, and has no `default`, is reported as `W0009`:
+
+```text
+warning[W0009]: non-exhaustive match: 'Shape.Empty' not covered
+```
+
+A case with an `if`, or with a literal for a field, covers only some values, so its variant still needs another case (`true` and `false` for the same field cover it together). A `match` whose cases are only booleans needs both `true` and `false`. Numbers and strings have no end, so a `match` on them is never reported. The enum has to be declared in the same file, above the `match`; one that comes from another module, or that a local of the same name hides, is not checked.
+
+A case that can never run is reported as `W0004`: an earlier case without `if` already fits everything it would, its enum has no such variant (`Shape.Sqare(s)`), or it is a `default` that a later one replaces. A `default` after every variant is not reported, because the value may be something other than that enum.
+
+`@allow(non_exhaustive)` or `@allow(unreachable)` before the `match` turns the check off for it.
+
 ## Functions
 
 ```lua

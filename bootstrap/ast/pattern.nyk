@@ -1,0 +1,49 @@
+-- Assignment targets.
+
+local NodeId = require("ast/node_id")
+local ExprM = require("ast/expr")
+
+local Expr = ExprM.Expr
+
+enum AssignTarget
+    Variable(name),
+    Member(object, field),
+    Index(object, index),
+end
+
+export type SpannedAssignTarget = {
+    target: AssignTarget,
+    span: Span,
+}
+
+local PatternM = { AssignTarget = AssignTarget }
+
+-- The target an expression names, or nil and an error when it names none.
+-- Rust has a borrowing `from_expr_ref` too; nodes are shared here, so one
+-- function does for both.
+function PatternM.from_expr(expr): (AssignTarget?, string?)
+    local v = expr.__variant
+    if v == "Variable" then
+        return AssignTarget.Variable(expr.name)
+    elseif v == "Member" then
+        return AssignTarget.Member(expr.object, expr.field)
+    elseif v == "Index" then
+        return AssignTarget.Index(expr.object, expr.index)
+    end
+    return nil, "invalid assignment target"
+end
+
+PatternM.from_expr_ref = PatternM.from_expr
+
+-- The expression that reads the target, with a fresh id.
+function PatternM.to_expr(target)
+    local v = target.__variant
+    if v == "Variable" then
+        return Expr.Variable(target.name, NodeId.next())
+    elseif v == "Member" then
+        return Expr.Member(target.object, target.field, NodeId.next())
+    end
+    return Expr.Index(target.object, target.index, NodeId.next())
+end
+
+return PatternM

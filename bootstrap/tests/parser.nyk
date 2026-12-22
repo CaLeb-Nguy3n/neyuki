@@ -1,0 +1,638 @@
+-- Ports of the tests in src/parser/mod.rs, src/parser/action_helper.rs,
+-- src/parser/readline.rs, src/ast/ty.rs and src/ast/decl.rs.
+-- Run from bootstrap/: `neyuki test`.
+
+local test = require("@neyuki/test")
+local describe, it, expect = test.describe, test.it, test.expect
+
+local Parser = require("parser/mod")
+local ActionHelper = require("parser/action_helper")
+local ParseError = require("parser/error")
+local ReadLine = require("parser/readline")
+local Ast = require("ast/mod")
+
+local Expr, Stmt, Literal = Ast.Expr, Ast.Stmt, Ast.Literal
+local AssignTarget, AttributeArg, TypeExpr = Ast.AssignTarget, Ast.AttributeArg, Ast.TypeExpr
+local BinOp, UnOp = Ast.BinOp, Ast.UnOp
+local E = Ast.expr
+local id = Ast.node_id.next
+
+local function parse(source: string): ({any}, any)
+    local program, pool = Parser.new(source):parse_program()
+    if program == nil then error(pool) end
+    return program, pool
+end
+
+local function parse_err(source: string): string
+    local program, err = Parser.new(source):parse_program()
+    expect(program):toBe(nil)
+    return err
+end
+
+local function contains(haystack: string, needle: string): boolean
+    return haystack:find(needle, 1, true) != nil
+end
+
+local function expect_tree(actual, expected)
+    expect(Ast.equal(actual, expected)):toBe(true)
+end
+
+local function var(name: string)
+    return Expr.Variable(name, id())
+end
+
+describe("parser", function()
+    it("parses brace blocks like keyword blocks", function()
+        local pairs_ = {
+            { "local function abc(a) { return a }", "local function abc(a) return a end" },
+            { "function T:m(x): number { return x }", "function T:m(x): number return x end" },
+            { "function f(): {number} { return {1} }", "function f(): {number} return {1} end" },
+            {
+                "local f = function(a: string?): string? { return a }",
+                "local f = function(a: string?): string? return a end",
+            },
+            { "while true { break }", "while true do break end" },
+            { "for i = 1, 10, 2 { print(i) }", "for i = 1, 10, 2 do print(i) end" },
+            { "for k, v in pairs(t) { print(k, v) }", "for k, v in pairs(t) do print(k, v) end" },
+            { "do { local x = {} }", "do local x = {} end" },
+            { "repeat { n = n + 1 } until n > 3", "repeat n = n + 1 until n > 3" },
+            { "if t ?? {} { return }", "if t ?? {} then return end" },
+            {
+                "if a { x() } elseif b { y() } else { z() }",
+                "if a then x() elseif b then y() else z() end",
+            },
+            {
+                "if a { x() } else if b { y() } else { z() }",
+                "if a then x() else if b then y() else z() end end",
+            },
+            { "enum Color { Red, Green(v) }", "enum Color Red, Green(v) end" },
+        }
+        for _, pair in ipairs(pairs_) do
+            expect_tree(parse(pair[1]), (parse(pair[2])))
+        end
+    end)
+
+    it("parses a brace match and rejects mixed or unclosed blocks", function()
+        expect(#parse("match x {\ncase 1: print(1)\ndefault: print(2)\n}\nprint(x)")):toBe(2)
+        for _, source in ipairs({
+            "if a { x() } else z() end",
+            "if a { x() } elseif b then y() end",
+            "while true { break",
+            "if a then x() }",
+        }) do
+            parse_err(source)
+        end
+    end)
+
+    it("groups right-associative and unary operators", function()
+        local program = parse("local a = 2 ^ 3 ^ 2\nlocal b = -2 ^ 2\nlocal c = \"x\" .. \"y\" .. \"z\"")
+        expect(program[1].initializer.right.op == BinOp.Pow):toBe(true)
+        expect(program[2].initializer.__variant):toBe("Unary")
+        expect(program[2].initializer.expr.op == BinOp.Pow):toBe(true)
+        expect(program[3].initializer.right.op == BinOp.Concat):toBe(true)
+    end)
+
+    it("indexes with a variable named cite", function()
+        expect(parse("local v = t[cite]")[1].initializer.__variant):toBe("Index")
+    end)
+
+    it("rejects stray block ends", function()
+        for _, source in ipairs({ "end", "local x = 1\nend", "else", "elseif", "until" }) do
+            expect(contains(parse_err(source), "outside block")):toBe(true)
+        end
+    end)
+
+    it("reads .. after a hex literal", function()
+        expect(parse("local s = 0x1..0x2")[1].initializer.op == BinOp.Concat):toBe(true)
+    end)
+
+    it("parses a generic for with three variables", function()
+        expect(#parse("for a, b, c in iter() do print(a, b, c) end")[1].vars):toBe(3)
+    end)
+
+    it("parses wildcards, method calls and guards in match", function()
+        expect(#parse([[
+enum Pair
+    Mk(a, b)
+end
+match Pair.Mk(1, 2)
+    case Pair.Mk(_, _):
+        local n: int = obj:method()
+        print(n)
+    case Pair.Mk(x, y) if (f(x)) > 0 and `{y}` == "2":
+        print(x)
+    case _:
+        print(0)
+end
+]])):toBe(2)
+    end)
+
+    it("parses local assignment and call", function()
+        local program = parse("local msg = \"hello\"\nprint(msg)")
+        expect_tree(program, {
+            Stmt.Local("msg", false, false, nil, E.string("hello"), id()),
+            Stmt.Expr(Expr.Call(var("print"), { var("msg") }, id()), id()),
+        })
+    end)
+
+    it("parses typed local and function bindings", function()
+        local program = parse("local small: int = 2\nconst function divide(a: int, b: int): int\n    return a // b\nend")
+        expect_tree(program[1], Stmt.Local("small", false, false, "int", E.int(2), id()))
+        expect(program[2].__variant):toBe("Function")
+    end)
+
+    it("parses dotted const binding as assignment", function()
+        local program = parse("const math.e = 1")
+        expect_tree(program, {
+            Stmt.Assign(AssignTarget.Member(var("math"), "e"), E.int(1), true, id()),
+        })
+    end)
+
+    it("parses immediately invoked function expression", function()
+        local program = parse("local value = (function() return 1 end)()")
+        expect(program[1].__variant):toBe("Local")
+        expect(program[1].initializer.__variant):toBe("Call")
+    end)
+
+    it("parses compound and multiple assignment", function()
+        local program = parse("n += 2\na, b = b, a")
+        expect_tree(program[1], Stmt.Assign(
+            AssignTarget.Variable("n"),
+            Expr.Binary(var("n"), BinOp.Add, E.int(2), id()),
+            false,
+            id()
+        ))
+        expect_tree(program[2], Stmt.AssignMany(
+            { AssignTarget.Variable("a"), AssignTarget.Variable("b") },
+            { var("b"), var("a") },
+            id()
+        ))
+    end)
+
+    it("parses dotted typed function bindings", function()
+        local program = parse("function math.random(min: number, max: number): number\n    return 1\nend")
+        expect_tree(program[1], Stmt.Function(
+            "math.random",
+            false,
+            false,
+            { E.param("min", "number", false), E.param("max", "number", false) },
+            "number",
+            { Stmt.Return({ E.int(1) }, id()) },
+            id()
+        ))
+    end)
+
+    it("parses typed variadic parameter and increment", function()
+        local program = parse("function collect(first: number, ...: number): number\n    local total = first\n    total++\n    total--\n    return total\nend")
+        local fn = program[1]
+        expect(fn.__variant):toBe("Function")
+        expect_tree(fn.params[2], E.param("...", "number", true))
+        expect(fn.body[2].__variant):toBe("Increment")
+        expect(fn.body[2].amount):toBe(1)
+        expect(fn.body[3].amount):toBe(-1)
+    end)
+
+    it("parses numeric for loop", function()
+        local program = parse("for i = 1, 10, 2 do\n    print(i)\nend")
+        local loop = program[1]
+        expect(loop.__variant):toBe("NumericFor")
+        expect(loop.data.var):toBe("i")
+        expect(loop.data.step != nil):toBe(true)
+        expect(#loop.data.body):toBe(1)
+    end)
+
+    it("parses anonymous function expression", function()
+        local program = parse("table.sort(numbers, function(a, b) return a < b end)")
+        local call = program[1].expr
+        expect(call.__variant):toBe("Call")
+        local fn = call.args[2]
+        expect(fn.__variant):toBe("Function")
+        expect(#fn.params):toBe(2)
+        expect(#fn.body):toBe(1)
+    end)
+
+    it("returns an error at the depth limit", function()
+        local source = "1"
+        for _ = 1, Parser.MAX_PARSE_DEPTH + 10 do
+            source = "(" .. source .. ")"
+        end
+        expect(contains(parse_err(source), "parse recursion depth limit")):toBe(true)
+    end)
+
+    it("limits nested blocks and operator chains", function()
+        local depth = Parser.MAX_PARSE_DEPTH + 10
+        local blocks = string.rep("if true then\n", depth) .. "print(1)" .. string.rep("\nend", depth)
+        local chain = "local x = 1" .. string.rep(" + 1", depth)
+        for _, source in ipairs({ blocks, chain }) do
+            expect(contains(parse_err(source), "parse recursion depth limit")):toBe(true)
+        end
+        -- Chains well inside the limit still parse.
+        local program = Parser.new("local x = 1" .. string.rep(" + 1", 100)):parse_program()
+        expect(program != nil):toBe(true)
+    end)
+
+    it("reports lexer errors", function()
+        expect(contains(parse_err("print(\"abc"), "unfinished string literal")):toBe(true)
+    end)
+
+    it("returns errors on syntax errors", function()
+        parse_err("local x =")
+        parse_err("if x then")
+        parse_err("for i in do end")
+    end)
+
+    it("produces real spans", function()
+        local program, pool = parse("local x = 42")
+        local span = pool:get_or_dummy(program[1].id)
+        expect(span.start.line):toBe(1)
+        expect(span.start.column):toBe(1)
+    end)
+
+    it("formats parse error diagnostics", function()
+        local err = ParseError.with_hint(10, 5, "unexpected identifier", "consider adding a comma")
+        local diag = err:format_diagnostic("local a b = 1, 2")
+        expect(contains(diag, "[line 10:5] unexpected identifier")):toBe(true)
+        expect(contains(diag, "consider adding a comma")):toBe(true)
+    end)
+
+    it("parses attributes in all forms and attaches them to statements", function()
+        local source = [[
+@inline
+@deprecated("use fast_add")
+function add(a: int, b: int): int
+    return a + b
+end
+
+@[pure, allow(unused)]
+#[tag(priority = 1, enabled = true)]
+[lint.allow(shadow)]
+local helper = 42
+]]
+        local parser = Parser.new(source)
+        local program = parser:parse_program()
+        local attrs = parser:get_attribute_pool()
+        expect(#program):toBe(2)
+
+        local fn_attrs = attrs:get(program[1].id)
+        expect(#fn_attrs):toBe(2)
+        expect(fn_attrs[1].name):toBe("inline")
+        expect(#fn_attrs[1].args):toBe(0)
+        expect(fn_attrs[2].name):toBe("deprecated")
+        expect(Ast.attr.first_string_arg(fn_attrs[2])):toBe("use fast_add")
+
+        local local_attrs = attrs:get(program[2].id)
+        expect(#local_attrs):toBe(4)
+        expect(local_attrs[1].name):toBe("pure")
+        expect(local_attrs[2].name):toBe("allow")
+        expect(Ast.attr.has_ident_arg(local_attrs[2], "unused")):toBe(true)
+        expect(local_attrs[3].name):toBe("tag")
+        expect_tree(local_attrs[3].args, {
+            AttributeArg.Named("priority", Literal.Int(1)),
+            AttributeArg.Named("enabled", Literal.Bool(true)),
+        })
+        expect(local_attrs[4].name):toBe("lint.allow")
+        expect(Ast.attr.to_string(fn_attrs[2])):toBe("@deprecated(\"use fast_add\")")
+    end)
+
+    it("rejects a dangling attribute without a statement", function()
+        parse_err("@inline")
+        parse_err("function f()\n  @inline\nend")
+    end)
+
+    it("reports multiple errors and recovers", function()
+        local source = [[
+local = 1
+local ok = 10
+if ok > 5
+    local inner = ok
+end
+function good(x)
+    local = 2
+    return x + 1
+end
+local after = good(ok)
+end
+]]
+        local stmts, _spans, _attrs, errors = Parser.new(source):parse_program_with_recovery()
+        -- (1) `local = 1`, (2) missing `then` on `if ok > 5`, (3) `local = 2`
+        -- inside `good`, (4) the stray top-level `end`.
+        expect(#errors >= 4):toBe(true)
+        local names = {}
+        for _, stmt in ipairs(stmts) do
+            if stmt.__variant == "Local" then
+                table.insert(names, stmt.name)
+            elseif stmt.__variant == "Function" and stmt.name != nil then
+                table.insert(names, stmt.name)
+            end
+        end
+        expect(table.concat(names, ",")):toBe("ok,good,after")
+    end)
+end)
+
+describe("parser constructs", function()
+    it("lowers enums to tagged tables and constructors", function()
+        local program = parse("enum Shape\n  Circle(r),\n  Empty\nend")
+        local decl = program[1]
+        expect(decl.__variant):toBe("Local")
+        expect(decl.name):toBe("Shape")
+        expect(decl.is_const):toBe(true)
+        local entries = decl.initializer.entries
+        expect(entries[1].key):toBe("Circle")
+        expect(entries[1].value.__variant):toBe("Function")
+        expect(entries[2].key):toBe("Empty")
+        expect(entries[2].value.__variant):toBe("Table")
+    end)
+
+    it("lowers match to an if chain", function()
+        local program = parse("match x\ncase 1:\n  print(1)\ncase Shape.Circle(r) if r > 1:\n  print(r)\ndefault:\n  print(0)\nend")
+        local outer = program[1]
+        expect(outer.__variant):toBe("If")
+        local body = outer.data.then_branch
+        expect(body[1].__variant):toBe("Local")
+        expect(body[1].name:startswith("__match_val_")):toBe(true)
+        local chain = body[2]
+        expect(chain.__variant):toBe("If")
+        expect(#chain.data.else_if_branches):toBe(1)
+        expect(chain.data.else_branch != nil):toBe(true)
+        -- The guard reads the bound field, not the name `r`.
+        local guard = chain.data.else_if_branches[1].condition.right
+        expect(guard.left.__variant):toBe("Index")
+    end)
+
+    it("declares the pattern names a function in a guard uses", function()
+        local function guard_body(fn: string)
+            local program = parse(`match x\ncase Shape.Circle(r) if f({fn}):\n  print(1)\nend`)
+            local chain = program[1].data.then_branch[2]
+            return chain.data.condition.right.args[1].body
+        end
+        for _, fn in ipairs({
+            "function() return r end",
+            "function() r = 1 end",
+            "function() r++ end",
+            "function() a, r = 1, 2 end",
+            "function() while true do g(function() return { [r] = 1 } end) end end",
+        }) do
+            local body = guard_body(fn)
+            expect(#body):toBe(2)
+            expect(body[1].name):toBe("r")
+            expect(body[1].initializer.__variant):toBe("Index")
+        end
+        expect(#guard_body("function(r) return r end")):toBe(1)
+        expect(#guard_body("function() return s.r end")):toBe(1)
+    end)
+
+    it("keeps match, enum and type as ordinary names", function()
+        local program = parse("local match = 1\nmatch = 2\nenum.x = 1\ntype(x)\nexport = 1")
+        expect(program[2].__variant):toBe("Assign")
+        expect(program[3].__variant):toBe("Assign")
+        expect(program[4].__variant):toBe("Expr")
+        expect(program[5].__variant):toBe("Assign")
+    end)
+
+    it("parses type aliases and lists exported ones", function()
+        local source = "type Local = number\nexport type Options = { name: string? }\nexport type Id = number | string\nreturn 1"
+        local program = parse(source)
+        local exported = Ast.decl.exported_types(program)
+        expect(#exported):toBe(2)
+        expect(exported[1].name):toBe("Options")
+        expect(exported[2].name):toBe("Id")
+        expect(exported[1].ty):toBe("{ name: string? }")
+        expect(exported[2].ty):toBe("number | string")
+        -- The span covers just the name, on the line it is written.
+        expect(exported[1].span.start.line):toBe(2)
+        expect(exported[1].span["end"].line):toBe(2)
+        expect(exported[1].span["end"].column - exported[1].span.start.column):toBe(#"Options")
+        expect(exported[2].span.start.line):toBe(3)
+    end)
+
+    it("rejects nested exports and generic aliases", function()
+        expect(contains(parse_err("do\n  export type X = number\nend"), "only allowed at the top level")):toBe(true)
+        expect(contains(parse_err("type Box<T> = T"), "generic type aliases are not supported")):toBe(true)
+    end)
+
+    it("parses interpolated strings into parts", function()
+        local program = parse("local s = `a{x + 1}b`")
+        local parts = program[1].initializer.parts
+        expect(#parts):toBe(3)
+        expect(parts[1].value):toBe("a")
+        expect(parts[2].expr.__variant):toBe("Binary")
+        expect(parts[3].value):toBe("b")
+        expect(contains(parse_err("local s = `a{}b`"), "empty expression")):toBe(true)
+        expect(contains(parse_err("local s = `{x y}`"), "exactly one expression")):toBe(true)
+    end)
+
+    it("parses number literals exactly", function()
+        local program = parse("local a = 0xff_ff\nlocal b = 123456789012345678901234567890\nlocal c = 1e3")
+        expect(program[1].initializer.value.value):toBe(65535)
+        expect(program[2].initializer.value.value):toBe(123456789012345678901234567890)
+        expect(program[3].initializer.value.__variant):toBe("Float")
+        expect(contains(parse_err("local a = 0x1.8p3"), "invalid number literal")):toBe(true)
+    end)
+
+    it("binds operators by precedence", function()
+        local program = parse("x = a ?? b * c or d")
+        local value = program[1].value
+        expect(value.op == BinOp.Or):toBe(true)
+        expect(value.left.op == BinOp.Coalesce):toBe(true)
+        expect(value.left.right.op == BinOp.Mul):toBe(true)
+        local unary = parse("x = not a == b")[1].value
+        expect(unary.op == BinOp.Eq):toBe(true)
+        expect(unary.left.op == UnOp.Not):toBe(true)
+    end)
+
+    it("cuts parenthesized calls to one value", function()
+        local program = parse("local x = (f())\nlocal y = ((1))")
+        expect(program[1].initializer.__variant):toBe("Paren")
+        expect(program[2].initializer.__variant):toBe("Literal")
+    end)
+
+    it("rejects invalid assignment targets", function()
+        expect(contains(parse_err("f() = 1"), "invalid assignment target")):toBe(true)
+    end)
+end)
+
+describe("action helper", function()
+    it("orders binding powers and precedence", function()
+        local add_l, add_r = ActionHelper.infix_binding_power("+")
+        local mul_l, mul_r = ActionHelper.infix_binding_power("*")
+        expect(mul_l > add_l):toBe(true)
+        expect(mul_r > add_r):toBe(true)
+
+        expect(ActionHelper.binary_precedence("+")):toBe(10)
+        expect(ActionHelper.binary_precedence("*")):toBe(11)
+        expect(ActionHelper.binary_precedence("or")):toBe(1)
+
+        local coalesce = ActionHelper.binary_precedence("??")
+        expect(coalesce > ActionHelper.binary_precedence("and")):toBe(true)
+        expect(coalesce < ActionHelper.binary_precedence("==")):toBe(true)
+    end)
+
+    it("maps compound and unary operators", function()
+        expect(ActionHelper.compound_assign_binop("+=") == BinOp.Add):toBe(true)
+        expect(ActionHelper.compound_assign_binop("..=") == BinOp.Concat):toBe(true)
+        expect(ActionHelper.compound_assign_binop("//=") == BinOp.IDiv):toBe(true)
+
+        expect(ActionHelper.parse_unary_op("-") == UnOp.Neg):toBe(true)
+        expect(ActionHelper.parse_unary_op("not") == UnOp.Not):toBe(true)
+        expect(ActionHelper.parse_unary_op("#") == UnOp.Len):toBe(true)
+        expect(ActionHelper.parse_unary_op("~") == UnOp.BitNot):toBe(true)
+    end)
+
+    it("matches delimiters and finds sync tokens", function()
+        expect(ActionHelper.is_matching_delimiter("(", ")")):toBe(true)
+        expect(ActionHelper.is_matching_delimiter("[", "]")):toBe(true)
+        expect(ActionHelper.is_matching_delimiter("{", "}")):toBe(true)
+        expect(ActionHelper.is_matching_delimiter("(", "]")):toBe(false)
+
+        expect(ActionHelper.is_statement_sync_token({ kind = "keyword", value = "local", line = 1, col = 1 })):toBe(true)
+        expect(ActionHelper.is_statement_sync_token({ kind = "name", value = "foo", line = 1, col = 1 })):toBe(false)
+    end)
+end)
+
+describe("readline", function()
+    local ChunkStatus = ReadLine.ChunkStatus
+
+    it("tells complete chunks from empty ones", function()
+        local engine = ReadLine.new()
+        expect(engine:prompt()):toBe("> ")
+        expect(engine:feed_line("") == ChunkStatus.Empty):toBe(true)
+        expect(engine:feed_line("   \n") == ChunkStatus.Empty):toBe(true)
+        expect(engine:feed_line("local x = 10\n") == ChunkStatus.Complete):toBe(true)
+        expect(engine:take_chunk()):toBe("local x = 10\n")
+    end)
+
+    it("waits for multi-line blocks", function()
+        local engine = ReadLine.new()
+        expect(engine:feed_line("function calculate(a, b)\n").__variant):toBe("Incomplete")
+        expect(engine:is_continuation()):toBe(true)
+        expect(engine:prompt()):toBe(">> ")
+        expect(engine:feed_line("    return a + b\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("end\n") == ChunkStatus.Complete):toBe(true)
+        expect(engine:take_chunk()):toBe("function calculate(a, b)\n    return a + b\nend\n")
+    end)
+
+    it("waits for unclosed delimiters", function()
+        local engine = ReadLine.new()
+        expect(engine:feed_line("local list = [1, 2, \n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("3]\n") == ChunkStatus.Complete):toBe(true)
+    end)
+
+    it("waits for brace blocks", function()
+        local engine = ReadLine.new()
+        expect(engine:feed_line("local function add(a, b) {\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("    if a > b { return a }\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("}\n") == ChunkStatus.Complete):toBe(true)
+
+        for _, lines in ipairs({
+            { "do {\n", "}\n" },
+            { "while x {\n", "}\n" },
+            { "repeat {\n", "} until x\n" },
+            { "local f = function(): number { return 1 }\n" },
+            { "function f() local t = {} end\n" },
+            { "if x == \"a\" {\n", "} else {\n", "}\n" },
+        }) do
+            local e = ReadLine.new()
+            local status = nil
+            for _, line in ipairs(lines) do
+                status = e:feed_line(line)
+            end
+            expect(status == ChunkStatus.Complete):toBe(true)
+        end
+    end)
+
+    it("handles elseif, members named like keywords and x--", function()
+        local engine = ReadLine.new()
+        expect(engine:feed_line("if a then\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("elseif b then\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("end\n") == ChunkStatus.Complete):toBe(true)
+        engine:take_chunk()
+        expect(engine:feed_line("local v = t.then\n") == ChunkStatus.Complete):toBe(true)
+        engine:take_chunk()
+        expect(engine:feed_line("x--; if y then\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("end\n") == ChunkStatus.Complete):toBe(true)
+    end)
+
+    it("keeps a history", function()
+        local engine = ReadLine.new()
+        engine:feed_line("print(1)\n")
+        engine:take_chunk()
+        engine:feed_line("print(2)\n")
+        engine:take_chunk()
+        local history = engine:get_history()
+        expect(history:len()):toBe(2)
+        expect(history:get_entries()[1]):toBe("print(1)")
+        expect(history:get_entries()[2]):toBe("print(2)")
+    end)
+end)
+
+describe("type expressions", function()
+    local parse_type = Ast.ty.parse
+    local function named(name: string)
+        return TypeExpr.Named(name)
+    end
+
+    it("parses a nested record with a function", function()
+        expect_tree(parse_type("{f: (int, int) -> int}"), TypeExpr.Record({
+            { name = "f", ty = TypeExpr.Function({ named("int"), named("int") }, named("int")) },
+        }))
+    end)
+
+    it("parses a complex nested record", function()
+        expect_tree(parse_type("{ name: string, age: int, scores: [int], transform: (int, string) -> bool }"), TypeExpr.Record({
+            { name = "name", ty = named("string") },
+            { name = "age", ty = named("int") },
+            { name = "scores", ty = TypeExpr.Array(named("int")) },
+            { name = "transform", ty = TypeExpr.Function({ named("int"), named("string") }, named("bool")) },
+        }))
+    end)
+
+    it("parses a nested table map", function()
+        expect_tree(parse_type("{ [string]: [int | string] }"),
+            TypeExpr.Table(named("string"), TypeExpr.Array(TypeExpr.Union({ named("int"), named("string") }))))
+    end)
+
+    it("parses function arrow variants", function()
+        expect_tree(parse_type("(int, int) -> int"), TypeExpr.Function({ named("int"), named("int") }, named("int")))
+        expect_tree(parse_type("int -> string"), TypeExpr.Function({ named("int") }, named("string")))
+        expect_tree(parse_type("() -> void"), TypeExpr.Function({}, TypeExpr.Never))
+        expect_tree(parse_type("((int) -> string) -> bool"),
+            TypeExpr.Function({ TypeExpr.Function({ named("int") }, named("string")) }, named("bool")))
+        expect_tree(parse_type("(x: int, y: string) -> bool"),
+            TypeExpr.Function({ named("int"), named("string") }, named("bool")))
+    end)
+
+    it("parses unions and optionals", function()
+        expect_tree(parse_type("int | string | nil"), TypeExpr.Union({ named("int"), named("string"), TypeExpr.Nil }))
+        expect_tree(parse_type("int?"), TypeExpr.Optional(named("int")))
+        expect_tree(parse_type("(int | string)?"), TypeExpr.Optional(TypeExpr.Union({ named("int"), named("string") })))
+    end)
+
+    it("parses tuples and arrays", function()
+        expect_tree(parse_type("[int]"), TypeExpr.Array(named("int")))
+        expect_tree(parse_type("{string}"), TypeExpr.Array(named("string")))
+        expect_tree(parse_type("(int, string, bool)"), TypeExpr.Tuple({ named("int"), named("string"), named("bool") }))
+    end)
+
+    it("parses primitives and wildcards", function()
+        expect(parse_type("any") == TypeExpr.Any):toBe(true)
+        expect(parse_type("...") == TypeExpr.Any):toBe(true)
+        expect(parse_type("...T") == TypeExpr.Any):toBe(true)
+        expect(parse_type("nil") == TypeExpr.Nil):toBe(true)
+        expect(parse_type("never") == TypeExpr.Never):toBe(true)
+        expect(parse_type("void") == TypeExpr.Never):toBe(true)
+        expect(parse_type("") == TypeExpr.Any):toBe(true)
+        expect(parse_type("   ") == TypeExpr.Any):toBe(true)
+    end)
+
+    it("bounds deep nesting", function()
+        parse_type(string.rep("(", 200) .. "int" .. string.rep(")", 200))
+        parse_type(string.rep("[", 200) .. "int" .. string.rep("]", 200))
+        parse_type(string.rep("int -> ", 200) .. "int")
+        parse_type("int" .. string.rep("?", 500))
+    end)
+
+    it("prints types back", function()
+        expect(Ast.ty.to_string(parse_type("{f: (int, int) -> int}"))):toBe("{f: (int, int) -> int}")
+        expect(Ast.ty.to_string(parse_type("{ [string]: int? }"))):toBe("{[string]: int?}")
+    end)
+end)

@@ -35,6 +35,10 @@ pub(crate) const NATIVES: &[NativeDef] = &[
         func: builtin_write,
     },
     NativeDef {
+        name: "__fs_write_buffer",
+        func: builtin_write_buffer,
+    },
+    NativeDef {
         name: "__fs_exists",
         func: builtin_exists,
     },
@@ -183,23 +187,57 @@ fn builtin_read_buffer(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String
     crate::vm::libs::background::run(vm, read, crate::vm::libs::buffer::new_buffer)
 }
 
+fn write_bytes(path: &str, bytes: &[u8], append: bool) -> Result<(), String> {
+    let result = if append {
+        OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(bytes))
+    } else {
+        fs::write(path, bytes)
+    };
+    result.map_err(|err| io_error("write", path, err))
+}
+
 fn builtin_write(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let path = str_arg(args, 0, "path")?;
     let text = str_arg(args, 1, "text")?;
     let append = bool_arg(args, 2, "append")?;
     vm.permissions.check_write(path)?;
     crate::app::check_writable(path)?;
-    let result = if append {
-        OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(path)
-            .and_then(|mut file| file.write_all(text.as_bytes()))
-    } else {
-        fs::write(path, text)
-    };
-    result.map_err(|err| io_error("write", path, err))?;
+    write_bytes(path, text.as_bytes(), append)?;
     Ok(vec![Value::NIL])
+}
+
+/// `__fs_write_buffer(path, data, append?)`: writes raw buffer bytes to `path`
+/// without UTF-8 validation. Buffers of `BACKGROUND_READ` bytes or more are
+/// written on a worker thread when called inside a task.
+fn builtin_write_buffer(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+    let path = str_arg(args, 0, "path")?.to_string();
+    let buf = match args.get(1) {
+        Some(v) if v.is_buffer() => v.as_buffer().unwrap(),
+        None => return Err("data must be provided".to_string()),
+        Some(v) if v.is_nil() => return Err("data must be provided".to_string()),
+        Some(other) => {
+            return Err(format!("data must be a buffer, got {}", other.type_name()));
+        }
+    };
+    let append = bool_arg(args, 2, "append")?;
+    vm.permissions.check_write(&path)?;
+    crate::app::check_writable(&path)?;
+    let large = (buf.borrow().data.len() as u64) >= BACKGROUND_READ;
+    if !large {
+        let data = buf.borrow();
+        write_bytes(&path, &data.data, append)?;
+        return Ok(vec![Value::NIL]);
+    }
+    let bytes = buf.borrow().data.clone();
+    crate::vm::libs::background::run(
+        vm,
+        move || write_bytes(&path, &bytes, append),
+        |_vm, ()| Ok(vec![Value::NIL]),
+    )
 }
 
 fn builtin_exists(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {

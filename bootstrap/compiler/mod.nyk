@@ -1,0 +1,98 @@
+-- Source to bytecode, ported from `compile_program` in
+-- `src/compiler/mod.rs` with `Options::RUN`: parse, check the tree, fold
+-- constants, lower through HIR, THIR and MIR to IR, inline, optimize,
+-- allocate registers and serialize the `Proto`.
+--
+-- The semantic checker is not ported yet, so a program Rust would reject
+-- for a type error still compiles here.
+
+local Parser = require("parser/mod")
+local NormalizeM = require("compiler/normalize")
+local ImportAllM = require("compiler/import_all")
+local FoldM = require("compiler/constant_fold")
+local HirM = require("compiler/hir")
+local ThirM = require("compiler/thir")
+local MirLower = require("compiler/mir/lower")
+local MirOpt = require("compiler/mir/opt")
+local ToIrM = require("compiler/mir/to_ir")
+local InlineM = require("compiler/ir/inline")
+local IrOpt = require("compiler/ir/opt")
+local CodegenM = require("compiler/ir/codegen")
+local ProtoM = require("compiler/proto")
+
+local CompilerM = {}
+
+local function render_errors(chunk: string, errors: {any}): string
+    local lines = {}
+    for _, err in ipairs(errors) do
+        table.insert(lines, `{chunk}:{err.line}:{err.col}: {err.message}`)
+    end
+    return table.concat(lines, "\n")
+end
+
+-- Parses `source` into statements and their start lines, or returns nil
+-- and the rendered syntax errors.
+function CompilerM.parse(source: string, chunk: string)
+    local ok, stmts, spans, _attrs, errors = pcall(function()
+        return Parser.new(source):parse_program_with_recovery()
+    end)
+    if not ok then
+        return nil, `{chunk}:1:1: {tostring(stmts)}`
+    end
+    if #errors == 0 then
+        local err = NormalizeM.check_sanity(stmts)
+        if err != nil then
+            return nil, `{chunk}:1:1: {err}`
+        end
+        stmts = NormalizeM.normalize(stmts)
+        if ImportAllM.has_import_all(source) then
+            local program = Parser.new(ImportAllM.imports(stmts)):parse_program()
+            for _, stmt in ipairs(stmts) do
+                table.insert(program, stmt)
+            end
+            stmts = program
+        end
+    end
+    if #errors > 0 then
+        return nil, render_errors(chunk, errors)
+    end
+    return stmts, spans:start_lines()
+end
+
+-- Compiles parsed statements to a `Proto` at "O0" or "O1".
+function CompilerM.lower(stmts: {any}, lines, opt_level: string)
+    if opt_level == "O1" then
+        stmts = FoldM.fold_program(stmts)
+    end
+    local hir = HirM.lower_ast(stmts, lines, opt_level)
+    local thir = ThirM.lower_hir_to_thir(hir)
+    local mir = MirLower.lower_thir_to_mir(thir, false)
+    MirOpt.optimize_mir(mir, opt_level)
+    local ir = ToIrM.mir_to_ir(mir)
+    if opt_level == "O1" then
+        InlineM.inline_functions(ir)
+    end
+    IrOpt.optimize_function(ir.main, opt_level)
+    return CodegenM.ir_to_bytecode(ir)
+end
+
+-- Compiles `source` to a `Proto` whose source is `chunk`, or returns nil
+-- and an error message.
+function CompilerM.compile_program(source: string, chunk: string, opt_level: string)
+    local stmts, lines = CompilerM.parse(source, chunk)
+    if stmts == nil then return nil, lines end
+    local proto, err = CompilerM.lower(stmts, lines, opt_level)
+    if proto == nil then return nil, err end
+    ProtoM.set_source(proto, chunk)
+    return proto
+end
+
+-- Compiles `source` to serialized bytecode in a buffer, or returns nil and
+-- an error message.
+function CompilerM.compile_to_bytecode(source: string, chunk: string, opt_level: string)
+    local proto, err = CompilerM.compile_program(source, chunk, opt_level)
+    if proto == nil then return nil, err end
+    return ProtoM.serialize(proto)
+end
+
+return CompilerM

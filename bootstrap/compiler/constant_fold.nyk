@@ -1,0 +1,719 @@
+-- Constant folding on the syntax tree, ported from
+-- `src/compiler/constant_fold.rs` and `src/compiler/builtins_folding.rs`.
+--
+-- A folded value is a `Literal` (Rust's `FoldVal` has the same five cases).
+-- The set of shadowed names is a chain of scopes: Rust clones a `HashSet`
+-- for each nested block, and a scope that only looks through to its parent
+-- does the same as long as the parent does not change while the child is in
+-- use, which the order of the folds below makes sure of.
+
+local Ast = require("ast/mod")
+local IntM = require("compiler/int")
+
+local Expr, Stmt, Literal = Ast.Expr, Ast.Stmt, Ast.Literal
+local AssignTarget, InterpPart = Ast.AssignTarget, Ast.InterpPart
+local StmtM = Ast.stmt
+local next_id = Ast.node_id.next
+local format_float = Ast.literal.format_float
+
+local bits = IntM.bits
+local MAX_INT_BITS = IntM.MAX_INT_BITS
+
+-- Shadowed names -------------------------------------------------------------
+
+local function scope(parent)
+    return { parent = parent, names = {} }
+end
+
+local function shadows(s, name: string): boolean
+    while s != nil do
+        if s.names[name] then return true end
+        s = s.parent
+    end
+    return false
+end
+
+local function shadow(s, name: string)
+    s.names[name] = true
+end
+
+-- Folded values --------------------------------------------------------------
+
+local function lit_expr(lit)
+    return Expr.Literal(lit, next_id())
+end
+
+local function from_expr(expr)
+    if expr.__variant == "Literal" then return expr.value end
+    return nil
+end
+
+local function is_truthy(v): boolean
+    local k = v.__variant
+    if k == "Nil" then return false end
+    if k == "Bool" then return v.value end
+    return true
+end
+
+local function int_val(n: int)
+    return Literal.Int(n)
+end
+
+local function float_val(f: float)
+    return Literal.Float(f)
+end
+
+local function bool_val(b: boolean)
+    return Literal.Bool(b)
+end
+
+local function str_val(s: string)
+    return Literal.String(s)
+end
+
+-- `FoldVal == FoldVal`: integers and floats compare exactly, as the VM's
+-- own `==` does.
+local function fold_eq(a, b): boolean
+    local ka, kb = a.__variant, b.__variant
+    if ka == "Nil" and kb == "Nil" then return true end
+    if ka == "Bool" and kb == "Bool" then return a.value == b.value end
+    local num_a = ka == "Int" or ka == "Float"
+    local num_b = kb == "Int" or kb == "Float"
+    if num_a and num_b then return a.value == b.value end
+    if ka == "String" and kb == "String" then return a.value == b.value end
+    return false
+end
+
+local function to_f64(v): float?
+    if v.__variant == "Float" then return v.value end
+    if v.__variant == "Int" then return IntM.to_f64(v.value) end
+    return nil
+end
+
+local function to_bigint(v): int?
+    if v.__variant == "Int" then return v.value end
+    if v.__variant == "Float" then return IntM.from_f64_trunc(v.value) end
+    return nil
+end
+
+-- Folding operators -----------------------------------------------------------
+
+local function fold_unary_op(op, v)
+    local o = op.__variant
+    local k = v.__variant
+    if o == "Neg" then
+        if k == "Int" then return int_val(-v.value) end
+        if k == "Float" then return float_val(-v.value) end
+        return nil
+    elseif o == "Not" then
+        return bool_val(not is_truthy(v))
+    elseif o == "Len" then
+        if k == "String" then return int_val(#v.value) end
+        return nil
+    end
+    -- BitNot
+    if k == "Int" then return int_val(~v.value) end
+    if k == "Float" then
+        local bi = IntM.from_f64_trunc(v.value)
+        if bi == nil then return nil end
+        return int_val(~bi)
+    end
+    return nil
+end
+
+-- Whether folding `a op b` stays within the runtime's integer size limit.
+local function int_fold_fits(op: string, a: int, b: int): boolean
+    local n
+    if op == "Add" or op == "Sub" then
+        n = math.max(bits(a), bits(b)) + 1
+    elseif op == "Mul" then
+        n = bits(a) + bits(b)
+    elseif op == "Pow" then
+        local exp = IntM.to_u64(b)
+        if exp == nil then return true end
+        n = IntM.pow_result_bits(a, exp)
+    elseif op == "Shl" or op == "Shr" then
+        local widens = (op == "Shl") == (b >= 0)
+        if not widens or a == 0 then
+            return true
+        end
+        local mag = b < 0 and -b or b
+        n = bits(a) + (IntM.to_u64(mag) ?? IntM.U64_MAX)
+    else
+        return true
+    end
+    return n <= MAX_INT_BITS
+end
+
+local function number_string(v): string?
+    local k = v.__variant
+    if k == "String" then return v.value end
+    if k == "Int" then return tostring(v.value) end
+    if k == "Float" then return format_float(v.value) end
+    return nil
+end
+
+local function float_pair(left, right)
+    local fa = to_f64(left)
+    if fa == nil then return nil end
+    local fb = to_f64(right)
+    if fb == nil then return nil end
+    return fa, fb
+end
+
+local function compare(o: string, left, right)
+    local kl, kr = left.__variant, right.__variant
+    local a, b
+    if (kl == "Int" and kr == "Int") or (kl == "String" and kr == "String") then
+        a, b = left.value, right.value
+    else
+        a, b = float_pair(left, right)
+        if a == nil then return nil end
+    end
+    if o == "Lt" then return bool_val(a < b) end
+    if o == "Le" then return bool_val(a <= b) end
+    if o == "Gt" then return bool_val(a > b) end
+    return bool_val(a >= b)
+end
+
+local MAX_FOLDED_EXPONENT = 4096
+
+local function fold_binary_op(op, left, right)
+    local o = op.__variant
+    local kl, kr = left.__variant, right.__variant
+    local both_int = kl == "Int" and kr == "Int"
+    if both_int and not int_fold_fits(o, left.value, right.value) then
+        return nil
+    end
+    if o == "Add" or o == "Sub" or o == "Mul" then
+        if both_int then
+            local a, b = left.value, right.value
+            if o == "Add" then return int_val(a + b) end
+            if o == "Sub" then return int_val(a - b) end
+            return int_val(a * b)
+        end
+        local fa, fb = float_pair(left, right)
+        if fa == nil then return nil end
+        if o == "Add" then return float_val(fa + fb) end
+        if o == "Sub" then return float_val(fa - fb) end
+        return float_val(fa * fb)
+    elseif o == "Div" then
+        local fa, fb = float_pair(left, right)
+        if fa == nil or fb == 0 then return nil end
+        return float_val(fa / fb)
+    elseif o == "IDiv" or o == "Mod" then
+        if both_int then
+            local a, b = left.value, right.value
+            if b == 0 then return nil end
+            if o == "IDiv" then return int_val(a // b) end
+            return int_val(a % b)
+        end
+        local fa, fb = float_pair(left, right)
+        if fa == nil or fb == 0 then return nil end
+        if o == "IDiv" then return float_val(IntM.ffloor(fa / fb)) end
+        return float_val(fa - IntM.ffloor(fa / fb) * fb)
+    elseif o == "Pow" then
+        if both_int and right.value >= 0 then
+            local exp = IntM.to_u32(right.value)
+            if exp == nil or exp > MAX_FOLDED_EXPONENT then return nil end
+            return int_val(left.value ^ exp)
+        end
+        local fa, fb = float_pair(left, right)
+        if fa == nil then return nil end
+        return float_val(fa ^ fb)
+    elseif o == "BitAnd" or o == "BitOr" or o == "BitXor" then
+        local ia = to_bigint(left)
+        if ia == nil then return nil end
+        local ib = to_bigint(right)
+        if ib == nil then return nil end
+        if o == "BitAnd" then return int_val(ia & ib) end
+        if o == "BitOr" then return int_val(ia | ib) end
+        return int_val(ia ~ ib)
+    elseif o == "Shl" or o == "Shr" then
+        local ia = to_bigint(left)
+        if ia == nil then return nil end
+        local ib = to_bigint(right)
+        if ib == nil then return nil end
+        -- Float operands skipped the check above.
+        if not int_fold_fits(o, ia, ib) then return nil end
+        local left_shift = (o == "Shl") == (ib >= 0)
+        local shift = ib < 0 and -ib or ib
+        if left_shift then return int_val(ia << shift) end
+        return int_val(ia >> shift)
+    elseif o == "LShl" or o == "LShr" then
+        local ia = to_bigint(left)
+        if ia == nil then return nil end
+        local ib = to_bigint(right)
+        if ib == nil then return nil end
+        local word = ia & IntM.U64_MAX
+        local shift = ib < 0 and IntM.U64_MAX or ib
+        if shift >= 64 then return int_val(0) end
+        if o == "LShl" then return int_val((word << shift) & IntM.U64_MAX) end
+        return int_val(word >> shift)
+    elseif o == "Concat" then
+        local sa = number_string(left)
+        if sa == nil then return nil end
+        local sb = number_string(right)
+        if sb == nil then return nil end
+        return str_val(sa .. sb)
+    elseif o == "Eq" then
+        return bool_val(fold_eq(left, right))
+    elseif o == "Ne" then
+        return bool_val(not fold_eq(left, right))
+    elseif o == "Lt" or o == "Le" or o == "Gt" or o == "Ge" then
+        return compare(o, left, right)
+    end
+    -- And, Or, Coalesce
+    return nil
+end
+
+-- Folding calls ----------------------------------------------------------------
+
+-- Library functions with no side effects (`vm::libs::PURE`).
+local PURE = {
+    math = {
+        abs = true, acos = true, asin = true, atan = true, atan2 = true, cbrt = true,
+        ceil = true, clamp = true, cos = true, cosh = true, deg = true, exp = true,
+        floor = true, fmod = true, isfinite = true, isinf = true, isnan = true,
+        ldexp = true, lerp = true, log = true, log10 = true, log2 = true, map = true,
+        max = true, min = true, pow = true, rad = true, round = true, sign = true,
+        sin = true, sinh = true, sqrt = true, tan = true, tanh = true, trunc = true,
+    },
+    string = {
+        count = true, endswith = true, len = true, lower = true, ltrim = true,
+        rep = true, reverse = true, rtrim = true, startswith = true, sub = true,
+        trim = true, upper = true,
+    },
+}
+
+local MODULES = { math = math, string = string }
+
+-- Folded strings longer than this stay calls (`MAX_FOLDED_STRING`).
+local MAX_FOLDED_STRING = 4096
+
+local function plain_value(lit)
+    local k = lit.__variant
+    if k == "Nil" then return nil end
+    return lit.value
+end
+
+local function value_literal(v)
+    local t = typeof(v)
+    if v == nil then return Literal.Nil end
+    if t == "boolean" then return Literal.Bool(v) end
+    if t == "bigint" then return Literal.Int(v) end
+    if t == "float" then return Literal.Float(v) end
+    if t == "string" then return Literal.String(v) end
+    return nil
+end
+
+-- `vm::libs::fold_call`: runs the real native when it is pure, keeping its
+-- result only when it is exactly one plain value. Errors are left for run
+-- time to report.
+local function fold_library_call(module: string, name: string, args: {any})
+    local names = PURE[module]
+    if names == nil or not names[name] then return nil end
+    local values = {}
+    for i, lit in ipairs(args) do
+        values[i] = plain_value(lit)
+    end
+    local results = table.pack(pcall(MODULES[module][name], table.unpack(values, 1, #args)))
+    if not results[1] or results.n != 2 then return nil end
+    local v = results[2]
+    local t = typeof(v)
+    if t == "string" and #v > MAX_FOLDED_STRING then return nil end
+    if v == nil or t == "boolean" or t == "bigint" or t == "float" or t == "string" then
+        return value_literal(v)
+    end
+    return nil
+end
+
+-- `vm::libs::bit::fold_call`, on the low 32 bits of each argument.
+local function fold_bit_call(name: string, args: {int})
+    local words = {}
+    for i, a in ipairs(args) do
+        words[i] = a & IntM.U32_MAX
+    end
+    local res
+    if name == "band" then
+        res = IntM.U32_MAX
+        for _, w in ipairs(words) do res = res & w end
+    elseif name == "bor" then
+        res = 0
+        for _, w in ipairs(words) do res = res | w end
+    elseif name == "bxor" then
+        res = 0
+        for _, w in ipairs(words) do res = res ~ w end
+    elseif name == "bnot" then
+        if words[1] == nil then return nil end
+        res = (~words[1]) & IntM.U32_MAX
+    elseif name == "lshift" then
+        if words[1] == nil or words[2] == nil then return nil end
+        res = (words[1] << (words[2] % 32)) & IntM.U32_MAX
+    elseif name == "rshift" then
+        if words[1] == nil or words[2] == nil then return nil end
+        res = words[1] >> (words[2] % 32)
+    else
+        return nil
+    end
+    return res
+end
+
+local TYPE_NAMES = { Nil = "nil", Bool = "boolean", Int = "number", Float = "number", String = "string" }
+local TYPEOF_NAMES = { Nil = "nil", Bool = "boolean", Int = "bigint", Float = "float", String = "string" }
+
+local function fold_builtin_call(callee, args: {any}, shadowed)
+    local cv = callee.__variant
+    if cv == "Variable" then
+        local name = callee.name
+        if shadows(shadowed, name) then return nil end
+        local arg = args[1]
+        if name == "type" then
+            if arg == nil then return nil end
+            return str_val(TYPE_NAMES[arg.__variant])
+        elseif name == "typeof" then
+            if arg == nil then return nil end
+            return str_val(TYPEOF_NAMES[arg.__variant])
+        elseif name == "tostring" then
+            if arg == nil then return nil end
+            local k = arg.__variant
+            if k == "Nil" then return str_val("nil") end
+            if k == "Bool" then return str_val(tostring(arg.value)) end
+            if k == "Int" then return str_val(tostring(arg.value)) end
+            if k == "Float" then return str_val(format_float(arg.value)) end
+            return str_val(arg.value)
+        end
+        return nil
+    elseif cv == "Member" then
+        local object = callee.object
+        if object.__variant != "Variable" then return nil end
+        local mod_name = object.name
+        if shadows(shadowed, mod_name) then return nil end
+        if mod_name == "bit" or mod_name == "bit32" then
+            -- Folded with the natives' own 32-bit semantics; only integer
+            -- constants, since floats convert differently there.
+            local ints = {}
+            for i, a in ipairs(args) do
+                if a.__variant != "Int" then return nil end
+                ints[i] = a.value
+            end
+            local res = fold_bit_call(callee.field, ints)
+            if res == nil then return nil end
+            return int_val(res)
+        end
+        return fold_library_call(mod_name, callee.field, args)
+    end
+    return nil
+end
+
+-- `BigInt::from_str`: an optional sign and decimal digits.
+local function parse_bigint(s: string)
+    local sign, digits = s:match("^([+-]?)(%d+)$")
+    if digits == nil then return nil end
+    local n = 0
+    for i = 1, #digits do
+        n = n * 10 + (string.byte(digits, i) - 48)
+    end
+    if sign == "-" then n = -n end
+    return n
+end
+
+-- `builtins_folding::fold_builtin_call_scoped`. Its library calls are the
+-- ones `fold_builtin_call` already tried with the same arguments, so only
+-- `int(...)` is new here.
+local function fold_builtin_int(callee, args: {any}, shadowed)
+    if callee.__variant != "Variable" or callee.name != "int" then return nil end
+    if shadows(shadowed, "int") then return nil end
+    local arg = args[1]
+    if arg == nil or arg.__variant != "Literal" then return nil end
+    local lit = arg.value
+    local k = lit.__variant
+    if k == "Int" then return lit_expr(Literal.Int(lit.value)) end
+    if k == "Float" then return lit_expr(Literal.Int(IntM.f64_as_i64(lit.value))) end
+    if k == "String" then
+        local n = parse_bigint(lit.value)
+        if n != nil then return lit_expr(Literal.Int(n)) end
+    end
+    return nil
+end
+
+-- Folding the tree --------------------------------------------------------------
+
+local fold_expr
+local fold_block
+
+local function fold_assign_target(target, shadowed)
+    local v = target.__variant
+    if v == "Variable" then return target end
+    if v == "Member" then
+        return AssignTarget.Member(fold_expr(target.object, shadowed), target.field)
+    end
+    return AssignTarget.Index(fold_expr(target.object, shadowed), fold_expr(target.index, shadowed))
+end
+
+local MULTI = { Call = true, MethodCall = true, Vararg = true }
+
+-- The operand of a folded `and`/`or`/`??` stands in for the whole binary
+-- expression, which yields one value: a call or `...` keeps that truncation
+-- in a `Paren` that takes over the binary node's id.
+local function single_value(expr, id)
+    if MULTI[expr.__variant] then
+        return Expr.Paren(expr, id)
+    end
+    return expr
+end
+
+local function fold_list(exprs: {any}, shadowed): {any}
+    local out = {}
+    for i, e in ipairs(exprs) do
+        out[i] = fold_expr(e, shadowed)
+    end
+    return out
+end
+
+local function function_scope(params: {any}, shadowed)
+    local child = scope(shadowed)
+    for _, p in ipairs(params) do
+        shadow(child, p.name)
+    end
+    return child
+end
+
+fold_expr = function(expr, shadowed)
+    local v = expr.__variant
+    if v == "Literal" or v == "Variable" or v == "Vararg" then
+        return expr
+    elseif v == "Paren" then
+        local inner = fold_expr(expr.expr, shadowed)
+        -- A call folded to a constant is already one value.
+        if MULTI[inner.__variant] then
+            return Expr.Paren(inner, expr.id)
+        end
+        return inner
+    elseif v == "Interp" then
+        local parts = {}
+        local all_literals = true
+        for i, p in ipairs(expr.parts) do
+            if p.__variant == "Literal" then
+                parts[i] = p
+            else
+                parts[i] = InterpPart.Expr(fold_expr(p.expr, shadowed))
+                all_literals = false
+            end
+        end
+        if all_literals then
+            local combined = {}
+            for i, p in ipairs(parts) do
+                combined[i] = p.value
+            end
+            return lit_expr(Literal.String(table.concat(combined)))
+        end
+        return Expr.Interp(parts, expr.id)
+    elseif v == "Unary" then
+        local inner = fold_expr(expr.expr, shadowed)
+        local c = from_expr(inner)
+        if c != nil then
+            local res = fold_unary_op(expr.op, c)
+            if res != nil then return lit_expr(res) end
+        end
+        return Expr.Unary(expr.op, inner, expr.id)
+    elseif v == "Binary" then
+        local op = expr.op
+        local left = fold_expr(expr.left, shadowed)
+        local o = op.__variant
+        if o == "And" or o == "Or" or o == "Coalesce" then
+            local c = from_expr(left)
+            if c != nil then
+                local keep_left
+                if o == "And" then
+                    keep_left = not is_truthy(c)
+                elseif o == "Or" then
+                    keep_left = is_truthy(c)
+                else
+                    keep_left = c.__variant != "Nil"
+                end
+                if keep_left then return left end
+                return single_value(fold_expr(expr.right, shadowed), expr.id)
+            end
+        end
+        local right = fold_expr(expr.right, shadowed)
+        local cl, cr = from_expr(left), from_expr(right)
+        if cl != nil and cr != nil then
+            local res = fold_binary_op(op, cl, cr)
+            if res != nil then return lit_expr(res) end
+        end
+        return Expr.Binary(left, op, right, expr.id)
+    elseif v == "Member" then
+        return Expr.Member(fold_expr(expr.object, shadowed), expr.field, expr.id)
+    elseif v == "Index" then
+        return Expr.Index(fold_expr(expr.object, shadowed), fold_expr(expr.index, shadowed), expr.id)
+    elseif v == "Call" then
+        local callee = fold_expr(expr.callee, shadowed)
+        local args = fold_list(expr.args, shadowed)
+        local consts = {}
+        local all_const = true
+        for i, a in ipairs(args) do
+            local c = from_expr(a)
+            if c == nil then
+                all_const = false
+                break
+            end
+            consts[i] = c
+        end
+        if all_const then
+            local res = fold_builtin_call(callee, consts, shadowed)
+            if res != nil then return lit_expr(res) end
+        end
+        local folded = fold_builtin_int(callee, args, shadowed)
+        if folded != nil then return folded end
+        return Expr.Call(callee, args, expr.id)
+    elseif v == "Function" then
+        local child = function_scope(expr.params, shadowed)
+        return Expr.Function(expr.params, fold_block(expr.body, child), expr.id)
+    elseif v == "MethodCall" then
+        return Expr.MethodCall(
+            fold_expr(expr.object, shadowed),
+            expr.method,
+            fold_list(expr.args, shadowed),
+            expr.id
+        )
+    end
+    -- Table
+    local entries = {}
+    for i, e in ipairs(expr.entries) do
+        local computed = nil
+        if e.computed != nil then computed = fold_expr(e.computed, shadowed) end
+        entries[i] = { key = e.key, computed = computed, value = fold_expr(e.value, shadowed) }
+    end
+    return Expr.Table(entries, expr.id)
+end
+
+local function fold_stmt(stmt, shadowed)
+    local v = stmt.__variant
+    if v == "Local" then
+        local init = nil
+        if stmt.initializer != nil then init = fold_expr(stmt.initializer, shadowed) end
+        shadow(shadowed, stmt.name)
+        return Stmt.Local(stmt.name, stmt.is_const, stmt.is_global, stmt.type_name, init, stmt.id)
+    elseif v == "LocalMany" then
+        local inits = fold_list(stmt.initializers, shadowed)
+        for _, n in ipairs(stmt.names) do
+            shadow(shadowed, n)
+        end
+        return Stmt.LocalMany(stmt.names, stmt.is_const, stmt.is_global, inits, stmt.id)
+    elseif v == "Assign" then
+        return Stmt.Assign(
+            fold_assign_target(stmt.target, shadowed),
+            fold_expr(stmt.value, shadowed),
+            stmt.is_const,
+            stmt.id
+        )
+    elseif v == "Increment" then
+        return Stmt.Increment(fold_assign_target(stmt.target, shadowed), stmt.amount, stmt.id)
+    elseif v == "Function" then
+        -- The body sees the scope from before the name is declared.
+        local child = function_scope(stmt.params, shadowed)
+        local body = fold_block(stmt.body, child)
+        if stmt.name != nil then shadow(shadowed, stmt.name) end
+        return Stmt.Function(
+            stmt.name,
+            stmt.is_const,
+            stmt.is_global,
+            stmt.params,
+            stmt.return_type,
+            body,
+            stmt.id
+        )
+    elseif v == "If" then
+        local data = stmt.data
+        local cond = fold_expr(data.condition, shadowed)
+        local c = from_expr(cond)
+        if c != nil and is_truthy(c) then
+            -- A constant true condition drops the other branches.
+            local then_b = fold_block(data.then_branch, scope(shadowed))
+            return StmtM.if_stmt(cond, then_b, {}, nil, stmt.id)
+        end
+        local then_b = fold_block(data.then_branch, scope(shadowed))
+        local else_ifs = {}
+        for i, branch in ipairs(data.else_if_branches) do
+            local bc = fold_expr(branch.condition, shadowed)
+            else_ifs[i] = { condition = bc, body = fold_block(branch.body, scope(shadowed)) }
+        end
+        local else_b = nil
+        if data.else_branch != nil then
+            else_b = fold_block(data.else_branch, scope(shadowed))
+        end
+        return StmtM.if_stmt(cond, then_b, else_ifs, else_b, stmt.id)
+    elseif v == "While" then
+        local cond = fold_expr(stmt.condition, shadowed)
+        local c = from_expr(cond)
+        if c != nil and (c.__variant == "Nil" or (c.__variant == "Bool" and not c.value)) then
+            -- `while false` never runs.
+            return nil
+        end
+        return Stmt.While(cond, fold_block(stmt.body, scope(shadowed)), stmt.id)
+    elseif v == "NumericFor" then
+        local data = stmt.data
+        local start = fold_expr(data.start, shadowed)
+        local finish = fold_expr(data["end"], shadowed)
+        local step = nil
+        if data.step != nil then step = fold_expr(data.step, shadowed) end
+        local body_scope = scope(shadowed)
+        shadow(body_scope, data.var)
+        return StmtM.numeric_for(data.var, start, finish, step, fold_block(data.body, body_scope), stmt.id)
+    elseif v == "For" then
+        local source = fold_expr(stmt.source, shadowed)
+        local body_scope = scope(shadowed)
+        for _, name in ipairs(stmt.vars) do
+            shadow(body_scope, name)
+        end
+        return Stmt.For(stmt.vars, source, fold_block(stmt.body, body_scope), stmt.id)
+    elseif v == "Repeat" then
+        local body_scope = scope(shadowed)
+        local body = fold_block(stmt.body, body_scope)
+        local cond = fold_expr(stmt.condition, body_scope)
+        return Stmt.Repeat(body, cond, stmt.id)
+    elseif v == "Return" then
+        return Stmt.Return(fold_list(stmt.values, shadowed), stmt.id)
+    elseif v == "Expr" then
+        return Stmt.Expr(fold_expr(stmt.expr, shadowed), stmt.id)
+    elseif v == "AssignMany" then
+        local targets = {}
+        for i, t in ipairs(stmt.targets) do
+            targets[i] = fold_assign_target(t, shadowed)
+        end
+        return Stmt.AssignMany(targets, fold_list(stmt.values, shadowed), stmt.id)
+    end
+    -- Break, Continue, Goto, Label, TypeAlias
+    return stmt
+end
+
+fold_block = function(stmts: {any}, shadowed): {any}
+    local out = {}
+    for _, stmt in ipairs(stmts) do
+        local s = fold_stmt(stmt, shadowed)
+        if s != nil then table.insert(out, s) end
+    end
+    return out
+end
+
+local FoldM = {}
+
+-- Folds a whole program, repeating until nothing changes (at most 16
+-- rounds, as Rust does).
+function FoldM.fold_program(stmts: {any}): {any}
+    for _ = 1, 16 do
+        local folded = fold_block(stmts, scope(nil))
+        if Ast.equal(folded, stmts) then
+            return folded
+        end
+        stmts = folded
+    end
+    return stmts
+end
+
+FoldM.fold_expr = function(expr)
+    return fold_expr(expr, scope(nil))
+end
+
+return FoldM

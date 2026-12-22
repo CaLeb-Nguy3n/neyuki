@@ -1,0 +1,167 @@
+-- The tokenizer.
+--
+-- Errors follow one convention: a function that can fail returns `nil`
+-- followed by the message instead of raising an error, like Rust's `Result`.
+
+local Comments = require("parser/tokenizer/comments")
+local Numbers = require("parser/tokenizer/numbers")
+local Scanner = require("parser/tokenizer/scanner")
+local Strings = require("parser/tokenizer/strings")
+local Words = require("parser/tokenizer/words")
+
+-- `Token` lives here rather than in `lexer.nyk` (where Rust keeps it) so the
+-- two files don't require each other; `lexer.nyk` re-exports it.
+export type Token = {
+    kind: string,
+    value: string,
+    line: int,
+    col: int,
+}
+
+export type TokenizerEngine = {
+    scanner: Scanner.Scanner,
+    can_start_comment: boolean,
+}
+
+-- Multi-character symbols by their first character, longest first.
+local SYMBOLS: {[string]: {string}} = {
+    ["<"] = { "<<<=", "<<<", "<<=", "<<", "<=" },
+    [">"] = { ">>>=", ">>>", ">>=", ">>", ">=" },
+    ["="] = { "==" },
+    ["!"] = { "!=" },
+    ["~"] = { "~=" },
+    ["?"] = { "??=", "??" },
+    ["."] = { "...", "..=", ".." },
+    ["+"] = { "++", "+=" },
+    ["-"] = { "--", "-=", "->" },
+    ["*"] = { "*=" },
+    ["/"] = { "//=", "//", "/=" },
+    ["%"] = { "%=" },
+    ["^"] = { "^=" },
+    ["&"] = { "&=" },
+    ["|"] = { "|=" },
+    [":"] = { "::" },
+}
+
+local TokenizerEngine = {}
+TokenizerEngine.__index = TokenizerEngine
+
+function TokenizerEngine:tokenize(): ({Token}?, string?)
+    local tokens, _, err = self:tokenize_with_comments()
+    if tokens == nil then
+        return nil, err
+    end
+    return tokens
+end
+
+-- Takes the `\xHH` and `\ddd` escapes above ASCII seen so far. Call
+-- after tokenizing; see `W0006`.
+function TokenizerEngine:take_escape_warnings(): {Scanner.EscapeWarning}
+    return self.scanner:take_escape_warnings()
+end
+
+-- Returns the tokens and the doc comments, or `nil, nil, err`.
+function TokenizerEngine:tokenize_with_comments(): ({Token}?, {Comments.DocComment}?, string?)
+    local scanner = self.scanner
+    local tokens = {}
+    local doc_comments = {}
+
+    local function push(kind: string, value: string, line: int, col: int)
+        table.insert(tokens, { kind = kind, value = value, line = line, col = col })
+        self.can_start_comment = false
+    end
+
+    while not scanner:is_at_end() do
+        self:skip_whitespace_and_comments(doc_comments)
+        if scanner:is_at_end() then
+            break
+        end
+
+        local start_line = scanner:line()
+        local start_col = scanner:col()
+        local ch = scanner:peek()
+
+        if Words.is_identifier_start(ch) then
+            local word = Words.scan_word(scanner)
+            push(Words.classify_word(word), word, start_line, start_col)
+        elseif Numbers.is_number_start(scanner) then
+            local num = Numbers.scan_number(scanner)
+            push("number", num.raw, start_line, start_col)
+        elseif Strings.is_string_start(ch) then
+            local s, err = Strings.scan_quoted_string(scanner, ch)
+            if s == nil then return nil, nil, err end
+            push("string", s, start_line, start_col)
+        elseif Strings.is_long_bracket_start(scanner) then
+            local s, err = Strings.scan_long_bracket(scanner)
+            if s == nil then return nil, nil, err end
+            push("string", s, start_line, start_col)
+        elseif Strings.is_interp_start(ch) then
+            local s, err = Strings.scan_interpolated_string(scanner)
+            if s == nil then return nil, nil, err end
+            push("interp", s, start_line, start_col)
+        else
+            if ch == "\0" then
+                return nil, nil, `[line {start_line}] unexpected null byte`
+            end
+            push("symbol", self:read_fast_symbol(), start_line, start_col)
+        end
+    end
+
+    table.insert(tokens, {
+        kind = "eof",
+        value = "",
+        line = scanner:line(),
+        col = scanner:col(),
+    })
+
+    return tokens, doc_comments
+end
+
+function TokenizerEngine:skip_whitespace_and_comments(comments: {Comments.DocComment})
+    local scanner = self.scanner
+    while not scanner:is_at_end() do
+        local ch = scanner:peek()
+        if ch == " " or ch == "\t" or ch == "\r" or ch == "\n" then
+            scanner:advance()
+            self.can_start_comment = true
+        elseif ch == "-" and scanner:starts_with("--") and self.can_start_comment then
+            local comment = Comments.scan_comment(scanner)
+            if comment != nil then
+                table.insert(comments, comment)
+            end
+            self.can_start_comment = true
+        else
+            break
+        end
+    end
+end
+
+function TokenizerEngine:read_fast_symbol(): string
+    local scanner = self.scanner
+    local candidates = SYMBOLS[scanner:peek()]
+    if candidates then
+        for _, sym in ipairs(candidates) do
+            if scanner:starts_with(sym) then
+                scanner:advance_bytes(#sym)
+                return sym
+            end
+        end
+    end
+    local advanced = scanner:advance()
+    if advanced == "\0" then
+        error("null bytes are rejected before symbol scanning")
+    end
+    return advanced
+end
+
+local TE = {}
+
+function TE.new(source: string): TokenizerEngine
+    local self = {
+        scanner = Scanner.new(source),
+        can_start_comment = true,
+    }
+    return setmetatable(self, TokenizerEngine)
+end
+
+return TE

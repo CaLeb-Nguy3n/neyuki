@@ -1,0 +1,332 @@
+-- Expression parsing.
+--
+-- Function bodies and parameter lists are statement parsing, which needs
+-- this module, so they are reached through the parser's methods
+-- (`parser:parse_block_until`, `parser:parse_param_list`) rather than by
+-- requiring `parser/stmt`.
+
+local ActionHelper = require("parser/action_helper")
+local NodeId = require("ast/node_id")
+local LiteralM = require("ast/literal")
+local ExprM = require("ast/expr")
+local Op = require("ast/op")
+local Types = require("parser/types")
+
+local Expr, InterpPart = ExprM.Expr, ExprM.InterpPart
+local Literal = LiteralM.Literal
+local debug_str = LiteralM.debug_str
+
+local ExprP = {}
+
+local parse_prefix, parse_postfix, parse_table, parse_call_args
+
+-- Where `expr` starts, or the current position if it has no span.
+local function start_of(parser, expr)
+    local span = parser.span_pool:get(expr.id)
+    if span != nil then return span.start end
+    return parser:current_loc()
+end
+
+local function peek_binary_op(parser): (string?, int?, int?)
+    local tok = parser:peek()
+    if tok.kind != "symbol" and tok.kind != "keyword" then
+        return nil, nil, nil
+    end
+    local l_bp, r_bp = ActionHelper.infix_binding_power(tok.value)
+    if l_bp == nil then return nil, nil, nil end
+    return tok.value, l_bp, r_bp
+end
+
+-- Parses operators binding at least as tightly as `min_prec` (0 when
+-- omitted, which makes this `parse_expr` as well).
+local function parse_precedence(parser, min_prec: int?)
+    local saved_depth = parser.depth
+    local floor = min_prec ?? 0
+    local left = parse_prefix(parser)
+
+    while not parser:is_eof() do
+        local op, l_bp, r_bp = peek_binary_op(parser)
+        if op == nil or l_bp < floor then
+            break
+        end
+        parser.pos += 1
+        -- Each operator adds a level to the tree; the depth is
+        -- restored once the whole chain is parsed.
+        parser:enter()
+        local right = parse_precedence(parser, r_bp)
+        local bin_op = Op.binop_parse_str(op)
+        if bin_op == nil then
+            parser:fail(`[line {parser:peek().line}] unknown binary operator '{op}'`)
+        end
+        local start = start_of(parser, left)
+        local bin_expr = Expr.Binary(left, bin_op, right, NodeId.next())
+        parser:record_span(bin_expr.id, start)
+        left = bin_expr
+    end
+
+    parser.depth = saved_depth
+    return left
+end
+
+ExprP.parse_precedence = parse_precedence
+ExprP.parse_expr = parse_precedence
+
+local function parse_interp_parts(parser, value: string): {any}
+    -- The tokenizer encodes the parts as `L<len>:<text>` and `E<len>:<source>`.
+    local malformed = "syntax error: malformed interpolated string"
+    local parts = {}
+    local rest = value
+    while rest != "" do
+        local tag = rest:sub(1, 1)
+        local colon = rest:find(":", 1, true)
+        if colon == nil then parser:fail(malformed) end
+        local len_text = rest:sub(2, colon - 1)
+        if not len_text:match("^%+?%d+$") then parser:fail(malformed) end
+        local len = tonumber(len_text)
+        if colon + len > #rest then parser:fail(malformed) end
+        local text = rest:sub(colon + 1, colon + len)
+        rest = rest:sub(colon + len + 1)
+        if tag == "L" then
+            table.insert(parts, InterpPart.Literal(text))
+        else
+            if text:trim() == "" then
+                parser:fail("syntax error: empty expression in interpolated string")
+            end
+            local statements, err = parser:spawn(text):parse_program()
+            if statements == nil then parser:fail(err) end
+            if #statements != 1 then
+                parser:fail(`syntax error: string interpolation must contain exactly one expression: {debug_str(text)}`)
+            end
+            local stmt = statements[1]
+            if stmt.__variant != "Expr" then
+                parser:fail(`syntax error: string interpolation must contain an expression: {debug_str(text)}`)
+            end
+            table.insert(parts, InterpPart.Expr(stmt.expr))
+        end
+    end
+    return parts
+end
+
+ExprP.parse_interp_parts = parse_interp_parts
+
+local function parse_prefix_inner(parser)
+    local start = parser:current_loc()
+    if parser:check_keyword("function") then
+        local next_tok = parser.tokens[parser.pos + 1]
+        if next_tok == nil or next_tok.kind != "symbol" or next_tok.value != "(" then
+            local next_val = next_tok and next_tok.value or "eof"
+            parser:fail(`[line {parser:peek().line}] expected symbol "(" after 'function' (unexpected {debug_str(next_val)})`)
+        end
+        parser:expect_keyword("function")
+        parser:expect_symbol("(")
+        local params = parser:parse_param_list()
+        if parser:match_symbol(":") then
+            Types.read_type_annotation(parser)
+        end
+        local close = parser:open_block(nil)
+        local body = parser:parse_block_until(close)
+        parser:close_block(close)
+        local expr = Expr.Function(params, body, NodeId.next())
+        parser:record_span(expr.id, start)
+        return expr
+    end
+
+    if parser:check_symbol("(") then
+        parser:expect_symbol("(")
+        local inner = parse_precedence(parser)
+        parser:expect_symbol(")")
+        -- Parentheses cut a call or `...` down to its first value.
+        local expr = inner
+        local v = inner.__variant
+        if v == "Call" or v == "MethodCall" or v == "Vararg" then
+            expr = Expr.Paren(inner, NodeId.next())
+            parser:record_span(expr.id, start)
+        end
+        return parse_postfix(parser, expr)
+    end
+
+    if parser:check_symbol("{") then
+        return parse_table(parser)
+    end
+
+    local tok = parser:peek()
+    if tok.kind == "symbol" or tok.kind == "keyword" then
+        local op = ActionHelper.parse_unary_op(tok.value)
+        if op != nil then
+            parser.pos += 1
+            local inner = parse_precedence(parser, ActionHelper.prefix_binding_power(tok.value))
+            local expr = Expr.Unary(op, inner, NodeId.next())
+            parser:record_span(expr.id, start)
+            return expr
+        end
+    end
+
+    if parser:match_symbol("...") then
+        local expr = Expr.Vararg(NodeId.next())
+        parser:record_span(expr.id, start)
+        return expr
+    end
+
+    local token = parser:peek()
+    local kind = token.kind
+    if kind == "name" or kind == "keyword" then
+        parser.pos += 1
+        local expr = nil
+        if token.value == "true" then
+            expr = Expr.Literal(Literal.Bool(true), NodeId.next())
+        elseif token.value == "false" then
+            expr = Expr.Literal(Literal.Bool(false), NodeId.next())
+        elseif token.value == "nil" then
+            expr = Expr.Literal(Literal.Nil, NodeId.next())
+        else
+            expr = Expr.Variable(token.value, NodeId.next())
+        end
+        parser:record_span(expr.id, start)
+        return parse_postfix(parser, expr)
+    elseif kind == "string" then
+        parser.pos += 1
+        local expr = Expr.Literal(Literal.String(token.value), NodeId.next())
+        parser:record_span(expr.id, start)
+        return expr
+    elseif kind == "interp" then
+        parser.pos += 1
+        local parts = parse_interp_parts(parser, token.value)
+        local expr = Expr.Interp(parts, NodeId.next())
+        parser:record_span(expr.id, start)
+        return expr
+    elseif kind == "number" then
+        parser.pos += 1
+        local lit = LiteralM.parse_number(token.value)
+        if lit == nil then
+            parser:fail(`[line {token.line}] invalid number literal '{token.value}'`)
+        end
+        local expr = Expr.Literal(lit, NodeId.next())
+        parser:record_span(expr.id, start)
+        return expr
+    end
+    parser:fail(`[line {token.line}] unexpected token in expression: {debug_str(token.value)}`)
+end
+
+ExprP.parse_prefix_inner = parse_prefix_inner
+
+parse_prefix = function(parser)
+    parser:enter()
+    local expr = parse_prefix_inner(parser)
+    parser.depth -= 1
+    return expr
+end
+
+ExprP.parse_prefix = parse_prefix
+
+local function check_method_call(parser): boolean
+    if parser.case_colon_pos == parser.pos then
+        return false
+    end
+    local t1 = parser.tokens[parser.pos + 1]
+    local t2 = parser.tokens[parser.pos + 2]
+    return parser:check_symbol(":")
+        and t1 != nil and t1.kind == "name"
+        and t2 != nil and t2.kind == "symbol" and t2.value == "("
+end
+
+ExprP.check_method_call = check_method_call
+
+parse_postfix = function(parser, expr)
+    while true do
+        local start = start_of(parser, expr)
+        if parser:match_symbol(".") then
+            local field = parser:expect_name()
+            expr = Expr.Member(expr, field, NodeId.next())
+            parser:record_span(expr.id, start)
+        elseif parser:match_symbol("(") then
+            local args = parse_call_args(parser)
+            expr = Expr.Call(expr, args, NodeId.next())
+            parser:record_span(expr.id, start)
+        elseif check_method_call(parser) then
+            parser.pos += 1
+            local method = parser:expect_name()
+            parser:expect_symbol("(")
+            local args = parse_call_args(parser)
+            expr = Expr.MethodCall(expr, method, args, NodeId.next())
+            parser:record_span(expr.id, start)
+        elseif parser:match_symbol("[") then
+            local index = parse_precedence(parser)
+            parser:expect_symbol("]")
+            expr = Expr.Index(expr, index, NodeId.next())
+            parser:record_span(expr.id, start)
+        else
+            break
+        end
+    end
+    return expr
+end
+
+ExprP.parse_postfix = parse_postfix
+
+parse_table = function(parser)
+    local start = parser:current_loc()
+    parser:expect_symbol("{")
+    local entries = {}
+    if not parser:check_symbol("}") then
+        while true do
+            local tok = parser:peek()
+            local t1 = parser.tokens[parser.pos + 1]
+            local t2 = parser.tokens[parser.pos + 2]
+            if (tok.kind == "name" or tok.kind == "keyword")
+                and t1 != nil and t1.kind == "symbol" and t1.value == "=" then
+                local key = parser:expect_name()
+                parser:expect_symbol("=")
+                local value = parse_precedence(parser)
+                table.insert(entries, ExprM.table_entry(key, nil, value))
+            elseif parser:check_symbol("[")
+                and t1 != nil and t1.kind == "string"
+                and t2 != nil and t2.kind == "symbol" and t2.value == "]" then
+                parser:expect_symbol("[")
+                local key = parser:advance_token().value
+                parser:expect_symbol("]")
+                parser:expect_symbol("=")
+                local value = parse_precedence(parser)
+                table.insert(entries, ExprM.table_entry(key, nil, value))
+            elseif parser:match_symbol("[") then
+                local key = parse_precedence(parser)
+                parser:expect_symbol("]")
+                parser:expect_symbol("=")
+                local value = parse_precedence(parser)
+                table.insert(entries, ExprM.table_entry(nil, key, value))
+            else
+                table.insert(entries, ExprM.positional(parse_precedence(parser)))
+            end
+
+            -- Entries are separated by `,` or `;`, and one may trail.
+            local separated = parser:match_symbol(",") or parser:match_symbol(";")
+            if not separated or parser:check_symbol("}") then
+                break
+            end
+        end
+    end
+    parser:expect_symbol("}")
+    local expr = Expr.Table(entries, NodeId.next())
+    parser:record_span(expr.id, start)
+    return expr
+end
+
+ExprP.parse_table = parse_table
+
+parse_call_args = function(parser): {any}
+    local args = {}
+    if not parser:check_symbol(")") then
+        while true do
+            table.insert(args, parse_precedence(parser))
+            if not parser:match_symbol(",") then break end
+        end
+    end
+    parser:expect_symbol(")")
+    return args
+end
+
+ExprP.parse_call_args = parse_call_args
+
+-- The operator at the cursor and its binding powers, if it is a binary one.
+ExprP.peek_binary_op = peek_binary_op
+
+return ExprP

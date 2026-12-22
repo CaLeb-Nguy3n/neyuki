@@ -18,9 +18,9 @@ This document outlines the architectural milestones and engineering trajectory f
 - [x] Algebraic Data Types (`enum` / sum types):
   - [x] Lexer and parser support for `enum <Name> ... end` declarations with payload-bearing variants.
   - [x] Runtime representation of enum instances with variant tags and constructor functions.
-- [ ] Pattern matching (`match` construct):
+- [x] Pattern matching (`match` construct):
   - [x] Pattern grammar: literal matching, variant destructuring, wildcard `_`, variable binding.
-  - [ ] Exhaustiveness and reachability analysis in semantic checker.
+  - [x] Exhaustiveness and reachability analysis in semantic checker.
   - [x] Lowering to conditional branch cascades.
 
 ---
@@ -38,15 +38,15 @@ This document outlines the architectural milestones and engineering trajectory f
 ---
 
 ## Milestone 4: Self-Hosted Compiler and Bootstrap (v0.4.0)
-- [ ] Compiler written in Neyuki (`bootstrap/compiler.nyk`):
-  - [ ] Lexer and parser written in pure Neyuki leveraging deep recursion support.
-  - [ ] AST representation using Neyuki `enum` / sum types.
-  - [ ] IR construction and constant folder.
-  - [ ] Bytecode emitter.
-- [ ] Two-stage bootstrap verification:
-  - [ ] Stage 1: Rust compiler compiles `bootstrap/compiler.nyk` to `compiler.nykb`.
-  - [ ] Stage 2: `compiler.nykb` compiles `bootstrap/compiler.nyk` to `compiler_stage2.nykb`.
-  - [ ] Binary bit-for-bit equivalence check between Stage 1 and Stage 2 bytecode.
+- [x] Compiler written in Neyuki (`bootstrap/compiler.nyk`):
+  - [x] Lexer and parser written in pure Neyuki leveraging deep recursion support.
+  - [x] AST representation using Neyuki `enum` / sum types.
+  - [x] IR construction and constant folder.
+  - [x] Bytecode emitter.
+- [x] Two-stage bootstrap verification:
+  - [x] Stage 1: Rust compiler compiles `bootstrap/compiler.nyk` to `compiler.nykb`.
+  - [x] Stage 2: `compiler.nykb` compiles `bootstrap/compiler.nyk` to `compiler_stage2.nykb`.
+  - [x] Binary bit-for-bit equivalence check between Stage 1 and Stage 2 bytecode.
 
 ---
 

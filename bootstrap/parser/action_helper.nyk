@@ -1,0 +1,170 @@
+-- Operator precedence and small helpers for the parser.
+
+local Op = require("ast/op")
+
+local BinOp, UnOp = Op.BinOp, Op.UnOp
+
+enum PrecedenceLevel
+    None,
+    Or,
+    And,
+    Coalesce,
+    Comparison,
+    BitwiseOr,
+    BitwiseXor,
+    BitwiseAnd,
+    Shift,
+    Concat,
+    Term,
+    Factor,
+    Unary,
+    Power,
+    Call,
+end
+
+-- Left and right binding powers. Left-associative operators have
+-- right = left + 1; right-associative ones (`^`, `..`) have left > right.
+local INFIX_BINDING_POWER = {
+    ["or"] = { 1, 2 },
+    ["and"] = { 3, 4 },
+    ["??"] = { 5, 6 },
+    ["=="] = { 7, 8 }, ["!="] = { 7, 8 }, ["~="] = { 7, 8 },
+    ["<"] = { 7, 8 }, ["<="] = { 7, 8 }, [">"] = { 7, 8 }, [">="] = { 7, 8 },
+    ["|"] = { 9, 10 },
+    ["~"] = { 11, 12 },
+    ["&"] = { 13, 14 },
+    ["<<"] = { 15, 16 }, [">>"] = { 15, 16 }, ["<<<"] = { 15, 16 }, [">>>"] = { 15, 16 },
+    [".."] = { 18, 17 },
+    ["+"] = { 19, 20 }, ["-"] = { 19, 20 },
+    ["*"] = { 21, 22 }, ["/"] = { 21, 22 }, ["//"] = { 21, 22 }, ["%"] = { 21, 22 },
+    ["^"] = { 24, 23 },
+}
+
+local BINARY_PRECEDENCE = {
+    ["or"] = 1,
+    ["and"] = 2,
+    -- Between `and` and the comparisons (docs/spec.md, §3), so
+    -- `a ?? b * c` defaults to `b * c`, not `(a ?? b) * c`.
+    ["??"] = 3,
+    ["=="] = 4, ["!="] = 4, ["~="] = 4, ["<"] = 4, ["<="] = 4, [">"] = 4, [">="] = 4,
+    ["|"] = 5,
+    ["~"] = 6,
+    ["&"] = 7,
+    ["<<"] = 8, [">>"] = 8, ["<<<"] = 8, [">>>"] = 8,
+    [".."] = 9,
+    ["+"] = 10, ["-"] = 10,
+    ["*"] = 11, ["/"] = 11, ["//"] = 11, ["%"] = 11,
+    ["^"] = 12,
+}
+
+-- Above `*`, `/`, `//` and `%`, and below `^` (docs/spec.md).
+local PREFIX_BINDING_POWER = { ["not"] = 23, ["-"] = 23, ["~"] = 23, ["#"] = 23 }
+
+local PARSE_BINOP = {
+    ["+"] = BinOp.Add,
+    ["-"] = BinOp.Sub,
+    ["*"] = BinOp.Mul,
+    ["/"] = BinOp.Div,
+    ["//"] = BinOp.IDiv,
+    ["%"] = BinOp.Mod,
+    ["^"] = BinOp.Pow,
+    ["=="] = BinOp.Eq,
+    ["!="] = BinOp.Ne,
+    ["~="] = BinOp.Ne,
+    ["<"] = BinOp.Lt,
+    ["<="] = BinOp.Le,
+    [">"] = BinOp.Gt,
+    [">="] = BinOp.Ge,
+    ["and"] = BinOp.And,
+    ["or"] = BinOp.Or,
+    [".."] = BinOp.Concat,
+    ["&"] = BinOp.BitAnd,
+    ["|"] = BinOp.BitOr,
+    ["~"] = BinOp.BitXor,
+    ["<<"] = BinOp.Shl,
+    [">>"] = BinOp.Shr,
+}
+
+local PARSE_UNARY_OP = {
+    ["-"] = UnOp.Neg,
+    ["not"] = UnOp.Not,
+    ["#"] = UnOp.Len,
+    ["~"] = UnOp.BitNot,
+}
+
+local COMPOUND_ASSIGN_BINOP = {
+    ["+="] = BinOp.Add,
+    ["-="] = BinOp.Sub,
+    ["*="] = BinOp.Mul,
+    ["/="] = BinOp.Div,
+    ["//="] = BinOp.IDiv,
+    ["%="] = BinOp.Mod,
+    ["^="] = BinOp.Pow,
+    ["..="] = BinOp.Concat,
+    ["&="] = BinOp.BitAnd,
+    ["|="] = BinOp.BitOr,
+    ["<<="] = BinOp.Shl,
+    ["<<<="] = BinOp.Shl,
+    [">>="] = BinOp.Shr,
+    [">>>="] = BinOp.Shr,
+}
+
+local SYNC_KEYWORDS = {
+    ["local"] = true, ["const"] = true, ["global"] = true, ["function"] = true,
+    ["do"] = true, ["if"] = true, ["else"] = true, ["elseif"] = true,
+    ["while"] = true, ["repeat"] = true, ["until"] = true, ["for"] = true,
+    ["return"] = true, ["break"] = true, ["continue"] = true, ["defer"] = true,
+    ["end"] = true,
+}
+local SYNC_SYMBOLS = { [";"] = true, ["@"] = true }
+local SYNC_NAMES = { enum = true, match = true, type = true, export = true }
+
+local ActionHelper = { PrecedenceLevel = PrecedenceLevel }
+
+-- The left and right binding powers of an infix operator, or nil.
+function ActionHelper.infix_binding_power(op: string): (int?, int?)
+    local powers = INFIX_BINDING_POWER[op]
+    if powers == nil then return nil, nil end
+    return powers[1], powers[2]
+end
+
+function ActionHelper.binary_precedence(op: string): int?
+    return BINARY_PRECEDENCE[op]
+end
+
+function ActionHelper.prefix_binding_power(op: string): int?
+    return PREFIX_BINDING_POWER[op]
+end
+
+-- The `BinOp` of an infix operator token.
+function ActionHelper.parse_binop(op: string)
+    return PARSE_BINOP[op]
+end
+
+-- The `UnOp` of a prefix operator token.
+function ActionHelper.parse_unary_op(op: string)
+    return PARSE_UNARY_OP[op]
+end
+
+-- The `BinOp` under a compound assignment such as `+=` or `..=`.
+function ActionHelper.compound_assign_binop(op: string)
+    return COMPOUND_ASSIGN_BINOP[op]
+end
+
+-- Whether error recovery may resume a statement at this token.
+function ActionHelper.is_statement_sync_token(token): boolean
+    if token.kind == "keyword" then
+        return SYNC_KEYWORDS[token.value] == true
+    elseif token.kind == "symbol" then
+        return SYNC_SYMBOLS[token.value] == true
+    elseif token.kind == "name" then
+        return SYNC_NAMES[token.value] == true
+    end
+    return token.kind == "eof"
+end
+
+function ActionHelper.is_matching_delimiter(open: string, close: string): boolean
+    return (open == "(" and close == ")") or (open == "[" and close == "]") or (open == "{" and close == "}")
+end
+
+return ActionHelper

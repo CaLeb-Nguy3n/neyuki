@@ -31,6 +31,10 @@ enum BlockKind {
     Paren {
         adds_indent: bool,
     },
+    /// A function's parameter list left open on the header line. Its level
+    /// becomes the body's level when the `)` closes it, unless the body is
+    /// a brace block, whose `{` adds the level itself.
+    Params,
     Bracket {
         adds_indent: bool,
     },
@@ -340,6 +344,12 @@ pub fn format_source(source: &str) -> Result<String, String> {
                         }
                         block_stack.pop();
                     }
+                    (')', Some(BlockKind::Params)) => {
+                        if has_block_brace {
+                            indent_level = indent_level.saturating_sub(1);
+                        }
+                        block_stack.pop();
+                    }
                     (
                         '}',
                         Some(BlockKind::Match {
@@ -394,15 +404,23 @@ pub fn format_source(source: &str) -> Result<String, String> {
                     }
 
                     // Push function block; a brace body is pushed with the
-                    // braces after `function`.
+                    // braces after `function`. A parameter list left open
+                    // (`function f(`) indents the parameters one level and
+                    // hands that level to the body when it closes.
+                    let after_fn = scan_delimiters(&stripped[fn_pos + 8..]).1;
+                    let params_open = !has_block_brace && after_fn.first() == Some(&'(');
                     if !has_block_brace {
                         block_stack.push(BlockKind::Normal);
-                        indent_level += 1;
+                        indent_level += usize::from(!params_open);
                     }
 
                     // Delimiters opened after function
-                    for open in scan_delimiters(&stripped[fn_pos + 8..]).1 {
-                        block_stack.push(delimiter_frame(open, true));
+                    for (i, open) in after_fn.into_iter().enumerate() {
+                        if params_open && i == 0 {
+                            block_stack.push(BlockKind::Params);
+                        } else {
+                            block_stack.push(delimiter_frame(open, true));
+                        }
                         indent_level += 1;
                     }
                 } else {
@@ -828,6 +846,33 @@ mod tests {
         let formatted = format_source(input).unwrap();
         let expected = "local res = call(\n    arg1,\n    arg2\n)\n";
         assert_eq!(formatted, expected);
+    }
+
+    #[test]
+    fn test_format_source_multiline_function_params() {
+        // Parameters sit one level in; `): T` lines up with the header.
+        let input = "local function f(\na,\nb\n): number\nreturn a + b\nend\nlocal x = 1\n";
+        let formatted = format_source(input).unwrap();
+        let expected =
+            "local function f(\n    a,\n    b\n): number\n    return a + b\nend\nlocal x = 1\n";
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+
+        // An inline callback with its parameters on their own lines.
+        let input = "pcall(function(\nx\n)\nprint(x)\nend)\nlocal y = 2\n";
+        let formatted = format_source(input).unwrap();
+        let expected = "pcall(function(\n    x\n)\n    print(x)\nend)\nlocal y = 2\n";
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn test_format_source_multiline_function_params_brace_body() {
+        let input = "function g(\na\n) {\nprint(a)\n}\nlocal z = 3\n";
+        let formatted = format_source(input).unwrap();
+        let expected = "function g(\n    a\n) {\n    print(a)\n}\nlocal z = 3\n";
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
     }
 
     #[test]

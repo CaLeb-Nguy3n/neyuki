@@ -17,7 +17,8 @@ pub fn is_incomplete_input(err: &str) -> bool {
     err.contains("Unfinished")
         || err.contains("unfinished")
         || err.contains("got \"\"")
-        || (err.contains("expected ") && !err.contains("got \""))
+        || err.contains("unexpected token in expression: \"\"")
+        || err.contains("unexpected end of")
 }
 
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
@@ -176,22 +177,33 @@ mod tests {
 
     #[test]
     fn complete_errors_report_immediately() {
-        let src = "local = 1";
-        assert!(
-            !is_incomplete_input(&parse_err(src)),
-            "should report: {:?}",
-            src
-        );
+        for src in [
+            "local = 1",
+            "if true else end",
+            "local t = {1 2}",
+            "local x = )",
+            "end",
+        ] {
+            assert!(
+                !is_incomplete_input(&parse_err(src)),
+                "should report: {:?}",
+                src
+            );
+        }
     }
 
     #[test]
     fn eval_chunk_reports_incomplete_with_rendered_diagnostic() {
         let mut vm = VM::new();
-        let err = eval_chunk(&mut vm, "function f(").unwrap_err();
-        assert!(
-            is_incomplete_input(&err),
-            "eval_chunk error must be recognized as incomplete input"
-        );
+        for src in ["function f(", "if true then"] {
+            let err = eval_chunk(&mut vm, src).unwrap_err();
+            assert!(
+                is_incomplete_input(&err),
+                "eval_chunk error for {:?} must be recognized as incomplete: {}",
+                src,
+                err
+            );
+        }
     }
 
     #[test]

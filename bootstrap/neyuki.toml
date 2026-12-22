@@ -1,0 +1,4 @@
+[package]
+name = "@nyk/bootstrap"
+version = "0.1.0"
+entry = "main.nyk"

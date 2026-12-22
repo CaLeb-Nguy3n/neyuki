@@ -5,6 +5,7 @@ pub mod decl;
 pub mod expr;
 pub mod fold;
 pub mod literal;
+pub mod matching;
 pub mod module;
 pub mod node_id;
 pub mod op;
@@ -21,6 +22,9 @@ pub use decl::{Decl, ExportedType, exported_types};
 pub use expr::{Expr, InterpPart, Param, TableEntry};
 pub use fold::{AstFolder, walk_fold_expr, walk_fold_stmt};
 pub use literal::Literal;
+pub use matching::{
+    EnumDecl, EnumVariant, MatchCase, MatchDecl, MatchPool, Pattern, PatternArg, PatternBinding,
+};
 pub use module::Module;
 pub use node_id::{NodeId, NodeIdGenerator};
 pub use op::{AssignOp, BinOp, CompoundOp, UnOp};

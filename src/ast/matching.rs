@@ -1,0 +1,128 @@
+//! What the source of `enum` and `match` statements said. The parser lowers
+//! both to plain tables and `if` chains, so the checker reads their variants
+//! and patterns from here.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::ast::literal::Literal;
+use crate::ast::node_id::NodeId;
+use crate::ast::span::Span;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumVariant {
+    pub name: String,
+    pub fields: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumDecl {
+    pub name: String,
+    pub variants: Vec<EnumVariant>,
+}
+
+impl EnumDecl {
+    pub fn variant(&self, name: &str) -> Option<&EnumVariant> {
+        self.variants.iter().find(|v| v.name == name)
+    }
+}
+
+/// An argument of a variant pattern.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PatternArg {
+    /// `_` or a name: any value.
+    Any,
+    Literal(Literal),
+    /// A computed value such as `1 + n`, known only when the program runs.
+    Computed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pattern {
+    /// A name, which binds any value.
+    Binding(String),
+    Literal(Literal),
+    /// A computed value such as `1 + n`, known only when the program runs.
+    Computed,
+    Variant {
+        /// `None` for `Some(v)`, which matches that variant of any enum.
+        enum_name: Option<String>,
+        variant: String,
+        /// `None` for `Shape.Circle` without parentheses, which also matches
+        /// a value equal to that field.
+        args: Option<Vec<PatternArg>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchCase {
+    pub pattern: Pattern,
+    pub guarded: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchDecl {
+    /// `match` and the matched expression.
+    pub span: Span,
+    /// The cases in the order they are tried, without `case _`.
+    pub cases: Vec<MatchCase>,
+    /// Every `default` and `case _`. Wherever it is written, the last one runs
+    /// when no case matched and the others never do.
+    pub defaults: Vec<Span>,
+}
+
+/// A name a pattern binds. The parser lowers it to a local at the top of the
+/// case body and replaces it in the guard, so neither says where the name is
+/// written or that the guard reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatternBinding {
+    pub span: Span,
+    pub used_in_guard: bool,
+}
+
+/// Side table from the statements `enum` and `match` were lowered to, to what
+/// they declared, mirroring `AttributePool`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MatchPool {
+    enums: HashMap<NodeId, Rc<EnumDecl>>,
+    matches: HashMap<NodeId, MatchDecl>,
+    bindings: HashMap<NodeId, PatternBinding>,
+}
+
+impl MatchPool {
+    pub fn insert_enum(&mut self, id: NodeId, decl: EnumDecl) {
+        self.enums.insert(id, Rc::new(decl));
+    }
+
+    pub fn insert_match(&mut self, id: NodeId, decl: MatchDecl) {
+        self.matches.insert(id, decl);
+    }
+
+    pub fn insert_binding(&mut self, id: NodeId, span: Span) {
+        let binding = PatternBinding {
+            span,
+            used_in_guard: false,
+        };
+        self.bindings.insert(id, binding);
+    }
+
+    pub fn mark_used_in_guard(&mut self, id: NodeId) {
+        if let Some(binding) = self.bindings.get_mut(&id) {
+            binding.used_in_guard = true;
+        }
+    }
+
+    pub fn get_enum(&self, id: NodeId) -> Option<&Rc<EnumDecl>> {
+        self.enums.get(&id)
+    }
+
+    pub fn get_match(&self, id: NodeId) -> Option<&MatchDecl> {
+        self.matches.get(&id)
+    }
+
+    /// The pattern name that the local `id` was lowered from.
+    pub fn get_binding(&self, id: NodeId) -> Option<&PatternBinding> {
+        self.bindings.get(&id)
+    }
+}

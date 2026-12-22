@@ -1,0 +1,799 @@
+-- The IR optimization passes over a CFG and the fixpoint driver that runs
+-- them, ported from `src/compiler/ir/opt/` (`mod.rs`, `cse.rs`,
+-- `copy_prop.rs`, `dce.rs`, `peephole.rs`, `simplify_cfg.rs` and
+-- `loop_invariant.rs`).
+
+local InstM = require("compiler/ir/inst")
+local CfgM = require("compiler/ir/cfg")
+local AnalysisM = require("compiler/ir/analysis")
+local TrackM = require("compiler/ir/track")
+
+local for_each_def = InstM.for_each_def
+local for_each_use = InstM.for_each_use
+local jump_target = InstM.jump_target
+local contains = CfgM.contains
+
+local OptM = {}
+
+-- Common subexpression elimination ---------------------------------------------
+
+local COMMUTATIVE = { Add = true, Mul = true, Eq = true, Ne = true, BitAnd = true, BitOr = true, BitXor = true }
+
+local CSE_CLOBBERS = {
+    Call = true,
+    Spread = true,
+    TForCall = true,
+    SetTable = true,
+    GetTable = true,
+    AppendArray = true,
+    SetGlobal = true,
+}
+
+-- Keys map to `{ target, a, b }`, where `a` and `b` are the operand
+-- variables (absent for an upvalue).
+local function invalidate(map, var: int)
+    for key, e in pairs(map) do
+        if e[1] == var or e[2] == var or e[3] == var then
+            map[key] = nil
+        end
+    end
+end
+
+local function cse_block(insts: {any}): boolean
+    local map = {}
+    local modified = false
+    for i, inst in ipairs(insts) do
+        if CSE_CLOBBERS[inst.op] then map = {} end
+        local op = inst.op
+        local key, a, b = nil, nil, nil
+        if op == "SetUpval" then
+            map["U" .. tostring(inst.index)] = { inst.src }
+        elseif op == "GetUpval" then
+            key = "U" .. tostring(inst.index)
+        elseif op == "BinOp" and inst.bop != "Concat" and inst.bop != "Coalesce" then
+            a, b = inst.lhs, inst.rhs
+            if COMMUTATIVE[inst.bop] and a > b then a, b = b, a end
+            key = "B" .. inst.bop .. ":" .. tostring(a) .. ":" .. tostring(b)
+        elseif op == "UnOp" and inst.uop != "Len" then
+            a = inst.src
+            key = "N" .. inst.uop .. ":" .. tostring(a)
+        end
+        local skip_invalidate = false
+        if key != nil then
+            local existing = map[key]
+            if existing != nil then
+                if existing[1] != inst.dst then
+                    inst = { op = "Move", dst = inst.dst, src = existing[1] }
+                    insts[i] = inst
+                    modified = true
+                end
+            else
+                invalidate(map, inst.dst)
+                map[key] = { inst.dst, a, b }
+                skip_invalidate = true
+            end
+        end
+        if not skip_invalidate and next(map) != nil then
+            for_each_def(inst, function(d) invalidate(map, d) end)
+        end
+    end
+    return modified
+end
+
+function OptM.cse(cfg): boolean
+    local changed = false
+    for _, block in ipairs(cfg.blocks) do
+        if cse_block(block.instructions) then changed = true end
+    end
+    return changed
+end
+
+-- Copy propagation -------------------------------------------------------------
+
+local function propagate_copies(insts: {any}, captured): boolean
+    local copies = {}
+    local any = false
+    local modified = false
+    local function resolve(v: int): int?
+        local cur = v
+        local rep = false
+        while copies[cur] != nil do
+            cur = copies[cur]
+            rep = true
+        end
+        if rep then
+            modified = true
+            return cur
+        end
+        return nil
+    end
+    local function fix(inst, field: string)
+        local r = resolve(inst[field])
+        if r != nil then inst[field] = r end
+    end
+    local function fix_list(list: {int})
+        for j, v in ipairs(list) do
+            local r = resolve(v)
+            if r != nil then list[j] = r end
+        end
+    end
+    for _, inst in ipairs(insts) do
+        local op = inst.op
+        if any then
+            if op == "Move" or op == "UnOp" or op == "AppendArray" or op == "SetGlobal" or op == "SetUpval" then
+                fix(inst, "src")
+            elseif op == "BinOp" then
+                fix(inst, "lhs")
+                fix(inst, "rhs")
+            elseif op == "GetTable" then
+                fix(inst, "table")
+                fix(inst, "key")
+            elseif op == "SetTable" then
+                fix(inst, "table")
+                fix(inst, "key")
+                fix(inst, "val")
+            elseif op == "Call" then
+                fix(inst, "callee")
+                fix_list(inst.args)
+            elseif op == "Return" then
+                fix_list(inst.vars)
+            elseif op == "JumpIfFalse" then
+                fix(inst, "cond")
+            end
+            for_each_def(inst, function(d)
+                copies[d] = nil
+                for k, src in pairs(copies) do
+                    if src == d then copies[k] = nil end
+                end
+            end)
+            any = next(copies) != nil
+        end
+        if op == "Move" and inst.dst != inst.src and not captured[inst.dst] and not captured[inst.src] then
+            copies[inst.dst] = inst.src
+            any = true
+        end
+    end
+    return modified
+end
+
+function OptM.copy_propagation(cfg, captured): boolean
+    local changed = false
+    for _, block in ipairs(cfg.blocks) do
+        if propagate_copies(block.instructions, captured) then changed = true end
+        local has_self = false
+        for _, inst in ipairs(block.instructions) do
+            if inst.op == "Move" and inst.dst == inst.src then
+                has_self = true
+                break
+            end
+        end
+        if has_self then
+            local kept = {}
+            for _, inst in ipairs(block.instructions) do
+                if not (inst.op == "Move" and inst.dst == inst.src) then table.insert(kept, inst) end
+            end
+            block.instructions = kept
+            changed = true
+        end
+    end
+    return changed
+end
+
+-- Dead code elimination --------------------------------------------------------
+
+local PURE = { LoadConst = true, LoadNil = true, Move = true, BinOp = true, UnOp = true, NewTable = true, Phi = true }
+
+local function dce_block(block, live, captured): boolean
+    local insts = block.instructions
+    local nil_stores = {}
+    local has_nil = false
+    for _, inst in ipairs(insts) do
+        if inst.op == "LoadNil" then
+            has_nil = true
+            break
+        end
+    end
+    if has_nil then
+        local nil_known = {}
+        for idx, inst in ipairs(insts) do
+            if inst.op == "LoadNil" then
+                nil_known[inst.dst] = true
+                nil_stores[idx] = true
+            elseif inst.op == "Move" then
+                nil_known[inst.dst] = nil
+                if nil_known[inst.src] then
+                    nil_known[inst.dst] = true
+                    nil_stores[idx] = true
+                end
+            else
+                for_each_def(inst, function(d) nil_known[d] = nil end)
+            end
+        end
+    end
+    local changed = false
+    local retained = {}
+    for pos = #insts, 1, -1 do
+        local inst = insts[pos]
+        local dead = false
+        if PURE[inst.op] and not nil_stores[pos] then
+            local has_def, all_dead = false, true
+            for_each_def(inst, function(d)
+                has_def = true
+                if live[d] or captured[d] then all_dead = false end
+            end)
+            dead = has_def and all_dead
+        end
+        if dead then
+            changed = true
+        else
+            for_each_def(inst, function(d) live[d] = nil end)
+            for_each_use(inst, function(u) live[u] = true end)
+            table.insert(retained, inst)
+        end
+    end
+    local n = #retained
+    local out = {}
+    for i = n, 1, -1 do
+        table.insert(out, retained[i])
+    end
+    block.instructions = out
+    return changed
+end
+
+function OptM.dead_code_elimination(cfg, captured): boolean
+    if CfgM.is_single_acyclic_block(cfg) then
+        return dce_block(cfg.blocks[1], {}, captured)
+    end
+    local any = false
+    local changed = true
+    local iterations = 0
+    while changed and iterations < 20 do
+        changed = false
+        iterations += 1
+        local liveness = AnalysisM.liveness(cfg)
+        for _, block in ipairs(cfg.blocks) do
+            local live = {}
+            local info = liveness[block.label]
+            if info != nil then
+                for v, _ in pairs(info.live_out) do
+                    live[v] = true
+                end
+            end
+            if dce_block(block, live, captured) then
+                changed = true
+                any = true
+            end
+        end
+    end
+    return any
+end
+
+-- Peephole ---------------------------------------------------------------------
+
+local function simplify_trivial_phis(cfg, captured): boolean
+    local changed = false
+    for _, block in ipairs(cfg.blocks) do
+        local insts = block.instructions
+        for i, inst in ipairs(insts) do
+            if inst.op == "Phi" and #inst.incoming > 0 and not captured[inst.dst] then
+                local candidate = nil
+                local uniform = true
+                for _, pair in ipairs(inst.incoming) do
+                    local src = pair[2]
+                    if src != inst.dst then
+                        if candidate == nil then
+                            candidate = src
+                        elseif candidate != src then
+                            uniform = false
+                            break
+                        end
+                    end
+                end
+                if uniform and candidate != nil and not captured[candidate] then
+                    insts[i] = { op = "Move", dst = inst.dst, src = candidate }
+                    changed = true
+                end
+            end
+        end
+    end
+    return changed
+end
+
+local function cleanup_block_peepholes(cfg): boolean
+    local changed = false
+    for _, block in ipairs(cfg.blocks) do
+        local insts = block.instructions
+        if #block.successors == 1 then
+            local only = block.successors[1]
+            local last = insts[#insts]
+            if last != nil and last.op == "JumpIfFalse" and last.target == only then
+                insts[#insts] = { op = "Jump", label = only }
+                changed = true
+            end
+        end
+        local needs = false
+        for i, inst in ipairs(insts) do
+            if inst.op == "Move" and inst.dst == inst.src then
+                needs = true
+                break
+            end
+            if inst.op == "Line" and i < #insts and insts[i + 1].op == "Line" then
+                needs = true
+                break
+            end
+        end
+        if needs then
+            local out = {}
+            for _, inst in ipairs(insts) do
+                if inst.op == "Move" and inst.dst == inst.src then
+                    changed = true
+                elseif inst.op == "Line" then
+                    if #out > 0 and out[#out].op == "Line" then
+                        table.remove(out)
+                        changed = true
+                    end
+                    table.insert(out, inst)
+                else
+                    table.insert(out, inst)
+                end
+            end
+            block.instructions = out
+        end
+    end
+    return changed
+end
+
+function OptM.peephole(cfg, captured): boolean
+    local c1 = simplify_trivial_phis(cfg, captured)
+    local c2 = cleanup_block_peepholes(cfg)
+    return c1 or c2
+end
+
+-- CFG simplification -----------------------------------------------------------
+
+local function remove_unreachable_blocks(cfg): boolean
+    local index = {}
+    for i, b in ipairs(cfg.blocks) do
+        index[b.label] = i
+    end
+    local reachable = { [cfg.entry_label] = true }
+    local queue = { cfg.entry_label }
+    local head = 1
+    while head <= #queue do
+        local lbl = queue[head]
+        head += 1
+        local idx = index[lbl]
+        if idx != nil then
+            for _, s in ipairs(cfg.blocks[idx].successors) do
+                if not reachable[s] then
+                    reachable[s] = true
+                    table.insert(queue, s)
+                end
+            end
+        end
+    end
+    local initial = #cfg.blocks
+    local kept = {}
+    for _, b in ipairs(cfg.blocks) do
+        if reachable[b.label] then table.insert(kept, b) end
+    end
+    cfg.blocks = kept
+    for _, b in ipairs(kept) do
+        local preds = {}
+        for _, p in ipairs(b.predecessors) do
+            if reachable[p] then table.insert(preds, p) end
+        end
+        b.predecessors = preds
+    end
+    return #kept != initial
+end
+
+local function empty_jump_target(block): int?
+    local code = nil
+    for _, inst in ipairs(block.instructions) do
+        if not InstM.is_debug_marker(inst) then
+            if code != nil then return nil end
+            code = inst
+        end
+    end
+    if code != nil and code.op == "Jump" and code.label != block.label then
+        return code.label
+    end
+    return nil
+end
+
+-- `replace_edge_label`: renames `old` to `new` in an edge list, dropping it
+-- instead when `new` is already there. Returns the new list and whether
+-- `old` was found.
+local function replace_edge_label(labels: {int}, old: int, new: int)
+    local has_new = contains(labels, new)
+    local replaced = false
+    local out = {}
+    for _, lbl in ipairs(labels) do
+        if lbl == old then
+            replaced = true
+            if not has_new then
+                table.insert(out, new)
+                has_new = true
+            end
+        else
+            table.insert(out, lbl)
+        end
+    end
+    return out, replaced
+end
+
+local function eliminate_empty_jump_blocks(cfg): boolean
+    local changed = false
+    local candidates = {}
+    for _, b in ipairs(cfg.blocks) do
+        if b.label != cfg.entry_label and empty_jump_target(b) != nil then
+            table.insert(candidates, b.label)
+        end
+    end
+    for _, empty_label in ipairs(candidates) do
+        local empty_blk = CfgM.find_block(cfg, empty_label)
+        if empty_blk != nil and empty_blk.label != cfg.entry_label then
+            local target_label = empty_jump_target(empty_blk)
+            if target_label != nil and CfgM.find_block(cfg, target_label) != nil then
+                local empty_preds = {}
+                for i, p in ipairs(empty_blk.predecessors) do
+                    empty_preds[i] = p
+                end
+                local bypassed = false
+                for _, block in ipairs(cfg.blocks) do
+                    if block.label != empty_label then
+                        for _, inst in ipairs(block.instructions) do
+                            if InstM.retarget(inst, empty_label, target_label) then bypassed = true end
+                        end
+                        local succs, replaced = replace_edge_label(block.successors, empty_label, target_label)
+                        block.successors = succs
+                        if replaced then bypassed = true end
+                    end
+                end
+                if bypassed then
+                    local target_blk = CfgM.find_block(cfg, target_label)
+                    if target_blk != nil then
+                        local preds = {}
+                        for _, p in ipairs(target_blk.predecessors) do
+                            if p != empty_label then table.insert(preds, p) end
+                        end
+                        for _, p in ipairs(empty_preds) do
+                            if p != empty_label and not contains(preds, p) then table.insert(preds, p) end
+                        end
+                        target_blk.predecessors = preds
+                    end
+                    local kept = {}
+                    for _, b in ipairs(cfg.blocks) do
+                        if b.label != empty_label then table.insert(kept, b) end
+                    end
+                    cfg.blocks = kept
+                    changed = true
+                end
+            end
+        end
+    end
+    return changed
+end
+
+local function merge_single_edge_blocks(cfg): boolean
+    local blocks = cfg.blocks
+    for i, a in ipairs(blocks) do
+        if #a.successors == 1 then
+            local b_label = a.successors[1]
+            if b_label != a.label and b_label != cfg.entry_label then
+                local b_idx = CfgM.block_index(cfg, b_label)
+                if b_idx != nil then
+                    local b = blocks[b_idx]
+                    if #b.predecessors == 1 and b.predecessors[1] == a.label then
+                        local insts = a.instructions
+                        local last = insts[#insts]
+                        local trailing_jump = last != nil and last.op == "Jump" and last.label == b_label
+                        local prefix_len = trailing_jump and #insts - 1 or #insts
+                        local blocked = false
+                        for j = 1, prefix_len do
+                            if jump_target(insts[j]) == b_label then
+                                blocked = true
+                                break
+                            end
+                        end
+                        if not blocked then
+                            for _, inst in ipairs(b.instructions) do
+                                if jump_target(inst) == b_label then
+                                    blocked = true
+                                    break
+                                end
+                            end
+                        end
+                        if not blocked then
+                            local b_succs = b.successors
+                            if trailing_jump then table.remove(insts) end
+                            for _, inst in ipairs(b.instructions) do
+                                table.insert(insts, InstM.clone(inst))
+                            end
+                            local succ_copy = {}
+                            for k, s in ipairs(b_succs) do
+                                succ_copy[k] = s
+                            end
+                            a.successors = succ_copy
+                            for _, s in ipairs(b_succs) do
+                                local sb = CfgM.find_block(cfg, s)
+                                if sb != nil then
+                                    sb.predecessors = replace_edge_label(sb.predecessors, b_label, a.label)
+                                end
+                            end
+                            table.remove(blocks, b_idx)
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+function OptM.simplify_cfg(cfg): boolean
+    if #cfg.blocks == 0 or CfgM.is_single_acyclic_block(cfg) then return false end
+    local changed = false
+    for _ = 1, 20 do
+        local c1 = remove_unreachable_blocks(cfg)
+        local c2 = eliminate_empty_jump_blocks(cfg)
+        local c3 = merge_single_edge_blocks(cfg)
+        if not c1 and not c2 and not c3 then break end
+        changed = true
+    end
+    return changed
+end
+
+-- Loop invariant code motion ---------------------------------------------------
+
+local function find_natural_loops(cfg, idom): {any}
+    local loops = {}
+    local header_to_loop = {}
+    local index = {}
+    for i, b in ipairs(cfg.blocks) do
+        index[b.label] = i
+    end
+    for _, block in ipairs(cfg.blocks) do
+        local n = block.label
+        for _, h in ipairs(block.successors) do
+            if AnalysisM.dominates(idom, h, n) then
+                local lp = header_to_loop[h]
+                if lp == nil then
+                    lp = { header = h, back_edge_source = n, body = { [h] = true } }
+                    table.insert(loops, lp)
+                    header_to_loop[h] = lp
+                end
+                local body = lp.body
+                if not body[n] then
+                    body[n] = true
+                    if n != h then
+                        local stack = { n }
+                        while #stack > 0 do
+                            local current = table.remove(stack)
+                            local idx = index[current]
+                            if idx != nil then
+                                for _, pred in ipairs(cfg.blocks[idx].predecessors) do
+                                    if AnalysisM.dominates(idom, h, pred) and not body[pred] then
+                                        body[pred] = true
+                                        table.insert(stack, pred)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return loops
+end
+
+local HOISTABLE = { LoadConst = true, LoadNil = true, Move = true }
+
+local function ensure_preheader(cfg, lp, next_label)
+    local header = CfgM.find_block(cfg, lp.header)
+    if header == nil then return lp.header, false, next_label end
+    local outside = {}
+    for _, p in ipairs(header.predecessors) do
+        if not lp.body[p] then table.insert(outside, p) end
+    end
+    if #outside == 1 then
+        local p = outside[1]
+        if p != lp.header then
+            local blk = CfgM.find_block(cfg, p)
+            if blk != nil and #blk.successors == 1 and blk.successors[1] == lp.header then
+                return p, false, next_label
+            end
+        end
+    end
+    next_label += 1
+    local pre_label = next_label
+    local pre = CfgM.new_block(pre_label)
+    table.insert(pre.instructions, { op = "Jump", label = lp.header })
+    table.insert(pre.successors, lp.header)
+    for i, p in ipairs(outside) do
+        pre.predecessors[i] = p
+    end
+    for _, pred_lbl in ipairs(outside) do
+        local pb = CfgM.find_block(cfg, pred_lbl)
+        if pb != nil then
+            for _, inst in ipairs(pb.instructions) do
+                InstM.retarget(inst, lp.header, pre_label)
+            end
+            for k, s in ipairs(pb.successors) do
+                if s == lp.header then pb.successors[k] = pre_label end
+            end
+        end
+    end
+    local hb = CfgM.find_block(cfg, lp.header)
+    if hb != nil then
+        local preds = {}
+        for _, p in ipairs(hb.predecessors) do
+            if lp.body[p] then table.insert(preds, p) end
+        end
+        table.insert(preds, pre_label)
+        hb.predecessors = preds
+    end
+    if cfg.entry_label == lp.header then cfg.entry_label = pre_label end
+    local pos = CfgM.block_index(cfg, lp.header) ?? 1
+    table.insert(cfg.blocks, pos, pre)
+    return pre_label, true, next_label
+end
+
+function OptM.loop_invariant_code_motion(cfg, idom): boolean
+    local loops = find_natural_loops(cfg, idom)
+    if #loops == 0 then return false end
+    local captured = AnalysisM.captured_vars(cfg)
+    local changed = false
+    local next_label = 0
+    for _, b in ipairs(cfg.blocks) do
+        if b.label > next_label then next_label = b.label end
+    end
+    local def_counts = {}
+    for _, block in ipairs(cfg.blocks) do
+        for _, inst in ipairs(block.instructions) do
+            for_each_def(inst, function(d) def_counts[d] = (def_counts[d] ?? 0) + 1 end)
+        end
+    end
+    local index = {}
+    for i, b in ipairs(cfg.blocks) do
+        index[b.label] = i
+    end
+    for _, lp in ipairs(loops) do
+        local loop_defs = {}
+        for lbl, _ in pairs(lp.body) do
+            local idx = index[lbl]
+            if idx != nil then
+                for _, inst in ipairs(cfg.blocks[idx].instructions) do
+                    for_each_def(inst, function(d) loop_defs[d] = true end)
+                end
+            end
+        end
+        local invariant = {}
+        local hoisted = {}
+        local layout = {}
+        for _, b in ipairs(cfg.blocks) do
+            if lp.body[b.label] then table.insert(layout, b.label) end
+        end
+        local function defs_hoistable(inst): boolean
+            local ok = true
+            for_each_def(inst, function(d)
+                if captured[d] or (def_counts[d] ?? 0) != 1 then ok = false end
+            end)
+            return ok
+        end
+        local function is_invariant(inst): boolean
+            local inv = true
+            for_each_use(inst, function(u)
+                if captured[u] or (loop_defs[u] and not invariant[u]) then inv = false end
+            end)
+            return inv
+        end
+        local function take(inst)
+            local d = InstM.def_var(inst)
+            if d != nil then invariant[d] = true end
+            table.insert(hoisted, inst)
+            changed = true
+        end
+        local header_blk = CfgM.find_block(cfg, lp.header)
+        if header_blk != nil then
+            local remaining = {}
+            local past_branch = false
+            for _, inst in ipairs(header_blk.instructions) do
+                if not past_branch and (InstM.is_terminator(inst) or inst.op == "JumpIfFalse") then
+                    past_branch = true
+                end
+                if not past_branch and HOISTABLE[inst.op] and defs_hoistable(inst) and is_invariant(inst) then
+                    take(inst)
+                else
+                    table.insert(remaining, inst)
+                end
+            end
+            header_blk.instructions = remaining
+        end
+        for _, lbl in ipairs(layout) do
+            if lbl != lp.header then
+                local blk = CfgM.find_block(cfg, lbl)
+                if blk != nil then
+                    local remaining = {}
+                    for _, inst in ipairs(blk.instructions) do
+                        if HOISTABLE[inst.op] and defs_hoistable(inst) and is_invariant(inst) then
+                            take(inst)
+                        else
+                            table.insert(remaining, inst)
+                        end
+                    end
+                    blk.instructions = remaining
+                end
+            end
+        end
+        if #hoisted > 0 then
+            local pre_label, created
+            pre_label, created, next_label = ensure_preheader(cfg, lp, next_label)
+            changed = true
+            if created then
+                index = {}
+                for i, b in ipairs(cfg.blocks) do
+                    index[b.label] = i
+                end
+            end
+            local pre = CfgM.find_block(cfg, pre_label)
+            if pre != nil then
+                local term_pos = #pre.instructions + 1
+                for i, inst in ipairs(pre.instructions) do
+                    if InstM.is_terminator(inst) then
+                        term_pos = i
+                        break
+                    end
+                end
+                for offset, inst in ipairs(hoisted) do
+                    table.insert(pre.instructions, term_pos + offset - 1, inst)
+                end
+            end
+        end
+    end
+    return changed
+end
+
+-- Driver -----------------------------------------------------------------------
+
+-- `optimize_cfg_with_level`.
+function OptM.optimize_cfg(cfg, level: string)
+    if level == "O0" then
+        OptM.simplify_cfg(cfg)
+        return
+    end
+    local captured = AnalysisM.captured_vars(cfg)
+    for _ = 1, 16 do
+        local changed = false
+        if #cfg.blocks > 0 and not CfgM.is_single_acyclic_block(cfg) then
+            local idom = AnalysisM.immediate_dominators(cfg)
+            if OptM.loop_invariant_code_motion(cfg, idom) then changed = true end
+        end
+        if OptM.cse(cfg) then changed = true end
+        if OptM.copy_propagation(cfg, captured) then changed = true end
+        if TrackM.value_tracking(cfg, captured) then changed = true end
+        if TrackM.strength_reduction(cfg, captured) then changed = true end
+        if OptM.dead_code_elimination(cfg, captured) then changed = true end
+        if OptM.peephole(cfg, captured) then changed = true end
+        if OptM.simplify_cfg(cfg) then changed = true end
+        if not changed then break end
+    end
+end
+
+-- `optimize_ir_function`: optimizes `func` and its nested functions,
+-- leaving the CFG in `func.cfg` and its flattened form in
+-- `func.instructions`.
+function OptM.optimize_function(func, level: string)
+    local cfg = CfgM.build_cfg(func.instructions)
+    OptM.optimize_cfg(cfg, level)
+    func.instructions = CfgM.to_flat_instructions(cfg)
+    func.cfg = cfg
+    for _, child in ipairs(func.protos) do
+        OptM.optimize_function(child, level)
+    end
+end
+
+return OptM

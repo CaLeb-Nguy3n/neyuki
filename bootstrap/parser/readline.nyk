@@ -1,0 +1,301 @@
+-- Line reading for the REPL, including unfinished multi-line chunks.
+
+export type LineHistory = {
+    entries: {string},
+    cursor: int,
+    max_entries: int,
+}
+
+local HistoryMethods = {}
+HistoryMethods.__index = HistoryMethods
+
+local function new_history(max_entries: int): LineHistory
+    return setmetatable({
+        entries = {},
+        cursor = 1,
+        max_entries = max_entries == 0 and 100 or max_entries,
+    }, HistoryMethods)
+end
+
+function HistoryMethods:add(line: string)
+    local trimmed = line:trim()
+    if trimmed == "" then return end
+    if self.entries[#self.entries] == trimmed then return end
+    if #self.entries >= self.max_entries then
+        table.remove(self.entries, 1)
+    end
+    table.insert(self.entries, trimmed)
+    self.cursor = #self.entries + 1
+end
+
+function HistoryMethods:len(): int
+    return #self.entries
+end
+
+function HistoryMethods:is_empty(): boolean
+    return #self.entries == 0
+end
+
+function HistoryMethods:get_entries(): {string}
+    return self.entries
+end
+
+enum ChunkStatus
+    Complete,
+    Incomplete(depth, reason),
+    Empty,
+end
+
+export type ReadLineEngine = {
+    buffer: string,
+    history: LineHistory,
+    main_prompt: string,
+    continuation_prompt: string,
+}
+
+local EngineMethods = {}
+EngineMethods.__index = EngineMethods
+
+function EngineMethods:prompt(): string
+    if self:is_continuation() then
+        return self.continuation_prompt
+    end
+    return self.main_prompt
+end
+
+function EngineMethods:is_continuation(): boolean
+    return self.buffer != ""
+end
+
+function EngineMethods:feed_line(line: string)
+    if self.buffer == "" and line:trim() == "" then
+        return ChunkStatus.Empty
+    end
+    self.buffer ..= line
+    local status = self:analyze_buffer()
+    if status == ChunkStatus.Complete then
+        self.history:add(self.buffer)
+    end
+    return status
+end
+
+function EngineMethods:take_chunk(): string
+    local chunk = self.buffer
+    self.buffer = ""
+    return chunk
+end
+
+function EngineMethods:clear()
+    self.buffer = ""
+end
+
+function EngineMethods:current_buffer(): string
+    return self.buffer
+end
+
+function EngineMethods:get_history(): LineHistory
+    return self.history
+end
+
+local STATEMENT_KEYWORDS = {
+    ["local"] = true, ["const"] = true, ["global"] = true, ["return"] = true,
+    ["if"] = true, ["while"] = true, ["for"] = true, ["repeat"] = true,
+    ["do"] = true, ["then"] = true, ["break"] = true, ["continue"] = true,
+}
+
+-- Tokens before a `{` that settle whether it opens a block or a table.
+local BEFORE_BLOCK = {
+    [")"] = true, ["]"] = true, ["}"] = true, ["\""] = true, ["'"] = true,
+    ["`"] = true, ["?"] = true, [">"] = true,
+}
+local BEFORE_TABLE = {
+    ["return"] = true, ["and"] = true, ["or"] = true, ["not"] = true, ["in"] = true,
+    ["until"] = true, ["then"] = true, ["local"] = true, ["const"] = true, ["global"] = true,
+}
+
+local function is_word_char(ch: string?): boolean
+    return ch != nil and #ch == 1 and ch:match("^[%w_]$") != nil
+end
+
+local function is_space(ch: string?): boolean
+    return ch != nil and ch:trim() == ""
+end
+
+-- The previous token after the symbol `ch`: `ch` itself, or `->` / `??`
+-- when it completes one.
+local function joined_symbol(prev: string, ch: string): string
+    if prev == "-" and ch == ">" then return "->" end
+    if prev == "?" and ch == "?" then return "??" end
+    return ch
+end
+
+-- Whether a `{` right after the token `prev` (a word, or a symbol as
+-- `joined_symbol` builds it) opens a block rather than a table. A table
+-- never follows the end of an expression or type, while a block body does:
+-- `if x {`, `function f(): T? {`, `} else {`, `do {`.
+local function opens_block(prev: string): boolean
+    if BEFORE_BLOCK[prev] then return true end
+    if BEFORE_TABLE[prev] then return false end
+    return is_word_char(prev:sub(1, 1))
+end
+
+-- Whether the buffer holds complete constructs or needs more lines.
+function EngineMethods:analyze_buffer()
+    local src = self.buffer:trim()
+    if src == "" then
+        return ChunkStatus.Empty
+    end
+
+    local block_depth, paren_depth, bracket_depth, brace_depth = 0, 0, 0, 0
+    local quote = nil -- the open quote character, if inside a string
+    local word = {}
+    -- The last word or symbol seen, to tell a `{` that opens a block
+    -- (`if x {`, `function f() {`) from one that opens a table.
+    local prev = ""
+    -- Brace depths of `function`s still waiting for a body: a block `{`
+    -- there replaces the `end` the keyword was counted for.
+    local fn_bodies = {}
+    -- Brace depth of an `elseif` waiting for its `then` or `{`: a `then`
+    -- there continues the open `if` instead of starting a new block.
+    local elseif_depth = nil
+    local prev_char = nil
+    local prev_non_ws = nil
+    local word_after_member = false
+
+    local chars = {}
+    for _, code in utf8.codes(src) do
+        table.insert(chars, utf8.char(code))
+    end
+
+    local i = 1
+    while i <= #chars do
+        local ch = chars[i]
+        i += 1
+        if quote != nil then
+            if ch == "\\" then
+                i += 1
+            elseif ch == quote then
+                quote = nil
+                prev = ch
+            end
+            prev_char = ch
+            if not is_space(ch) then prev_non_ws = ch end
+            continue
+        end
+
+        -- Line comment `--`, only at the start or after a space, so the
+        -- postfix `x--` is not one.
+        if ch == "-" and chars[i] == "-" and (prev_char == nil or is_space(prev_char)) then
+            i += 1
+            while i <= #chars do
+                local c = chars[i]
+                i += 1
+                if c == "\n" then
+                    prev_char = c
+                    break
+                end
+            end
+            word = {}
+            continue
+        end
+
+        if ch == "'" or ch == "\"" or ch == "`" then
+            quote = ch
+        elseif ch == "(" then
+            paren_depth += 1
+        elseif ch == ")" then
+            paren_depth = math.max(paren_depth - 1, 0)
+        elseif ch == "[" then
+            bracket_depth += 1
+        elseif ch == "]" then
+            bracket_depth = math.max(bracket_depth - 1, 0)
+        elseif ch == "{" then
+            if opens_block(prev) then
+                if elseif_depth == brace_depth then
+                    elseif_depth = nil
+                end
+                if fn_bodies[#fn_bodies] == brace_depth then
+                    table.remove(fn_bodies)
+                    block_depth = math.max(block_depth - 1, 0)
+                elseif prev == "do" then
+                    block_depth = math.max(block_depth - 1, 0)
+                end
+            end
+            brace_depth += 1
+        elseif ch == "}" then
+            brace_depth = math.max(brace_depth - 1, 0)
+        elseif is_word_char(ch) then
+            if #word == 0 then
+                word_after_member = prev_non_ws == "." or prev_non_ws == ":"
+            end
+            table.insert(word, ch)
+            if not is_word_char(chars[i]) then
+                local w = table.concat(word)
+                if not word_after_member then
+                    if w == "function" then
+                        block_depth += 1
+                        table.insert(fn_bodies, brace_depth)
+                    elseif w == "then" then
+                        if elseif_depth == brace_depth then
+                            elseif_depth = nil
+                        else
+                            block_depth += 1
+                        end
+                    elseif w == "do" or w == "repeat" then
+                        block_depth += 1
+                    elseif w == "elseif" then
+                        elseif_depth = brace_depth
+                    elseif w == "end" or w == "until" then
+                        block_depth = math.max(block_depth - 1, 0)
+                    end
+                    -- A statement keyword means the function header is over.
+                    if STATEMENT_KEYWORDS[w] then
+                        fn_bodies = {}
+                    end
+                end
+                prev = w
+                word = {}
+                word_after_member = false
+            end
+        else
+            word = {}
+            word_after_member = false
+        end
+        if not is_space(ch) and not is_word_char(ch) then
+            prev = joined_symbol(prev, ch)
+        end
+        prev_char = ch
+        if not is_space(ch) then prev_non_ws = ch end
+    end
+
+    if quote == "'" or quote == "\"" then
+        return ChunkStatus.Incomplete(1, "Unterminated string literal")
+    end
+    if quote == "`" then
+        return ChunkStatus.Incomplete(1, "Unterminated template literal")
+    end
+    if paren_depth > 0 or bracket_depth > 0 or brace_depth > 0 then
+        return ChunkStatus.Incomplete(paren_depth + bracket_depth + brace_depth, "Unclosed delimiter")
+    end
+    if block_depth > 0 then
+        return ChunkStatus.Incomplete(block_depth, "Unclosed block (expected 'end' or 'until')")
+    end
+    return ChunkStatus.Complete
+end
+
+local ReadLine = { ChunkStatus = ChunkStatus }
+
+function ReadLine.new_history(max_entries: int): LineHistory
+    return new_history(max_entries)
+end
+
+function ReadLine.new(): ReadLineEngine
+    return setmetatable({
+        buffer = "",
+        history = new_history(200),
+        main_prompt = "> ",
+        continuation_prompt = ">> ",
+    }, EngineMethods)
+end
+
+return ReadLine

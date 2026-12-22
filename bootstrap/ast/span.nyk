@@ -1,0 +1,101 @@
+-- Source positions of syntax tree nodes.
+
+export type SourceLocation = {
+    line: int,
+    column: int,
+}
+
+export type Span = {
+    start: SourceLocation,
+    end: SourceLocation,
+}
+
+local SpanM = {}
+
+function SpanM.location(line: int, column: int): SourceLocation
+    return { line = line, column = column }
+end
+
+function SpanM.new(start: SourceLocation, finish: SourceLocation): Span
+    return { start = start, end = finish }
+end
+
+function SpanM.point(line: int, column: int): Span
+    return SpanM.new(SpanM.location(line, column), SpanM.location(line, column))
+end
+
+function SpanM.dummy(): Span
+    return SpanM.point(0, 0)
+end
+
+local function loc_eq(a: SourceLocation, b: SourceLocation): boolean
+    return a.line == b.line and a.column == b.column
+end
+
+function SpanM.equal(a: Span, b: Span): boolean
+    return loc_eq(a.start, b.start) and loc_eq(a.end, b.end)
+end
+
+function SpanM.is_dummy(span: Span): boolean
+    return SpanM.equal(span, SpanM.dummy())
+end
+
+-- The smallest span covering both. A dummy span covers nothing.
+function SpanM.combine(a: Span, b: Span): Span
+    if SpanM.is_dummy(a) then return b end
+    if SpanM.is_dummy(b) then return a end
+    local start = b.start
+    if a.start.line < b.start.line
+        or (a.start.line == b.start.line and a.start.column <= b.start.column) then
+        start = a.start
+    end
+    local finish = b.end
+    if a.end.line > b.end.line
+        or (a.end.line == b.end.line and a.end.column >= b.end.column) then
+        finish = a.end
+    end
+    return SpanM.new(start, finish)
+end
+
+function SpanM.format_location(loc: SourceLocation): string
+    return `{loc.line}:{loc.column}`
+end
+
+function SpanM.format(span: Span): string
+    return `{SpanM.format_location(span.start)}-{SpanM.format_location(span.end)}`
+end
+
+-- Spans by node id, kept beside the tree rather than in it.
+export type SpanPool = {
+    map: {[int]: Span},
+}
+
+local PoolMethods = {}
+PoolMethods.__index = PoolMethods
+
+function PoolMethods:insert(id: int, span: Span)
+    self.map[id] = span
+end
+
+function PoolMethods:get(id: int): Span?
+    return self.map[id]
+end
+
+function PoolMethods:get_or_dummy(id: int): Span
+    return self.map[id] ?? SpanM.dummy()
+end
+
+-- The line each node starts on.
+function PoolMethods:start_lines(): {[int]: int}
+    local lines = {}
+    for id, span in pairs(self.map) do
+        lines[id] = span.start.line
+    end
+    return lines
+end
+
+function SpanM.pool(): SpanPool
+    return setmetatable({ map = {} }, PoolMethods)
+end
+
+return SpanM
