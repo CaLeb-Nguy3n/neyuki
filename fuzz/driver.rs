@@ -42,6 +42,7 @@ pub fn targets() -> Vec<Target> {
         super::vm::random::TARGET,
         super::libs::random::TARGET,
         super::memory::random::TARGET,
+        super::diff::random::TARGET,
     ]
 }
 
@@ -54,7 +55,9 @@ Without a target, runs the fixed regression cases of every target. With
 the end, after reporting each distinct crash once.
 Targets: file (bytecode loader and verifier), tree (parser, checker, compiler,
 formatter), vm (generated and mutated programs), libs (standard library
-parsers), memory (buffers and the garbage collector).";
+parsers), memory (buffers and the garbage collector), diff (the same
+generated program on the VM and as a native build; needs clang and
+NEYUKI_RT_LIB, see fuzz/diff/random.rs).";
 
 static PANICS: AtomicUsize = AtomicUsize::new(0);
 /// True while a case runs; a panic anywhere else is the driver's own and is

@@ -86,7 +86,7 @@ Commands:
   bench                   Run the built-in benchmarks
   fuzz [target] [--seconds N]
                           Run the fuzzers' regression cases, or fuzz a
-                          target (file, tree, vm, libs, memory, all)
+                          target (file, tree, vm, libs, memory, diff, all)
   help, version [--verbose]
                           --verbose also prints which interpreter runs";
 

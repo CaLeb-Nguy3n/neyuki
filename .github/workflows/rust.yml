@@ -71,6 +71,11 @@ jobs:
         run: cargo build --verbose
       - name: Run tests
         run: cargo test --verbose
+      # A short VM-vs-native differential fuzz run (ignored by default; needs
+      # clang and the LLVM tools, so Linux only). See fuzz/README.md.
+      - name: Differential fuzz smoke test
+        if: runner.os == 'Linux'
+        run: cargo test --test fuzz_diff -- --ignored --nocapture
       # The runtime of `neyuki build --native` is a separate workspace.
       - name: Run tests (nyk_rt)
         run: cargo test --manifest-path crates/nyk_rt/Cargo.toml --verbose

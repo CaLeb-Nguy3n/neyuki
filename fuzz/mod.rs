@@ -1,8 +1,9 @@
-//! Fuzzers for `neyuki fuzz`: syntax trees, bytecode files, memory, the VM
-//! and the standard libraries. Each target has fixed regression cases and a
-//! time-boxed random mode (see `driver`).
+//! Fuzzers for `neyuki fuzz`: syntax trees, bytecode files, memory, the VM,
+//! the standard libraries and VM-vs-native differences. Each target has
+//! fixed regression cases and a time-boxed random mode (see `driver`).
 
 pub mod corpus;
+pub mod diff;
 pub mod driver;
 pub mod file;
 pub mod libs;
