@@ -143,6 +143,14 @@ pub struct FunctionEmitter<'a> {
     /// so that every stack slot is allocated once per call, where mem2reg
     /// and SROA expect it, rather than at the instruction that needs it.
     entry_allocas: String,
+    /// The slot that every runtime call of this function writes its result
+    /// to, once there is one. The garbage collector takes what is in a
+    /// stack slot for a value in use, so with a slot per call each would
+    /// keep the last result of that call alive until the function returns.
+    result_slot: Option<String>,
+    /// The size of `%argv`, the array this function passes arguments in,
+    /// shared by its calls for the same reason.
+    argv_len: usize,
     next_label: usize,
     /// For each numeric `for`, by its base local: the locals of its limit,
     /// step and loop variable, which `ForPrep` names and `ForLoop` does not.
@@ -171,6 +179,8 @@ impl<'a> FunctionEmitter<'a> {
             boxed: HashSet::new(),
             child_upvalue_sources: Vec::new(),
             entry_allocas: String::new(),
+            result_slot: None,
+            argv_len: 0,
             next_label: 0,
             for_locals: HashMap::new(),
             for_first: HashMap::new(),
@@ -215,7 +225,14 @@ impl<'a> FunctionEmitter<'a> {
     /// out-pointer, and returns the register holding that value.
     fn rt_call(&mut self, func: &str, args: &[RtArg]) -> String {
         let params = self.rt_params(args);
-        let slot = self.entry_alloca("%NykVal");
+        let slot = match &self.result_slot {
+            Some(slot) => slot.clone(),
+            None => {
+                let slot = self.entry_alloca("%NykVal");
+                self.result_slot = Some(slot.clone());
+                slot
+            }
+        };
         let sep = if params.is_empty() { "" } else { ", " };
         let _ = writeln!(
             self.out,
@@ -325,16 +342,16 @@ impl<'a> FunctionEmitter<'a> {
         merged
     }
 
-    /// Stores `args` into a `[N x %NykVal]` array allocated in the entry
-    /// block and returns a pointer to it (`null` when there are none).
+    /// Stores `args` into the function's argument array and returns a
+    /// pointer to it (`null` when there are none). They are evaluated by
+    /// now, so no other call needs the array before this one returns.
     fn emit_argv(&mut self, args: &[String]) -> String {
         if args.is_empty() {
             return "null".to_string();
         }
-        let ty = format!("[{} x %NykVal]", args.len());
-        let argv = self.entry_alloca(&ty);
-        self.store_values(&argv, args);
-        argv
+        self.argv_len = self.argv_len.max(args.len());
+        self.store_values("%argv", args);
+        "%argv".to_string()
     }
 
     /// The size in bytes of a `%NykVal`, as a register.
@@ -1526,6 +1543,13 @@ impl<'a> FunctionEmitter<'a> {
         }
 
         self.out.push_str("}\n");
+        if self.argv_len > 0 {
+            let _ = writeln!(
+                self.entry_allocas,
+                "  %argv = alloca [{} x %NykVal]",
+                self.argv_len
+            );
+        }
         self.out.insert_str(entry_pos, &self.entry_allocas);
 
         let mut combined = child_defs;

@@ -147,6 +147,7 @@ print(y, v, bump(), va(1))";
             "arith_mm",
             "compare_mm",
             "finish",
+            "gc_init",
         ] {
             assert!(declared.iter().any(|d| d == name), "{} not declared", name);
             assert!(
@@ -156,7 +157,7 @@ print(y, v, bump(), va(1))";
                 name
             );
         }
-        assert_eq!(declared.len(), 28, "{:?}", declared);
+        assert_eq!(declared.len(), 29, "{:?}", declared);
         // The small helpers stay defined, so they still inline.
         for helper in ["mk_int", "truthy", "as_f64", "add", "idiv", "eq", "lt"] {
             assert!(
@@ -317,14 +318,25 @@ print(y, v, bump(), va(1))";
     }
 
     #[test]
+    fn test_main_starts_the_collector_above_the_program() {
+        let ll = emit("print(1)");
+        let main = function_body(&ll, "main");
+        let init = main.find("@__nyk_gc_init(ptr %stack_base)").unwrap();
+        let call = main.find("@nyk_main(").unwrap();
+        assert!(init < call, "{}", main);
+        assert!(main[call..].lines().next().unwrap().ends_with("noinline"));
+    }
+
+    #[test]
     fn test_call_dyn_gets_its_arguments_in_an_entry_block_array() {
         let ll = emit("local v = Vector3.new(8, 1, 8)\nlocal m = require(\"@pkg/janis/khione\")");
         let main = function_body(&ll, "nyk_main");
         let entry = &main[..main.find("bb0:").expect("no bb0")];
-        assert!(entry.contains("alloca [3 x %NykVal]"), "{}", main);
-        assert!(entry.contains("alloca [1 x %NykVal]"), "{}", main);
-        assert!(main.contains(", i32 3, ptr %t"), "{}", main);
-        assert!(main.contains(", i32 1, ptr %t"), "{}", main);
+        // The calls share one array, sized for the longest list.
+        assert!(entry.contains("%argv = alloca [3 x %NykVal]"), "{}", main);
+        assert_eq!(main.matches("alloca [").count(), 1, "{}", main);
+        assert!(main.contains(", i32 3, ptr %argv)"), "{}", main);
+        assert!(main.contains(", i32 1, ptr %argv)"), "{}", main);
         assert!(!main.contains("ptr null)"), "{}", main);
     }
 }

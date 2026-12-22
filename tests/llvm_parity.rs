@@ -7,6 +7,10 @@
 //!   and `neyuki build --native`, which links with `crates/nyk_rt`, built
 //!   here once with cargo.
 //!
+//! The executable runs twice, the second time with `NEYUKI_GC_STRESS=1`, which
+//! collects garbage wherever the runtime may: a value the collector does not
+//! see is freed under the program, and the two runs differ.
+//!
 //! The LLVM tools are found in `NEYUKI_LLVM_BIN` if set, else on `PATH`, and
 //! clang as `neyuki build --native` finds it (`NEYUKI_CLANG` or `clang`).
 //! Without them the tests skip, unless `NEYUKI_REQUIRE_LLVM=1` (as in CI)
@@ -197,7 +201,21 @@ fn run_llvm(dir: &Path, script: &Path, opt: &Path, mode: Mode) -> Option<Run> {
                 "build --native failed: {}",
                 String::from_utf8_lossy(&build.stderr)
             );
-            Some(Command::new(&exe).output().expect("run executable").into())
+            let run = |stress: &str| -> Run {
+                Command::new(&exe)
+                    .env("NEYUKI_GC_STRESS", stress)
+                    .output()
+                    .expect("run executable")
+                    .into()
+            };
+            let (plain, stressed) = (run("0"), run("1"));
+            assert_eq!(
+                (&plain.stdout, &plain.stderr, plain.success),
+                (&stressed.stdout, &stressed.stderr, stressed.success),
+                "collecting at every safepoint changed what {} does",
+                script.display()
+            );
+            Some(plain)
         }
     }
 }
@@ -3600,5 +3618,299 @@ err(yaml.decode, \"---\\n1\\n---\\n2\")
 err(yaml.encode, 1, { indent = 9 })
 ",
         Expect::SameAsVm,
+    );
+}
+
+/// Everything here is made many times over and counted with some slack: a
+/// stale word on the stack may keep an object or two alive, and which ones
+/// depends on the code LLVM generates.
+#[test]
+fn garbage_collection_matches_the_vm() {
+    check_extern_case(
+        "gc_semantics",
+        r#"
+print(collectgarbage(), collectgarbage("collect"), collectgarbage("isrunning"))
+collectgarbage("stop")
+print(collectgarbage("isrunning"))
+collectgarbage("restart")
+print(collectgarbage("isrunning"), type(collectgarbage("count")))
+print(pcall(collectgarbage, "nope"))
+
+-- Weak keys and values, and what is never weak: strings and functions.
+local keys = setmetatable({}, { __mode = "k" })
+local vals = setmetatable({}, { __mode = "v" })
+local kept = {}
+local function fill()
+    for i = 1, 100 do
+        keys[{}] = i
+        vals["v" .. i] = { i }
+        vals["b" .. i] = buffer.create(8)
+        vals["s" .. i] = "s" .. i
+        vals["f" .. i] = function() return i end
+    end
+    keys[kept] = "kept"
+    vals.kept = kept
+end
+pcall(fill)
+collectgarbage()
+local function count(t, prefix)
+    local n = 0
+    for k, _ in pairs(t) do
+        if type(k) ~= "string" or string.sub(k, 1, #prefix) == prefix then n = n + 1 end
+    end
+    return n
+end
+print(count(keys, "") < 10, keys[kept], count(vals, "v") < 10, count(vals, "b") < 10)
+print(count(vals, "s"), count(vals, "f"), vals.f7(), vals.s100, vals.kept == kept)
+
+-- A finalizer runs once and may bring its table back with all it leads to.
+local ran, back = 0, {}
+local function finalizers()
+    for i = 1, 100 do
+        local t = { i = i, child = { i = i } }
+        setmetatable(t, { __gc = function(x)
+            ran = ran + 1
+            back[#back + 1] = x
+            collectgarbage()
+        end })
+    end
+end
+pcall(finalizers)
+collectgarbage()
+print(ran > 90, ran <= 100, #back == ran)
+local before = ran
+for i, t in back do assert(t.child.i == t.i) end
+back = {}
+collectgarbage()
+print(ran - before < 10)
+"#,
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
+fn finalizers_run_newest_first_and_their_errors_are_raised() {
+    let Some(clang) = clang() else { return };
+    let dir = scratch_dir("gc_finalizers");
+    let script = dir.join("main.nyk");
+    std::fs::write(
+        &script,
+        r#"
+collectgarbage("stop")
+local order = {}
+local function finalizers()
+    for i = 1, 100 do
+        setmetatable({}, { __gc = function() order[#order + 1] = i end })
+    end
+end
+pcall(finalizers)
+collectgarbage()
+local sorted = true
+for i = 2, #order do sorted = sorted and order[i] < order[i - 1] end
+print(#order > 90, sorted)
+local after = 0
+local function failing()
+    for i = 1, 100 do
+        setmetatable({}, { __gc = function() after = after + 1 error("from __gc") end })
+    end
+end
+pcall(failing)
+local ok, err = pcall(collectgarbage)
+print(ok, err, after > 90)
+"#,
+    )
+    .expect("write script");
+    let exe = dir.join(if cfg!(windows) { "app.exe" } else { "app" });
+    let run = build_and_run(&script, &exe, &clang);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        run.stdout.replace("\r\n", "\n"),
+        "true\ttrue\nfalse\tfrom __gc\ttrue\n",
+        "{}",
+        run.stderr
+    );
+}
+
+/// Builds `script` natively and runs it once, without stress.
+fn build_and_run(script: &Path, exe: &Path, clang: &Path) -> Run {
+    let build = neyuki()
+        .args(["build", "--native"])
+        .arg(script)
+        .arg("-o")
+        .arg(exe)
+        .env("NEYUKI_CLANG", clang)
+        .env("NEYUKI_RT_LIB", nyk_rt())
+        .output()
+        .expect("run neyuki build --native");
+    assert!(build.status.success(), "{:?}", build);
+    Command::new(exe).output().expect("run executable").into()
+}
+
+/// Values that only a library function holds while it calls the program.
+#[test]
+fn callbacks_may_allocate_while_a_library_function_holds_values() {
+    check_extern_case(
+        "gc_callbacks",
+        r#"
+local function churn()
+    local t = {}
+    for i = 1, 20 do t[i] = { "x" .. i } end
+    return #t
+end
+local words = {}
+for i = 1, 40 do words[i] = "w" .. (i * 7 % 41) end
+table.sort(words, function(a, b) churn() return a < b end)
+print(table.concat(words, " "))
+
+print((string.gsub("one two three", "%a+", function(w) churn() return w .. "!" end)))
+print(string.format("%s %s", setmetatable({}, { __tostring = function() churn() return "a" .. churn() end }), "b" .. churn()))
+
+local json = require("@neyuki/json")
+local list = {}
+for i = 1, 5 do
+    list[i] = setmetatable({}, { __tojson = function()
+        for k = 1, 5 do list[k] = nil end
+        churn()
+        return { n = "i" .. i }
+    end })
+end
+print(json.encode(list))
+
+local obj = setmetatable({}, {
+    __index = function(_, k) churn() return k .. "?" end,
+    __call = function(_, a, b) churn() return b .. a end,
+    __concat = function(a, b) churn() return "cat" .. churn() end,
+    __pairs = function(t) churn() return next, { p = "q" .. churn() }, nil end,
+})
+print(obj["k" .. churn()], obj("a" .. churn(), "b" .. churn()), obj .. "x")
+for k, v in pairs(obj) do print(k, v) end
+print(pcall(function(...) churn() return ... end, "p" .. churn(), { 1 } ~= nil))
+print(xpcall(function() error("e" .. churn()) end, function(m) churn() return type(m) end))
+print(select(2, (function(...) churn() return ... end)("s" .. churn(), "t" .. churn())))
+
+-- A string key assigned again through an equal string: the table must keep
+-- the one it finds the entry by.
+local t = {}
+t["key" .. churn()] = 1
+t["key" .. churn()] = 2
+churn()
+print(t.key20, next(t))
+"#,
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
+fn coroutines_and_tasks_keep_what_they_hold() {
+    check_extern_case(
+        "gc_coroutines",
+        r#"
+local function churn()
+    local t = {}
+    for i = 1, 20 do t[i] = { "x" .. i } end
+    return #t
+end
+local function gen(name)
+    return coroutine.create(function(a)
+        local held = { name .. a }
+        local got = coroutine.yield(held[1] .. "-" .. churn())
+        churn()
+        return held[1] .. got
+    end)
+end
+local a, b = gen("a"), gen("b")
+print(coroutine.resume(a, "1" .. churn()))
+print(coroutine.resume(b, "2" .. churn()))
+churn()
+print(coroutine.resume(a, "3" .. churn()))
+print(coroutine.resume(b, "4" .. churn()))
+
+-- One coroutine inside another, allocating on both stacks.
+local outer = coroutine.wrap(function()
+    local mine = "outer" .. churn()
+    local inner = coroutine.wrap(function()
+        local own = "inner" .. churn()
+        coroutine.yield(own)
+        churn()
+        coroutine.yield(own .. churn())
+    end)
+    coroutine.yield(mine .. inner())
+    coroutine.yield(mine .. inner())
+end)
+print(outer(), churn(), outer())
+
+-- A coroutine that is only reachable through the scheduler.
+for i = 1, 3 do
+    task.spawn(function(name)
+        local held = { name .. i }
+        task.wait(0.001 * i)
+        churn()
+        print(held[1])
+    end, "task" .. churn())
+end
+task.defer(function(v) churn() print(v) end, "deferred" .. churn())
+task.wait(0.05)
+print("end")
+"#,
+        Expect::SameAsVm,
+    );
+}
+
+/// Each loop would need gigabytes, or more stacks than the system maps, if
+/// what it drops were not freed.
+#[test]
+fn memory_stays_bounded() {
+    let Some(clang) = clang() else { return };
+    let dir = scratch_dir("gc_bounded");
+    let script = dir.join("main.nyk");
+    std::fs::write(
+        &script,
+        r#"
+local function bounded(name)
+    print(name, collectgarbage("count") < 64 * 1024)
+end
+for i = 1, 200 do
+    local big = table.create(1000000, i)
+    assert(big[5] == i)
+end
+bounded("tables")
+for i = 1, 300 do
+    local s = string.rep("x", 10000000)
+    assert(#s == 10000000)
+end
+bounded("strings")
+for i = 1, 300 do
+    local b = buffer.create(10000000)
+    assert(buffer.len(b) == 10000000)
+end
+bounded("buffers")
+local function list(length)
+    local node = nil
+    for i = 1, length do node = { next = node } end
+    return node
+end
+for i = 1, 30 do assert(list(100000).next ~= nil) end
+bounded("lists")
+for i = 1, 40000 do
+    local co = coroutine.wrap(function() coroutine.yield(i) end)
+    assert(co() == i)
+end
+bounded("coroutines")
+for i = 1, 1000000 do
+    local t = {}
+    t.f = function() return t end
+end
+bounded("cycles")
+"#,
+    )
+    .expect("write script");
+    let exe = dir.join(if cfg!(windows) { "app.exe" } else { "app" });
+    let run = build_and_run(&script, &exe, &clang);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        run.stdout.replace("\r\n", "\n"),
+        "tables\ttrue\nstrings\ttrue\nbuffers\ttrue\nlists\ttrue\ncoroutines\ttrue\ncycles\ttrue\n",
+        "{}",
+        run.stderr
     );
 }

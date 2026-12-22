@@ -53,18 +53,25 @@
 //! variable. A cell is a heap [`NykVal`], shared by the closures that
 //! capture the variable and the function that declared it. The generated
 //! code calls through word 0 and reads and writes the cells of its own
-//! locals; closures and cells, like strings, are never freed yet.
+//! locals. A function that captures nothing has a static object instead.
 //!
 //! # Tables
 //!
-//! A table (tag 5) points to a leaked [`Table`]: a growable array part for
+//! A table (tag 5) points to a [`Table`]: a growable array part for
 //! keys `1..=n` and a hash map for every other key, split and trimmed like
 //! the VM's so `#t`, nil keys, NaN keys, `t[1.0]` and deterministic `next`
 //! iteration order behave the same. Its address is its identity, so `==`
 //! stays pointer equality, and its elements are plain [`NykVal`]s, so it
-//! holds strings, functions and other tables alike. Tables are never freed
-//! yet, like strings and closures. Tables can be frozen (`table.freeze`)
-//! and have metatables (see "metatables" below).
+//! holds strings, functions and other tables alike. Tables can be frozen
+//! (`table.freeze`) and have metatables (see "metatables" below).
+//!
+//! # Memory
+//!
+//! Strings, tables, closures, cells and buffers live in the garbage
+//! collected heap of `gc.rs`, which finds the values the generated code and
+//! this runtime use on the machine stack. Code here that calls back into the
+//! program while it holds values in a `Vec` must register them with
+//! [`gc::with_roots`].
 //!
 //! `src/compiler/llvm/runtime.rs` in the `neyuki` crate declares the same
 //! signatures.
@@ -73,6 +80,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
@@ -85,6 +93,7 @@ mod cryptolib;
 mod csvlib;
 mod extlib;
 mod fslib;
+mod gc;
 mod httplib;
 mod iolib;
 mod jsonlib;
@@ -109,7 +118,7 @@ pub const TAG_FN: u8 = 6;
 pub const TAG_BUILTIN_PRINT: u8 = 7;
 /// A function of this runtime; `raw` is its index in [`NATIVES`].
 pub const TAG_NATIVE: u8 = 8;
-/// A buffer of bytes; `raw` points to a leaked `Vec<u8>`.
+/// A buffer of bytes; `raw` points to a `Vec<u8>`.
 pub const TAG_BUFFER: u8 = 9;
 /// Internal snapshot table stored in `*state` by [`table_for_step`].
 /// Distinct from [`TAG_TABLE`] so a user table in `*state` is never mutated.
@@ -158,15 +167,10 @@ impl NykVal {
         self.tag != TAG_NIL && !(self.tag == TAG_BOOL && self.raw == 0)
     }
 
-    /// A string value owning a copy of `bytes`. Strings are NUL-terminated
-    /// for the generated code and are never freed (there is no collector
-    /// yet).
+    /// A string value owning a copy of `bytes`, NUL-terminated for the
+    /// generated code.
     fn string(bytes: &[u8]) -> Self {
-        let mut buf = Vec::with_capacity(bytes.len() + 1);
-        buf.extend_from_slice(bytes);
-        buf.push(0);
-        let ptr = Box::leak(buf.into_boxed_slice()).as_ptr();
-        NykVal::new(TAG_STRING, ptr as usize as i64)
+        gc::new_string(bytes)
     }
 
     /// The bytes of a string value, without the NUL.
@@ -174,7 +178,9 @@ impl NykVal {
     /// # Safety
     ///
     /// `self` must be a string value whose `raw` points to a NUL-terminated
-    /// string that lives for the rest of the program, as all of them do.
+    /// string, and the result must not be used once the string is garbage:
+    /// it does not keep the string alive in a place the collector does not
+    /// look, such as a `Vec`.
     unsafe fn str_bytes(&self) -> &'static [u8] {
         // SAFETY: guaranteed by the caller.
         unsafe { CStr::from_ptr(self.raw as usize as *const c_char) }.to_bytes()
@@ -255,7 +261,7 @@ fn fail(msg: &str) -> ! {
 // [`Raised`]: through this runtime's functions, which are `extern
 // "C-unwind"`, and through the generated code, which LLVM gives unwind
 // tables because nothing in it is `nounwind`. Nothing needs cleaning up on
-// the way, since values are never freed. An error that nothing catches
+// the way, since the collector frees the values. An error that nothing catches
 // prints and exits right where it is raised, as it did before `pcall`
 // existed, so the generated `main` never sees an unwind.
 
@@ -271,12 +277,14 @@ fn stack_state() -> corolib::StackState {
     corolib::StackState {
         catchers: CATCHERS.get(),
         callbacks: CALLBACKS.get(),
+        roots: gc::roots_head(),
     }
 }
 
 fn set_stack_state(state: corolib::StackState) {
     CATCHERS.set(state.catchers);
     CALLBACKS.set(state.callbacks);
+    gc::set_roots_head(state.roots);
 }
 
 /// The payload of an unwinding runtime error: its message.
@@ -392,7 +400,8 @@ pub unsafe extern "C-unwind" fn __nyk_global_set(name: *const c_char, tag: u8, r
 /// A new cell holding `(tag, raw)`.
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn __nyk_cell_new(tag: u8, raw: i64) -> *mut NykVal {
-    Box::into_raw(Box::new(NykVal::new(tag, raw)))
+    gc::safepoint();
+    gc::new_cell(NykVal::new(tag, raw))
 }
 
 /// The cell of upvalue `idx` of the closure object `env`.
@@ -418,7 +427,7 @@ pub unsafe extern "C-unwind" fn __nyk_upval_get(
     env: *const *mut NykVal,
     idx: u32,
 ) {
-    // SAFETY: guaranteed by the caller; cells stay valid forever.
+    // SAFETY: guaranteed by the caller; the closure keeps its cells.
     unsafe { put(out, *__nyk_upval_cell(env, idx)) }
 }
 
@@ -434,7 +443,7 @@ pub unsafe extern "C-unwind" fn __nyk_upval_set(
     tag: u8,
     raw: i64,
 ) {
-    // SAFETY: guaranteed by the caller; cells stay valid forever.
+    // SAFETY: guaranteed by the caller; the closure keeps its cells.
     unsafe { *__nyk_upval_cell(env, idx) = NykVal::new(tag, raw) }
 }
 
@@ -705,8 +714,8 @@ fn native_require(args: &[NykVal]) -> Cow<'_, [NykVal]> {
 
 // ---- tables ------------------------------------------------------------------------
 
-/// A key of the hash part. Strings compare by content (they are leaked, so
-/// the slice lives forever), numbers by value after [`normalize_key`], and
+/// A key of the hash part. Strings compare by content (the slice is that of
+/// the key stored next to it, which keeps the string alive), numbers by value after [`normalize_key`], and
 /// everything else by identity.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
@@ -760,10 +769,10 @@ fn normalize_key(key: NykVal) -> Result<NykVal, &'static str> {
 /// and a hash part for every other key. `#t` is the length of the array
 /// part, so it matches the VM, `nil` holes included.
 ///
-/// A table lives in a leaked allocation and its [`NykVal`] (tag
+/// A table lives in the collected heap and its [`NykVal`] (tag
 /// [`TAG_TABLE`]) holds the address, which never changes: two values are
 /// the same table exactly when their `raw` is equal. The table can hold any
-/// [`NykVal`], including tables and functions. Nothing is freed yet. Generated
+/// [`NykVal`], including tables and functions. Generated
 /// code is single-threaded, so there is no locking.
 #[derive(Default)]
 struct Table {
@@ -784,9 +793,25 @@ struct Table {
     meta: Option<*mut Table>,
     /// The coroutine this table is the handle of (see `corolib.rs`).
     thread: Option<usize>,
+    /// Whether the collector knows, or knew, of its `__gc`, which runs only
+    /// once.
+    finalizer_known: bool,
 }
 
 impl Table {
+    /// The memory of its two parts, about.
+    fn outside_bytes(&self) -> usize {
+        self.array.capacity() * size_of::<NykVal>()
+            + self.hash.capacity() * size_of::<(Key, (NykVal, NykVal))>()
+    }
+
+    /// Appends `val` to the array part.
+    fn push(&mut self, val: NykVal) {
+        let before = self.array.capacity();
+        self.array.push(val);
+        gc::grew((self.array.capacity() - before) * size_of::<NykVal>());
+    }
+
     fn get(&self, key: NykVal) -> NykVal {
         let Ok(key) = normalize_key(key) else {
             return NykVal::NIL;
@@ -817,7 +842,7 @@ impl Table {
                 if val.tag == TAG_NIL {
                     self.hash.remove(&Key::of(key));
                 } else {
-                    self.array.push(val);
+                    self.push(val);
                     self.absorb();
                 }
                 return Ok(());
@@ -831,7 +856,16 @@ impl Table {
             if matches!(k, Key::Int(i) if i >= 1 && i as u64 <= self.array_peak as u64) {
                 self.array_peak = 0;
             }
-            self.hash.insert(k, (key, val));
+            let before = self.hash.capacity();
+            match self.hash.entry(k) {
+                // The map keeps the key it has, so the value beside it must
+                // stay that key too: it is what keeps a string's bytes alive.
+                Entry::Occupied(mut entry) => entry.get_mut().1 = val,
+                Entry::Vacant(entry) => {
+                    entry.insert((key, val));
+                }
+            }
+            gc::grew((self.hash.capacity() - before) * size_of::<(Key, (NykVal, NykVal))>());
         }
         Ok(())
     }
@@ -850,7 +884,7 @@ impl Table {
         while !self.hash.is_empty() {
             let next = Key::Int(self.array.len() as i64 + 1);
             match self.hash.remove(&next) {
-                Some((_, val)) => self.array.push(val),
+                Some((_, val)) => self.push(val),
                 None => break,
             }
         }
@@ -1014,14 +1048,14 @@ unsafe fn table_mut<'a>(val: NykVal, write: bool) -> Result<&'a mut Table, Strin
 /// `out` must be valid for writing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn __nyk_table_new(out: *mut NykVal, array_cap: u32, fields_cap: u32) {
-    let table = Box::new(Table {
+    gc::safepoint();
+    let table = args::table_of(Table {
         array: Vec::with_capacity(array_cap as usize),
         hash: HashMap::with_capacity(fields_cap as usize),
         ..Table::default()
     });
-    let ptr = Box::into_raw(table);
     // SAFETY: guaranteed by the caller.
-    unsafe { put(out, NykVal::new(TAG_TABLE, ptr as usize as i64)) }
+    unsafe { put(out, table) }
 }
 
 /// `t[k]`, through `__index` (see [`index`]).
@@ -1077,7 +1111,7 @@ pub unsafe extern "C-unwind" fn __nyk_table_append(t_tag: u8, t_raw: i64, v_tag:
     }
     // SAFETY: guaranteed by the caller.
     match unsafe { table_mut(NykVal::new(t_tag, t_raw), true) } {
-        Ok(table) => table.array.push(NykVal::new(v_tag, v_raw)),
+        Ok(table) => table.push(NykVal::new(v_tag, v_raw)),
         Err(msg) => fail(&msg),
     }
 }
@@ -1091,8 +1125,7 @@ pub unsafe extern "C-unwind" fn __nyk_table_append(t_tag: u8, t_raw: i64, v_tag:
 // and `>=`), calls (`__call`), `#` (`__len`), `tostring` and `print`
 // (`__tostring`) and `pairs` (`__pairs`); `__metatable` protects it. A
 // binary operator takes the left operand's metamethod, else the right's.
-// `__mode` and `__gc` do nothing, since nothing is ever collected. The
-// arithmetic and comparison operators are inline in the generated code,
+// `__mode` and `__gc` are the collector's (see `gc.rs`). The arithmetic and comparison operators are inline in the generated code,
 // which calls `__nyk_arith_mm` and `__nyk_compare_mm` only when an operand
 // is a table.
 
@@ -1222,9 +1255,9 @@ fn call_table(callee: NykVal, call_args: &[NykVal]) -> u32 {
     for _ in 0..MAX_META_CHAIN {
         if callee.tag != TAG_TABLE {
             // SAFETY: `args` holds `args.len()` values.
-            return unsafe {
+            return gc::with_roots(&args, || unsafe {
                 __nyk_call_dyn(callee.tag, callee.raw, args.len() as u32, args.as_ptr())
-            };
+            });
         }
         let Some(handler) = metamethod(callee, c"__call") else {
             fail("attempted to call non-function (table)");
@@ -1267,6 +1300,7 @@ fn native_setmetatable(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     };
     // SAFETY: table values point to tables of this runtime.
     unsafe { (*(tbl.raw as usize as *mut Table)).meta = meta };
+    gc::watch_finalizer(tbl.raw as usize as *mut Table);
     Cow::Owned(vec![tbl])
 }
 
@@ -1398,6 +1432,7 @@ pub unsafe extern "C-unwind" fn __nyk_concat(
     b_tag: u8,
     b_raw: i64,
 ) {
+    gc::safepoint();
     let (a, b) = (NykVal::new(a_tag, a_raw), NykVal::new(b_tag, b_raw));
     let val = if (a.tag == TAG_TABLE || b.tag == TAG_TABLE)
         && let Some(handler) = binary_metamethod(a, b, c"__concat")
@@ -1455,15 +1490,15 @@ pub unsafe extern "C-unwind" fn __nyk_closure(
     ncaps: u32,
     caps: *const *mut c_void,
 ) {
-    let mut object = Vec::with_capacity(ncaps as usize + 1);
-    object.push(fn_ptr);
-    if ncaps > 0 {
+    gc::safepoint();
+    let cells = if ncaps == 0 {
+        &[]
+    } else {
         // SAFETY: guaranteed by the caller.
-        object.extend_from_slice(unsafe { std::slice::from_raw_parts(caps, ncaps as usize) });
-    }
-    let ptr = Box::leak(object.into_boxed_slice()).as_ptr();
+        unsafe { std::slice::from_raw_parts(caps, ncaps as usize) }
+    };
     // SAFETY: guaranteed by the caller.
-    unsafe { put(out, NykVal::new(TAG_FN, ptr as usize as i64)) }
+    unsafe { put(out, gc::new_closure(fn_ptr, cells)) }
 }
 
 /// A builtin of this runtime: its arguments in, all its results out.
@@ -1650,6 +1685,11 @@ static NATIVES: &[NativeEntry] = &[
         name: "getmetatable",
         global: true,
         func: Func::Core(native_getmetatable),
+    },
+    NativeEntry {
+        name: "collectgarbage",
+        global: true,
+        func: Func::Lib(gc::collectgarbage),
     },
 ];
 
@@ -2195,6 +2235,7 @@ pub unsafe extern "C-unwind" fn __nyk_call_dyn(
         }
         _ => {}
     }
+    gc::safepoint();
     let entry = match tag {
         TAG_NATIVE => usize::try_from(raw).ok().and_then(native_entry),
         TAG_TABLE => {
@@ -2206,7 +2247,7 @@ pub unsafe extern "C-unwind" fn __nyk_call_dyn(
                 let mut with_self = Vec::with_capacity(call_args.len() + 1);
                 with_self.push(callee);
                 with_self.extend_from_slice(call_args);
-                return set_results(&call_native(entry, &with_self));
+                return gc::with_roots(&with_self, || set_results(&call_native(entry, &with_self)));
             }
             return call_table(callee, call_args);
         }
@@ -2241,8 +2282,10 @@ fn call_value(f: NykVal, call_args: &[NykVal]) -> Vec<NykVal> {
 /// Calls `f` like [`call_value`], but as part of the program rather than a
 /// native callback: a coroutine's function, which may yield.
 fn call_direct(f: NykVal, call_args: &[NykVal]) -> Vec<NykVal> {
-    // SAFETY: `call_args` holds `call_args.len()` values.
-    let n = unsafe { __nyk_call_dyn(f.tag, f.raw, call_args.len() as u32, call_args.as_ptr()) };
+    let n = gc::with_roots(call_args, || {
+        // SAFETY: `call_args` holds `call_args.len()` values.
+        unsafe { __nyk_call_dyn(f.tag, f.raw, call_args.len() as u32, call_args.as_ptr()) }
+    });
     if n == 0 {
         return Vec::new();
     }
@@ -2360,10 +2403,10 @@ unsafe fn table_for_step(table_val: NykVal, state: *mut NykVal, retc: u32) -> u3
         }
         let mut keys = table.sorted_hash_keys();
         keys.reverse();
-        let snapshot = Box::into_raw(Box::new(Table {
+        let snapshot = gc::new_table(Table {
             array: keys,
             ..Table::default()
-        }));
+        });
         // SAFETY: guaranteed by the caller.
         unsafe { *state = NykVal::new(TAG_ITER_SNAPSHOT, snapshot as usize as i64) };
         snapshot
@@ -2407,6 +2450,7 @@ pub unsafe extern "C-unwind" fn __nyk_tfor_step(
     ctrl: *mut NykVal,
     retc: u32,
 ) -> u32 {
+    gc::safepoint();
     // SAFETY: guaranteed by the caller.
     let base_val = unsafe { *base };
     // SAFETY: guaranteed by the caller.
@@ -2440,6 +2484,26 @@ pub unsafe extern "C-unwind" fn __nyk_tfor_step(
     let call_args = [state_val, ctrl_val];
     // SAFETY: `call_args` holds 2 values.
     unsafe { __nyk_call_dyn(base_val.tag, base_val.raw, 2, call_args.as_ptr()) }
+}
+
+/// Marks the values that this runtime itself holds on to.
+fn mark_roots(marker: &mut gc::Marker) {
+    marker.mark_all(
+        globals()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values(),
+    );
+    MODULES.with_borrow(|modules| {
+        for state in modules.state.values() {
+            let (ModuleState::Loading(val) | ModuleState::Done(val)) = state;
+            marker.mark(*val);
+        }
+    });
+    stdlib::mark_roots(marker);
+    jsonlib::mark_roots(marker);
+    extlib::mark_roots(marker);
+    tasklib::mark_roots(marker);
 }
 
 #[cfg(test)]

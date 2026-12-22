@@ -3,8 +3,8 @@
 //! (`fs.readBuffer`). Offsets are 0-based; numbers are little-endian unless
 //! the optional last argument `bigEndian` is true.
 //!
-//! A buffer value (tag [`TAG_BUFFER`]) points to a leaked `Vec<u8>`, which
-//! like tables is never freed yet; its address is its identity.
+//! A buffer value (tag [`TAG_BUFFER`]) points to a `Vec<u8>` in the collected
+//! heap; its address is its identity.
 
 use std::ops::Range;
 
@@ -20,7 +20,7 @@ const MAX_SIZE: usize = 1024 * 1024 * 1024;
 
 /// A new buffer value holding `data`.
 pub(crate) fn new_buffer(data: Vec<u8>) -> NykVal {
-    NykVal::new(TAG_BUFFER, Box::into_raw(Box::new(data)) as usize as i64)
+    crate::gc::new_buffer(data)
 }
 
 /// The bytes of a buffer value.
@@ -357,7 +357,9 @@ pub(crate) fn resize(args: &[NykVal]) -> Res {
     let b = buffer_arg(args, 0, "b")?;
     let size = size_arg(args, 1, "size")?;
     check_size(size)?;
+    let before = b.capacity();
     b.resize(size, 0);
+    crate::gc::grew(b.capacity() - before);
     Ok(vec![arg(args, 0)])
 }
 

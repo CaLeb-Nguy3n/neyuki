@@ -34,8 +34,9 @@ pub(crate) fn number_arg(args: &[NykVal], index: usize, name: &str) -> Result<f6
 
 /// The bytes of a string value.
 pub(crate) fn bytes_of(val: NykVal) -> Option<&'static [u8]> {
-    // SAFETY: string values come from the program or this runtime, and live
-    // for the rest of the program.
+    // SAFETY: string values come from the program or this runtime, and the
+    // caller has `val`, which keeps the string alive, for as long as it uses
+    // the bytes.
     (val.tag == TAG_STRING).then(|| unsafe { val.str_bytes() })
 }
 
@@ -139,7 +140,7 @@ pub(crate) fn array(values: Vec<NykVal>) -> NykVal {
 
 /// A table value for `table`.
 pub(crate) fn table_of(table: Table) -> NykVal {
-    NykVal::new(TAG_TABLE, Box::into_raw(Box::new(table)) as usize as i64)
+    NykVal::new(TAG_TABLE, crate::gc::new_table(table) as usize as i64)
 }
 
 /// Sets the string key `key` of `table`.

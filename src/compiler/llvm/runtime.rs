@@ -61,6 +61,14 @@
 //! as the callee's hidden first parameter `%env`; it reads and writes cells
 //! of its own locals directly, and upvalues only through `__nyk_upval_*`.
 //! A function that captures nothing has a static object `@<fn>.closure`.
+//!
+//! # Garbage collection
+//!
+//! The external runtime frees what the program no longer refers to. It finds
+//! the values in use on the machine stack and in registers by itself (see
+//! `crates/nyk_rt/src/gc.rs`), from the address that `main` passes
+//! `__nyk_gc_init` down, so the generated code only has to keep a value's raw
+//! bits whole, and to read the return area before it allocates or calls.
 
 use std::fmt::Write;
 
@@ -121,6 +129,7 @@ declare void @__nyk_asset(ptr, ptr, i64)
 declare void @__nyk_arith_mm(ptr, i32, i8 zeroext, i64, i8 zeroext, i64)
 declare i32 @__nyk_compare_mm(i32, i8 zeroext, i64, i8 zeroext, i64)
 declare void @__nyk_finish()
+declare void @__nyk_gc_init(ptr)
 
 "#;
 
@@ -381,6 +390,11 @@ order:
 ; Called once the main chunk returns. Tasks exist in libnyk_rt only, so
 ; there is nothing left to run.
 define internal void @__nyk_finish() {
+  ret void
+}
+
+; Nothing is collected here; what the functions above allocate is never freed.
+define internal void @__nyk_gc_init(ptr %stack_base) {
   ret void
 }
 

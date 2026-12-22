@@ -1,7 +1,9 @@
 //! The `table` library, ported from the VM's `src/vm/libs/table.rs`.
 
 use crate::args::{arg, array, bytes_of, int_arg, opt_int_arg, table_arg, table_of};
-use crate::{NykVal, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, Table, call_value, mathlib, to_text};
+use crate::{
+    NykVal, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, Table, call_value, gc, mathlib, to_text,
+};
 
 type Res = Result<Vec<NykVal>, String>;
 
@@ -61,7 +63,7 @@ pub(crate) fn insert(args: &[NykVal]) -> Res {
     match args.len() {
         0 | 1 => Err("insert expects a value".to_string()),
         2 => {
-            t.array.push(args[1]);
+            t.push(args[1]);
             t.absorb();
             Ok(Vec::new())
         }
@@ -75,7 +77,9 @@ pub(crate) fn insert(args: &[NykVal]) -> Res {
                     len + 1
                 ));
             }
+            let before = t.array.capacity();
             t.array.insert((pos - 1) as usize, args[2]);
+            gc::grew((t.array.capacity() - before) * size_of::<NykVal>());
             t.absorb();
             Ok(Vec::new())
         }
@@ -238,7 +242,7 @@ pub(crate) fn clear(args: &[NykVal]) -> Res {
 /// A shallow copy with the same metatable, never frozen.
 pub(crate) fn clone(args: &[NykVal]) -> Res {
     let t = table_arg(args, 0, "t")?;
-    Ok(vec![table_of(Table {
+    let copy = table_of(Table {
         array: t.array.clone(),
         hash: t.hash.clone(),
         array_peak: t.array_peak,
@@ -247,7 +251,10 @@ pub(crate) fn clone(args: &[NykVal]) -> Res {
         meta: t.meta,
         // A copy of a coroutine handle is not one, as in the VM.
         thread: None,
-    })])
+        finalizer_known: false,
+    });
+    gc::watch_finalizer(copy.raw as usize as *mut Table);
+    Ok(vec![copy])
 }
 
 /// Stable bottom-up merge sort with a fallible "a sorts before b" test.
@@ -317,13 +324,17 @@ pub(crate) fn sort(args: &[NykVal]) -> Res {
             merge_sort(&mut items, default_before)
         }
     } else {
-        merge_sort(&mut items, |a, b| {
-            Ok(call_value(cmp, &[a, b])
-                .first()
-                .is_some_and(|v| v.is_truthy()))
+        // The table does not hold the items meanwhile, and sorting moves
+        // them between two vectors.
+        gc::with_roots(&items.clone(), || {
+            merge_sort(&mut items, |a, b| {
+                Ok(call_value(cmp, &[a, b])
+                    .first()
+                    .is_some_and(|v| v.is_truthy()))
+            })
         })
     };
-    // SAFETY: the table outlives the program; nothing else holds a borrow.
+    // SAFETY: the arguments keep the table; nothing else holds a borrow.
     let t = unsafe { &mut *(arg(args, 0).raw as usize as *mut Table) };
     t.array = items;
     result.map(|_| Vec::new())

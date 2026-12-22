@@ -17,15 +17,19 @@
 //! unwind to the edge of its stack, where `resume` turns them into `false`
 //! and the message. Each stack has its own count of the `pcall`s running on
 //! it and of the native callbacks it is inside ([`StackState`]), swapped in
-//! and out with the stack.
+//! and out with the stack, like its list of [`gc::with_roots`].
+//!
+//! The collector closes a suspended coroutine whose handle is garbage
+//! ([`close_unreachable`]) and forgets the coroutines that go with it.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
-use corosensei::stack::DefaultStack;
+use corosensei::stack::{DefaultStack, Stack};
 use corosensei::{Coroutine, CoroutineResult, Yielder};
 
 use crate::args::{set_field, table_of};
-use crate::{NykVal, TAG_TABLE, Table, is_callable, protect, raise, stack_state};
+use crate::{NykVal, TAG_TABLE, Table, gc, is_callable, protect, raise, stack_state, tasklib};
 
 /// The stack of each coroutine. Native code runs on it, the program's and
 /// the extensions' (a game loop renders from a task), so it is as large as a
@@ -66,6 +70,8 @@ pub(crate) struct StackState {
     pub(crate) catchers: u32,
     /// How many native callbacks the stack is inside.
     pub(crate) callbacks: u32,
+    /// Its innermost [`gc::with_roots`] (see [`gc::roots_head`]).
+    pub(crate) roots: usize,
 }
 
 struct Co {
@@ -77,10 +83,28 @@ struct Co {
     /// Its stack's state while another stack runs.
     saved: StackState,
     handle: NykVal,
+    /// What it runs, which is only on its stack once it has started.
+    func: NykVal,
+    /// The high end of its stack, and how far down the stack goes while
+    /// another one runs (the high end until it has started).
+    base: usize,
+    low: usize,
+    /// The coroutine that resumed it last, or `None` for the main program.
+    caller: Option<usize>,
 }
 
 thread_local! {
-    static COROUTINES: RefCell<Vec<Co>> = const { RefCell::new(Vec::new()) };
+    /// Every coroutine that has a handle, by id.
+    static COROUTINES: RefCell<HashMap<usize, Co>> = RefCell::new(HashMap::new());
+    static NEXT_ID: Cell<usize> = const { Cell::new(0) };
+    /// The main program's state while a coroutine runs.
+    static MAIN_STATE: Cell<StackState> = const {
+        Cell::new(StackState {
+            catchers: 0,
+            callbacks: 0,
+            roots: 0,
+        })
+    };
     /// The running coroutine, or `None` in the main program.
     static CURRENT: Cell<Option<usize>> = const { Cell::new(None) };
 }
@@ -98,11 +122,12 @@ fn coroutine_id(val: Option<&NykVal>, func: &str) -> Result<Option<usize>, Strin
 
 /// The handle of a new suspended coroutine that will run `func`.
 pub(crate) fn new_coroutine(func: NykVal) -> NykVal {
-    let id = COROUTINES.with_borrow(Vec::len);
+    let id = NEXT_ID.replace(NEXT_ID.get() + 1);
     let stack = DefaultStack::new(STACK_SIZE)
         .unwrap_or_else(|err| crate::fail(&format!("cannot allocate a coroutine stack: {}", err)));
+    let base = stack.base().get();
     let body = Coroutine::with_stack(stack, move |yielder: &Yielder<_, _>, args: Vec<NykVal>| {
-        COROUTINES.with_borrow_mut(|cos| cos[id].yielder = yielder);
+        with_co(id, |co| co.yielder = yielder);
         // The coroutine's own function, not a native callback: it may yield.
         protect(|| crate::call_direct(func, &args))
     });
@@ -112,31 +137,40 @@ pub(crate) fn new_coroutine(func: NykVal) -> NykVal {
     handle.frozen = true;
     handle.thread = Some(id);
     let handle = table_of(handle);
-    COROUTINES.with_borrow_mut(|cos| {
-        cos.push(Co {
-            status: Status::Suspended,
-            body: Some(body),
-            yielder: std::ptr::null(),
-            saved: StackState::default(),
-            handle,
-        })
-    });
+    gc::grew(gc::COROUTINE_COST);
+    let co = Co {
+        status: Status::Suspended,
+        body: Some(body),
+        yielder: std::ptr::null(),
+        saved: StackState::default(),
+        handle,
+        func,
+        base,
+        low: base,
+        caller: None,
+    };
+    COROUTINES.with_borrow_mut(|cos| cos.insert(id, co));
     handle
 }
 
+/// Runs `f` on coroutine `id`, which exists as long as its handle does.
+fn with_co<T>(id: usize, f: impl FnOnce(&mut Co) -> T) -> T {
+    COROUTINES.with_borrow_mut(|cos| f(cos.get_mut(&id).expect("a coroutine with a handle")))
+}
+
 fn status_of(id: usize) -> Status {
-    COROUTINES.with_borrow(|cos| cos[id].status)
+    with_co(id, |co| co.status)
 }
 
 fn set_status(id: usize, status: Status) {
-    COROUTINES.with_borrow_mut(|cos| cos[id].status = status);
+    with_co(id, |co| co.status = status);
 }
 
 /// The running coroutine's handle, if `coroutine.yield` would succeed here:
 /// inside a coroutine and not inside a native callback.
 pub(crate) fn yieldable() -> Option<NykVal> {
     let id = CURRENT.get()?;
-    (stack_state().callbacks == 0).then(|| COROUTINES.with_borrow(|cos| cos[id].handle))
+    (stack_state().callbacks == 0).then(|| with_co(id, |co| co.handle))
 }
 
 /// Resumes the coroutine of `handle` with `args`: `Ok` with what it yielded
@@ -151,9 +185,7 @@ pub(crate) fn resume(handle: NykVal, args: Vec<NykVal>) -> Result<Vec<NykVal>, V
     if status != Status::Suspended {
         return Err(format!("cannot resume {} coroutine", status.name()).into_bytes());
     }
-    let mut body = COROUTINES
-        .with_borrow_mut(|cos| cos[id].body.take())
-        .expect("a suspended coroutine has its stack");
+    let mut body = with_co(id, |co| co.body.take()).expect("a suspended coroutine has its stack");
 
     /// Gives the resumer its state back, however the coroutine stopped.
     struct Switch {
@@ -164,40 +196,54 @@ pub(crate) fn resume(handle: NykVal, args: Vec<NykVal>) -> Result<Vec<NykVal>, V
     impl Drop for Switch {
         fn drop(&mut self) {
             let inner = stack_state();
-            COROUTINES.with_borrow_mut(|cos| {
-                cos[self.id].saved = inner;
-                if let Some(caller) = self.caller {
-                    cos[caller].status = Status::Running;
-                }
-            });
+            with_co(self.id, |co| co.saved = inner);
+            if let Some(caller) = self.caller {
+                set_status(caller, Status::Running);
+            }
             crate::set_stack_state(self.outer);
             CURRENT.set(self.caller);
         }
     }
     let caller = CURRENT.replace(Some(id));
-    if let Some(caller) = caller {
-        set_status(caller, Status::Normal);
+    match caller {
+        Some(caller) => with_co(caller, |co| {
+            co.status = Status::Normal;
+            co.saved = stack_state();
+        }),
+        None => MAIN_STATE.set(stack_state()),
     }
-    set_status(id, Status::Running);
-    let saved = COROUTINES.with_borrow(|cos| cos[id].saved);
+    let saved = with_co(id, |co| {
+        co.status = Status::Running;
+        co.caller = caller;
+        co.saved
+    });
     let switch = Switch {
         id,
         caller,
         outer: stack_state(),
     };
     crate::set_stack_state(saved);
-    let result = body.resume(args);
+    let result = gc::with_stack_low(|low| {
+        match caller {
+            Some(caller) => with_co(caller, |co| co.low = low),
+            None => gc::set_main_low(low),
+        }
+        body.resume(args)
+    });
     drop(switch);
     match result {
         CoroutineResult::Yield(values) => {
-            COROUTINES.with_borrow_mut(|cos| {
-                cos[id].status = Status::Suspended;
-                cos[id].body = Some(body);
+            with_co(id, |co| {
+                co.status = Status::Suspended;
+                co.body = Some(body);
             });
             Ok(values)
         }
         CoroutineResult::Return(outcome) => {
-            set_status(id, Status::Dead);
+            with_co(id, |co| {
+                co.status = Status::Dead;
+                co.func = NykVal::NIL;
+            });
             outcome
         }
     }
@@ -212,10 +258,13 @@ pub(crate) fn suspend(values: Vec<NykVal>) -> Res {
     if stack_state().callbacks > 0 {
         return Err("attempt to yield across a native function call".to_string());
     }
-    let yielder = COROUTINES.with_borrow(|cos| cos[id].yielder);
-    // SAFETY: the yielder of the running coroutine lives as long as its
-    // stack, which is the one this code runs on.
-    Ok(unsafe { &*yielder }.suspend(values))
+    let yielder = with_co(id, |co| co.yielder);
+    Ok(gc::with_stack_low(|low| {
+        with_co(id, |co| co.low = low);
+        // SAFETY: the yielder of the running coroutine lives as long as its
+        // stack, which is the one this code runs on.
+        unsafe { &*yielder }.suspend(values)
+    }))
 }
 
 /// `coroutine.create(f)`.
@@ -258,10 +307,7 @@ pub(crate) fn status(args: &[NykVal]) -> Res {
 /// `true` in the main program.
 pub(crate) fn running(_args: &[NykVal]) -> Res {
     Ok(match CURRENT.get() {
-        Some(id) => vec![
-            COROUTINES.with_borrow(|cos| cos[id].handle),
-            NykVal::bool(false),
-        ],
+        Some(id) => vec![with_co(id, |co| co.handle), NykVal::bool(false)],
         None => vec![NykVal::NIL, NykVal::bool(true)],
     })
 }
@@ -289,10 +335,17 @@ fn close_id(id: usize) -> Result<(), String> {
     if status != Status::Suspended && status != Status::Dead {
         return Err(format!("cannot close a {} coroutine", status.name()));
     }
-    let (body, saved) = COROUTINES.with_borrow_mut(|cos| {
-        cos[id].status = Status::Dead;
-        (cos[id].body.take(), cos[id].saved)
+    let (body, saved) = with_co(id, |co| {
+        co.status = Status::Dead;
+        co.func = NykVal::NIL;
+        (co.body.take(), co.saved)
     });
+    unwind(body, saved);
+    Ok(())
+}
+
+/// Drops the stack of a coroutine that will not run again.
+fn unwind(body: Option<Body>, saved: StackState) {
     // Dropping a started coroutine unwinds its stack, running its drop
     // guards: out of the borrow, and with its own state in place so that
     // they do not touch the closer's.
@@ -300,7 +353,67 @@ fn close_id(id: usize) -> Result<(), String> {
     crate::set_stack_state(saved);
     drop(body);
     crate::set_stack_state(outer);
-    Ok(())
+}
+
+// ---- for the collector ---------------------------------------------------------
+
+/// Where the running coroutine's stack begins, and the main program's
+/// [`gc::with_roots`] list.
+pub(crate) struct RunningStack {
+    pub(crate) base: usize,
+    pub(crate) main_roots: usize,
+}
+
+/// Marks what the coroutines that wait for the running one hold, and the
+/// handle of each, itself included. `None` when the main program runs.
+pub(crate) fn mark_resumed(marker: &mut gc::Marker) -> Option<RunningStack> {
+    let running = CURRENT.get()?;
+    let mut next = Some(running);
+    while let Some(id) = next {
+        let (handle, stack, caller) = with_co(id, |co| (co.handle, co.parked(), co.caller));
+        marker.mark(handle);
+        if id != running {
+            marker.mark_parked(&stack);
+        }
+        next = caller;
+    }
+    Some(RunningStack {
+        base: with_co(running, |co| co.base),
+        main_roots: MAIN_STATE.get().roots,
+    })
+}
+
+/// Marks what coroutine `id` holds, as its handle is marked. The stacks of
+/// those that are not suspended are roots already.
+pub(crate) fn mark_coroutine(marker: &mut gc::Marker, id: usize) {
+    let (func, suspended, stack) = with_co(id, |co| {
+        (co.func, co.status == Status::Suspended, co.parked())
+    });
+    marker.mark(func);
+    if suspended {
+        marker.mark_parked(&stack);
+    }
+}
+
+/// Closes the coroutines whose handle is not marked, and forgets them.
+pub(crate) fn close_unreachable(marker: &gc::Marker) {
+    let garbage: Vec<(usize, Co)> = COROUTINES
+        .with_borrow_mut(|cos| cos.extract_if(|_, co| !marker.is_live(co.handle)).collect());
+    for (id, co) in garbage {
+        tasklib::forget_task(id);
+        unwind(co.body, co.saved);
+    }
+}
+
+impl Co {
+    /// Its stack, while it is not the running one.
+    fn parked(&self) -> gc::ParkedStack {
+        gc::ParkedStack {
+            low: self.low,
+            base: self.base,
+            roots: self.saved.roots,
+        }
+    }
 }
 
 /// Closes the coroutine of `handle` (see [`close`]); a value that is not a

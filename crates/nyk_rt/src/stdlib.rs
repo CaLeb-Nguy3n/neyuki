@@ -427,6 +427,11 @@ thread_local! {
     static TABLES: RefCell<HashMap<&'static str, NykVal>> = RefCell::new(HashMap::new());
 }
 
+/// Marks the library tables for the collector.
+pub(crate) fn mark_roots(marker: &mut crate::gc::Marker) {
+    TABLES.with_borrow(|tables| marker.mark_all(tables.values()));
+}
+
 /// The library `name` (`math`, `string`, ..., see [`LIBRARIES`]) as a table,
 /// the same one every time, or `None` for any other name.
 pub(crate) fn library(name: &[u8]) -> Option<NykVal> {

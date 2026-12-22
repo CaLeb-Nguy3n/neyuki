@@ -155,6 +155,30 @@ thread_local! {
     static WAKE_COMPLETION: RefCell<Option<background::Finish>> = const { RefCell::new(None) };
 }
 
+/// Marks the tasks that wait to be resumed, and with what, for the
+/// collector.
+pub(crate) fn mark_roots(marker: &mut crate::gc::Marker) {
+    SCHEDULER.with_borrow(|s| {
+        for (thread, args) in &s.deferred {
+            marker.mark(*thread);
+            marker.mark_all(args);
+        }
+        for (thread, wake) in s.sleeping.values().chain(&s.ready) {
+            marker.mark(*thread);
+            if let Wake::Args(args) = wake {
+                marker.mark_all(args);
+            }
+        }
+        marker.mark_all(s.pollers.iter().map(|(thread, _)| thread));
+        marker.mark_all(s.waiting.values());
+    });
+}
+
+/// Forgets that coroutine `id`, which is garbage, was a task.
+pub(crate) fn forget_task(id: usize) {
+    SCHEDULER.with_borrow_mut(|s| s.task_ids.remove(&id));
+}
+
 /// The thread for a `spawn`/`defer`/`delay` argument: a function becomes a
 /// new coroutine, a thread is used as it is. Either way it is remembered as
 /// a task.

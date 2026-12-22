@@ -10,7 +10,7 @@ use std::cell::Cell;
 
 use crate::args::{arg, array, bytes_of, set_field, table_of};
 use crate::{
-    NykVal, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE, Table, call_value,
+    NykVal, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE, Table, call_value, gc,
     metamethod, stdlib, tablelib,
 };
 
@@ -45,7 +45,7 @@ pub(crate) fn null_sentinel() -> NykVal {
             set_field(&mut meta, c"__tostring", NykVal::native(idx));
         }
         set_field(&mut meta, c"__metatable", NykVal::bool(false));
-        let meta_ptr = Box::into_raw(Box::new(meta));
+        let meta_ptr = gc::new_table(meta);
         let null = Table {
             frozen: true,
             meta: Some(meta_ptr),
@@ -55,6 +55,11 @@ pub(crate) fn null_sentinel() -> NykVal {
         slot.set(Some(v));
         v
     })
+}
+
+/// Marks `json.null` for the collector.
+pub(crate) fn mark_roots(marker: &mut gc::Marker) {
+    marker.mark_all(&NULL.get());
 }
 
 pub(crate) fn is_null(val: NykVal) -> bool {
@@ -90,7 +95,7 @@ pub(crate) fn json_array(args: &[NykVal]) -> Res {
         match tbl.meta {
             Some(m) => m,
             None => {
-                let m = Box::into_raw(Box::new(Table::default()));
+                let m = gc::new_table(Table::default());
                 tbl.meta = Some(m);
                 m
             }
@@ -217,7 +222,9 @@ impl Encoder {
                     return Err("cannot encode a table that contains itself".to_string());
                 }
                 self.open.push(ptr);
-                let result = self.table(ptr, depth);
+                // Held here too, so that a `__tojson` that drops it cannot let
+                // another table take its place in `open`.
+                let result = gc::with_roots(&[value], || self.table(ptr, depth));
                 self.open.pop();
                 result?;
             }
@@ -250,13 +257,17 @@ impl Encoder {
         };
         if is_array {
             self.out.push('[');
-            for (i, &item) in items.iter().enumerate() {
-                if i > 0 {
-                    self.out.push(',');
+            // A `__tojson` may take the items out of the table.
+            gc::with_roots(&items, || {
+                for (i, &item) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push(',');
+                    }
+                    self.newline(depth + 1);
+                    self.value(item, depth + 1)?;
                 }
-                self.newline(depth + 1);
-                self.value(item, depth + 1)?;
-            }
+                Ok::<_, String>(())
+            })?;
             if !items.is_empty() {
                 self.newline(depth);
             }
@@ -283,15 +294,19 @@ impl Encoder {
         }
         self.out.push('{');
         let separator = if self.indent.is_empty() { ":" } else { ": " };
-        for (i, (key, value)) in pairs.iter().enumerate() {
-            if i > 0 {
-                self.out.push(',');
+        let values: Vec<NykVal> = pairs.iter().map(|&(_, value)| value).collect();
+        gc::with_roots(&values, || {
+            for (i, (key, value)) in pairs.iter().enumerate() {
+                if i > 0 {
+                    self.out.push(',');
+                }
+                self.newline(depth + 1);
+                write_string(&mut self.out, key);
+                self.out.push_str(separator);
+                self.value(*value, depth + 1)?;
             }
-            self.newline(depth + 1);
-            write_string(&mut self.out, key);
-            self.out.push_str(separator);
-            self.value(*value, depth + 1)?;
-        }
+            Ok::<_, String>(())
+        })?;
         if !pairs.is_empty() {
             self.newline(depth);
         }

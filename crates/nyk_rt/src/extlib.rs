@@ -429,7 +429,7 @@ fn run_init(index: usize, init: InitFn) -> Result<NykVal, String> {
 
 /// A function value whose code is `code` and whose one captured cell holds
 /// `id`, as the generated code lays closures out (word 0 the code, then the
-/// cells).
+/// cells). It is never freed: there is one per function of a library.
 fn function(
     code: unsafe extern "C-unwind" fn(*const *mut NykVal, *const NykVal, u32) -> u32,
     id: usize,
@@ -545,9 +545,11 @@ fn call_ext(id: usize, args: &[NykVal]) -> Result<Vec<NykVal>, String> {
 #[derive(Default)]
 struct State {
     /// The serial of each active extension call, innermost last.
-    frames: Vec<(u32, usize, usize)>,
+    frames: Vec<(u32, usize, usize, usize)>,
     /// Local handles of every active frame: `(serial of its frame, value)`.
     handles: Vec<(u32, NykVal)>,
+    /// Strings whose bytes were handed out during a frame.
+    strings: Vec<NykVal>,
     /// Host-owned strings and `MULTI` arrays handed out during a frame.
     scratch: Vec<Scratch>,
     persistent: HashMap<i64, NykVal>,
@@ -568,6 +570,17 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
+/// Marks what extensions hold, for the collector: the values of the calls
+/// that are running, retained handles and the module tables.
+pub(crate) fn mark_roots(marker: &mut crate::gc::Marker) {
+    STATE.with_borrow(|s| {
+        marker.mark_all(s.handles.iter().map(|(_, value)| value));
+        marker.mark_all(&s.strings);
+        marker.mark_all(s.persistent.values());
+    });
+    REGISTRY.with_borrow(|r| marker.mark_all(r.libs.iter().flat_map(|lib| &lib.module)));
+}
+
 /// An active extension call; pops its handles and scratch memory when
 /// dropped.
 struct Frame;
@@ -579,7 +592,12 @@ impl Frame {
             if s.next_serial == 0 {
                 s.next_serial = 1;
             }
-            let frame = (s.next_serial, s.handles.len(), s.scratch.len());
+            let frame = (
+                s.next_serial,
+                s.handles.len(),
+                s.strings.len(),
+                s.scratch.len(),
+            );
             s.frames.push(frame);
         });
         Frame
@@ -589,8 +607,9 @@ impl Frame {
 impl Drop for Frame {
     fn drop(&mut self) {
         let scratch = STATE.with_borrow_mut(|s| {
-            let (_, handles, scratch) = s.frames.pop().unwrap_or((0, 0, 0));
+            let (_, handles, strings, scratch) = s.frames.pop().unwrap_or_default();
             s.handles.truncate(handles);
+            s.strings.truncate(strings);
             s.scratch.split_off(scratch)
         });
         drop(scratch);
@@ -642,8 +661,8 @@ impl State {
         ExtValue::with(EXT_ERROR, 0, 0.0, ptr, len)
     }
 
-    /// A value for the extension. Strings are never freed in this runtime,
-    /// so their bytes are handed out as they are.
+    /// A value for the extension. A string's bytes are handed out as they
+    /// are, and the string is kept until the frame ends.
     fn export(&mut self, value: NykVal) -> ExtValue {
         match value.tag {
             TAG_NIL => ExtValue::NIL,
@@ -665,6 +684,7 @@ impl State {
             TAG_STRING => {
                 // SAFETY: a string value of this runtime.
                 let bytes = unsafe { value.str_bytes() };
+                self.strings.push(value);
                 ExtValue::with(EXT_STRING, 0, 0.0, bytes.as_ptr(), bytes.len())
             }
             _ => self.new_handle(value),
