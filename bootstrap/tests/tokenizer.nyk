@@ -123,3 +123,35 @@ describe("lexer", function()
         expect(warnings[2].escape):toBe("\\200")
     end)
 end)
+
+-- Ports of the `--` tests in src/parser/tokenizer/mod.rs.
+describe("comments and decrements", function()
+    local function values(source: string): string
+        local out = {}
+        for _, t in ipairs(tokenize(source)) do
+            if t.kind != "eof" then table.insert(out, t.value) end
+        end
+        return table.concat(out, " ")
+    end
+
+    it("reads x-- as a decrement when the statement ends there", function()
+        expect(values("x--")):toBe("x --")
+        expect(values("x--\ny = 1")):toBe("x -- y = 1")
+        expect(values("x--;")):toBe("x -- ;")
+        expect(values("x-- -- note")):toBe("x --")
+        expect(values("t[i]--")):toBe("t [ i ] --")
+        expect(values("if c then x-- end")):toBe("if c then x -- end")
+    end)
+
+    it("reads every other -- as a comment", function()
+        expect(values("x--comment")):toBe("x")
+        expect(values("x-- comment")):toBe("x")
+        expect(values("x--[[block]] + 1")):toBe("x + 1")
+        expect(values("print(a--b)")):toBe("print ( a")
+        expect(values("a = b--c")):toBe("a = b")
+        expect(values("foo--bar()")):toBe("foo")
+        expect(values("f()--\ng")):toBe("f ( ) g")
+        expect(values("x --\ny")):toBe("x y")
+        expect(values("--!importall\nx")):toBe("x")
+    end)
+end)

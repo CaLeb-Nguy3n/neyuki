@@ -17,6 +17,9 @@ use crate::lexer::Token;
 pub struct TokenizerEngine<'a> {
     scanner: Scanner<'a>,
     can_start_comment: bool,
+    /// The last token is a name or `]`, so `--` right after it may be a
+    /// decrement.
+    prev_assignable: bool,
 }
 
 impl<'a> TokenizerEngine<'a> {
@@ -24,6 +27,7 @@ impl<'a> TokenizerEngine<'a> {
         Self {
             scanner: Scanner::new(source),
             can_start_comment: true,
+            prev_assignable: false,
         }
     }
 
@@ -51,6 +55,7 @@ impl<'a> TokenizerEngine<'a> {
             let start_line = self.scanner.line();
             let start_col = self.scanner.col();
             let ch = self.scanner.peek();
+            let before = tokens.len();
 
             if WordEngine::is_identifier_start(ch) {
                 let word = WordEngine::scan_word(&mut self.scanner);
@@ -111,6 +116,10 @@ impl<'a> TokenizerEngine<'a> {
                 });
                 self.can_start_comment = false;
             }
+            self.prev_assignable = tokens.len() > before
+                && tokens
+                    .last()
+                    .is_some_and(|t| t.kind == "name" || (t.kind == "symbol" && t.value == "]"));
         }
 
         tokens.push(Token {
@@ -131,7 +140,13 @@ impl<'a> TokenizerEngine<'a> {
                     self.scanner.advance();
                     self.can_start_comment = true;
                 }
-                '-' if self.scanner.starts_with("--") && self.can_start_comment => {
+                '-' if self.scanner.starts_with("--")
+                    && (self.can_start_comment
+                        || !CommentEngine::is_decrement(
+                            self.prev_assignable,
+                            &self.scanner.remaining()[2..],
+                        )) =>
+                {
                     if let Some(comment) = CommentEngine::scan_comment(&mut self.scanner) {
                         comments.push(comment);
                     }
@@ -397,5 +412,48 @@ mod tests {
         let tokens = tokenizer.tokenize().unwrap();
         assert_eq!(tokens[0].kind, "interp");
         assert_eq!(tokens[0].value, "L6:hello E4:userL1:!");
+    }
+
+    fn values(source: &str) -> Vec<String> {
+        let mut t = TokenizerEngine::new(source);
+        let tokens = t.tokenize().unwrap();
+        tokens
+            .iter()
+            .filter(|t| t.kind != "eof")
+            .map(|t| t.value.clone())
+            .collect()
+    }
+
+    #[test]
+    fn test_decrement_statement_forms() {
+        for src in [
+            "x--",
+            "x--\ny = 1",
+            "x--;",
+            "x-- -- note",
+            "t[i]--",
+            "a.b--",
+            "if c then x-- end",
+            "{ x-- }",
+        ] {
+            assert!(values(src).contains(&"--".to_string()), "{src}");
+        }
+    }
+
+    #[test]
+    fn test_dashes_are_comments_unless_a_decrement() {
+        assert_eq!(values("x--comment"), vec!["x"]);
+        assert_eq!(values("x-- comment"), vec!["x"]);
+        assert_eq!(values("x--[[block]] + 1"), vec!["x", "+", "1"]);
+        assert_eq!(values("x--[=[ block ]=]\ny"), vec!["x", "y"]);
+        assert_eq!(values("print(a--b)"), vec!["print", "(", "a"]);
+        assert_eq!(values("a = b--c"), vec!["a", "=", "b"]);
+        assert_eq!(values("local y = 1--note"), vec!["local", "y", "=", "1"]);
+        assert_eq!(values("foo--bar()"), vec!["foo"]);
+        assert_eq!(values("f()--\ng"), vec!["f", "(", ")", "g"]);
+        assert_eq!(values("x----"), vec!["x"]);
+        assert_eq!(values("x --\ny"), vec!["x", "y"]);
+        assert_eq!(values("--!importall\nx"), vec!["x"]);
+        assert_eq!(values("--!strict\nx--\n"), vec!["x", "--"]);
     }
 }

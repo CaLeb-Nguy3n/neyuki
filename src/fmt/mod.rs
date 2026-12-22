@@ -518,7 +518,11 @@ fn find_unclosed_multiline(line: &str) -> Option<String> {
             }
             continue;
         }
-        if chars[i] == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
+        if chars[i] == '-'
+            && i + 1 < chars.len()
+            && chars[i + 1] == '-'
+            && !is_decrement_at(&chars, i)
+        {
             let j = i + 2;
             if j < chars.len() && chars[j] == '[' {
                 let eq_start = j + 1;
@@ -563,12 +567,23 @@ fn find_unclosed_multiline(line: &str) -> Option<String> {
     None
 }
 
+/// Whether the `--` at `chars[i]` is a decrement statement, not a comment.
+fn is_decrement_at(chars: &[char], i: usize) -> bool {
+    let before: String = chars[..i].iter().collect();
+    let after: String = chars[i + 2..].iter().collect();
+    crate::parser::tokenizer::CommentEngine::is_decrement_in(&before, &after)
+}
+
 fn strip_strings_and_comments(line: &str) -> String {
     let mut out = String::new();
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
+        if chars[i] == '-'
+            && i + 1 < chars.len()
+            && chars[i + 1] == '-'
+            && !is_decrement_at(&chars, i)
+        {
             break;
         }
         if chars[i] == '"' || chars[i] == '\'' || chars[i] == '`' {

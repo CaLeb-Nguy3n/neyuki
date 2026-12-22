@@ -2,6 +2,7 @@
 
 local _Scanner = require("parser/tokenizer/scanner")
 local StringEngine = require("parser/tokenizer/strings")
+local Words = require("parser/tokenizer/words")
 
 export type DocComment = {
     line: int,
@@ -13,6 +14,33 @@ local CommentEngine = {}
 
 function CommentEngine.is_comment_start(scanner: _Scanner.Scanner, is_at_line_or_whitespace_start: boolean): boolean
     return is_at_line_or_whitespace_start and scanner:starts_with("--")
+end
+
+-- Whether a `--` directly after a token (no whitespace) is the decrement
+-- statement `x--` rather than a comment. `after` is the source following
+-- the two dashes. Only a name or `]` can be decremented (`prev_assignable`),
+-- and the statement must end right there: end of line or file, `;`, `}`,
+-- `end`, or whitespace and then a comment. Anything else (`a--b`,
+-- `x--[[ note ]]`, `x-- text`) is a comment.
+function CommentEngine.is_decrement(prev_assignable: boolean, after: string): boolean
+    if not prev_assignable then return false end
+    local i, n = 1, #after
+    while i <= n do
+        local b = string.byte(after, i)
+        if b == 32 or b == 9 then i += 1 else break end
+    end
+    if i > n then return true end
+    local spaced = i > 1
+    local c = string.sub(after, i, i)
+    if c == "\n" or c == "\r" or c == ";" or c == "}" then return true end
+    if c == "-" then
+        return spaced and string.sub(after, i, i + 1) == "--"
+    end
+    if string.sub(after, i, i + 2) == "end" then
+        local nx = string.sub(after, i + 3, i + 3)
+        return nx == "" or not Words.is_identifier_continue(nx)
+    end
+    return false
 end
 
 function CommentEngine.scan_comment(scanner: _Scanner.Scanner): DocComment?

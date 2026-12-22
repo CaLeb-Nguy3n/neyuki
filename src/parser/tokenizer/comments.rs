@@ -18,6 +18,54 @@ impl CommentEngine {
         is_at_line_or_whitespace_start && scanner.starts_with("--")
     }
 
+    /// Whether a `--` directly after a token (no whitespace) is the
+    /// decrement statement `x--` rather than a comment. `after` is the
+    /// source following the two dashes. Only a name or `]` can be
+    /// decremented (`prev_assignable`), and the statement must end right
+    /// there: end of line or file, `;`, `}`, `end`, or whitespace and then
+    /// a comment. Anything else (`a--b`, `x--[[ note ]]`, `x-- text`) is a
+    /// comment.
+    pub fn is_decrement(prev_assignable: bool, after: &str) -> bool {
+        if !prev_assignable {
+            return false;
+        }
+        let rest = after.trim_start_matches([' ', '\t']);
+        let spaced = rest.len() != after.len();
+        match rest.chars().next() {
+            None | Some('\n' | '\r' | ';' | '}') => true,
+            Some('-') => spaced && rest.starts_with("--"),
+            Some('e') => {
+                rest.starts_with("end")
+                    && !rest[3..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            }
+            _ => false,
+        }
+    }
+
+    /// `is_decrement` for code that scans text without tokenizing (the
+    /// formatter, the language server): `before` is the source up to the
+    /// `--` and `after` the source following it.
+    pub fn is_decrement_in(before: &str, after: &str) -> bool {
+        let assignable = if before.ends_with(']') {
+            true
+        } else {
+            let word: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let starts_ok = word.chars().next().is_some_and(|c| !c.is_ascii_digit());
+            starts_ok && !super::words::WordEngine::is_keyword(&word)
+        };
+        Self::is_decrement(assignable, after)
+    }
+
     pub fn scan_comment(scanner: &mut Scanner<'_>) -> Option<DocComment> {
         if !scanner.starts_with("--") {
             return None;

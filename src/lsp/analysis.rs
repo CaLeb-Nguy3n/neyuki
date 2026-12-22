@@ -85,12 +85,8 @@ pub fn mask_text(text: &str) -> String {
             push_blank(&mut out, &text[i..end]);
             i = end;
         } else if rest.starts_with("--")
-            && !out
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ')' | ']'))
+            && !crate::parser::tokenizer::CommentEngine::is_decrement_in(&text[..i], &rest[2..])
         {
-            // After a name or a bracket `--` is a decrement, not a comment.
             let end = rest.find('\n').map_or(text.len(), |at| i + at);
             push_blank(&mut out, &text[i..end]);
             i = end;
@@ -1379,8 +1375,10 @@ mod tests {
 
     #[test]
     fn test_mask_text_decrement_is_not_a_comment() {
-        let masked = mask_text("x-- y");
-        assert_eq!(masked, "x-- y");
+        assert_eq!(mask_text("x--"), "x--");
+        assert_eq!(mask_text("x-- -- y"), "x--     ");
+        // Text after `--` makes it a comment.
+        assert_eq!(mask_text("x-- y"), "x    ");
     }
 
     #[test]

@@ -143,7 +143,7 @@ Arrays start at 1 and `#t` is the length of the array part. Entries may be separ
 
 `and` and `or` return one of their operands, so `x and y or z` works as a conditional expression.
 
-Compound assignment works for every binary operator: `+=`, `-=`, `*=`, `/=`, `//=`, `%=`, `^=`, `..=`, `&=`, `|=`, `<<=`, `>>=` and `??=` (assign only if the target is `nil`). `count++` and `count--` add or subtract one as statements; `--` after an expression is a decrement, while `--` at the start of a line or after whitespace begins a comment.
+Compound assignment works for every binary operator: `+=`, `-=`, `*=`, `/=`, `//=`, `%=`, `^=`, `..=`, `&=`, `|=`, `<<=`, `>>=` and `??=` (assign only if the target is `nil`). `count++` and `count--` add or subtract one as statements; `--` is a decrement only when it directly follows a name, field or index (`x`, `a.b`, `t[i]`) with no space before it, and the statement ends right there: at the end of the line or file, at `;`, `}` or `end`, or before a comment (`x-- -- note`). Every other `--` begins a comment: at the start of a line, after whitespace, after a value that cannot be assigned (`f()--`, `1--`), and when text follows it, so `x--comment`, `x-- comment` and `x--[[ note ]]` are all `x` plus a comment, and `a = b--c` is `a = b`. If you mean to decrement, write `x--` alone or `x -= 1`; to comment, put a space before the `--`.
 
 ## Control flow
 

@@ -21,6 +21,9 @@ export type Token = {
 export type TokenizerEngine = {
     scanner: Scanner.Scanner,
     can_start_comment: boolean,
+    -- The last token is a name or `]`, so `--` right after it may be a
+    -- decrement.
+    prev_assignable: boolean,
 }
 
 -- Multi-character symbols by their first character, longest first.
@@ -69,6 +72,7 @@ function TokenizerEngine:tokenize_with_comments(): ({Token}?, {Comments.DocComme
     local function push(kind: string, value: string, line: int, col: int)
         table.insert(tokens, { kind = kind, value = value, line = line, col = col })
         self.can_start_comment = false
+        self.prev_assignable = kind == "name" or (kind == "symbol" and value == "]")
     end
 
     while not scanner:is_at_end() do
@@ -124,7 +128,9 @@ function TokenizerEngine:skip_whitespace_and_comments(comments: {Comments.DocCom
         if ch == " " or ch == "\t" or ch == "\r" or ch == "\n" then
             scanner:advance()
             self.can_start_comment = true
-        elseif ch == "-" and scanner:starts_with("--") and self.can_start_comment then
+        elseif ch == "-" and scanner:starts_with("--")
+            and (self.can_start_comment
+                or not Comments.is_decrement(self.prev_assignable, string.sub(scanner:remaining(), 3))) then
             local comment = Comments.scan_comment(scanner)
             if comment != nil then
                 table.insert(comments, comment)
@@ -160,6 +166,7 @@ function TE.new(source: string): TokenizerEngine
     local self = {
         scanner = Scanner.new(source),
         can_start_comment = true,
+        prev_assignable = false,
     }
     return setmetatable(self, TokenizerEngine)
 end
