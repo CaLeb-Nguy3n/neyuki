@@ -1,9 +1,9 @@
 //! Statement parsing.
 
-use super::Parser;
 use super::action_helper::ActionHelper;
 use super::expr::parse_expr;
 use super::types::{read_alias_type, read_type_annotation};
+use super::{BlockMark, Parser};
 use crate::ast::*;
 
 pub fn parse_statement(parser: &mut Parser) -> Result<Stmt, String> {
@@ -640,10 +640,11 @@ pub fn parse_if(parser: &mut Parser) -> Result<Stmt, String> {
     if parser.check_symbol("{") {
         return parse_brace_if_rest(parser, condition);
     }
+    let then_at = parser.pos;
     parser.expect_keyword_or_recover("then")?;
 
     let then_branch = parse_block_until_any(parser, &["else", "elseif", "end"])?;
-    parse_if_rest(parser, condition, then_branch)
+    parse_if_rest(parser, condition, then_branch, then_at)
 }
 
 #[inline(never)]
@@ -651,24 +652,39 @@ fn parse_if_rest(
     parser: &mut Parser,
     condition: Expr,
     then_branch: Vec<Stmt>,
+    then_at: usize,
 ) -> Result<Stmt, String> {
     let mut else_if_branches = Vec::new();
     let mut else_branch = None;
+    let mut opens = vec![then_at];
+    let mut joints = Vec::new();
 
     while parser.check_keyword("elseif") {
+        joints.push(parser.pos);
         parser.expect_keyword("elseif")?;
         let next_condition = parse_expr(parser)?;
+        opens.push(parser.pos);
         parser.expect_keyword_or_recover("then")?;
         let next_branch = parse_block_until_any(parser, &["else", "elseif", "end"])?;
         else_if_branches.push((next_condition, next_branch));
     }
 
     if parser.check_keyword("else") {
+        joints.push(parser.pos);
         parser.expect_keyword("else")?;
         else_branch = Some(parse_block_until(parser, "end")?);
     }
 
+    let end = parser.pos;
     parser.expect_keyword_or_recover("end")?;
+    parser.block_marks.push(BlockMark::If {
+        braced: false,
+        opens,
+        closes: Vec::new(),
+        joints,
+        end: Some(end),
+        else_if: None,
+    });
 
     Ok(Stmt::if_stmt(
         condition,
@@ -684,23 +700,45 @@ fn parse_if_rest(
 /// closes itself, so it reads like `elseif`.
 #[inline(never)]
 fn parse_brace_if_rest(parser: &mut Parser, condition: Expr) -> Result<Stmt, String> {
+    let mut opens = vec![parser.pos];
     let then_branch = parse_brace_block(parser)?;
+    let mut closes = vec![parser.pos - 1];
+    let mut joints = Vec::new();
+    let mut else_if = None;
     let mut else_if_branches = Vec::new();
     let mut else_branch = None;
 
-    while parser.match_keyword("elseif") {
+    while parser.check_keyword("elseif") {
+        joints.push(parser.pos);
+        parser.pos += 1;
         let next_condition = parse_expr(parser)?;
+        opens.push(parser.pos);
         let next_branch = parse_brace_block(parser)?;
+        closes.push(parser.pos - 1);
         else_if_branches.push((next_condition, next_branch));
     }
 
-    if parser.match_keyword("else") {
+    if parser.check_keyword("else") {
+        joints.push(parser.pos);
+        parser.pos += 1;
         else_branch = Some(if parser.check_keyword("if") {
+            else_if = Some(parser.pos);
             vec![parse_statement(parser)?]
         } else {
-            parse_brace_block(parser)?
+            opens.push(parser.pos);
+            let block = parse_brace_block(parser)?;
+            closes.push(parser.pos - 1);
+            block
         });
     }
+    parser.block_marks.push(BlockMark::If {
+        braced: true,
+        opens,
+        closes,
+        joints,
+        end: None,
+        else_if,
+    });
 
     Ok(Stmt::if_stmt(
         condition,
@@ -778,11 +816,24 @@ pub fn parse_while(parser: &mut Parser) -> Result<Stmt, String> {
 
 pub fn parse_repeat(parser: &mut Parser) -> Result<Stmt, String> {
     parser.expect_keyword("repeat")?;
-    let body = if parser.check_symbol("{") {
+    let open = parser.pos - 1;
+    let braced = parser.check_symbol("{");
+    let brace_at = parser.pos;
+    let body = if braced {
         parse_brace_block(parser)?
     } else {
         parse_block_until(parser, "until")?
     };
+    let (open, close) = if braced {
+        (brace_at, parser.pos - 1)
+    } else {
+        (open, parser.pos)
+    };
+    parser.block_marks.push(BlockMark::Repeat {
+        braced,
+        open,
+        close,
+    });
     let condition = if parser.recovering && !parser.check_keyword("until") {
         let tok = parser.peek();
         let msg = format!(
@@ -851,13 +902,31 @@ pub fn parse_param_list(parser: &mut Parser) -> Result<Vec<Param>, String> {
 /// produce the same statements.
 pub fn parse_body(parser: &mut Parser, opener: Option<&str>) -> Result<Vec<Stmt>, String> {
     if parser.check_symbol("{") {
-        return parse_brace_block(parser);
+        let open = parser.pos;
+        let body = parse_brace_block(parser)?;
+        parser.block_marks.push(BlockMark::Body {
+            braced: true,
+            has_keyword: opener.is_some(),
+            open,
+            close: parser.pos - 1,
+        });
+        return Ok(body);
     }
+    let mut open = parser.pos;
     if let Some(opener) = opener {
         parser.expect_keyword_or_recover(opener)?;
+    } else {
+        open = parser.pos;
     }
     let body = parse_block_until(parser, "end")?;
+    let close = parser.pos;
     parser.expect_keyword_or_recover("end")?;
+    parser.block_marks.push(BlockMark::Body {
+        braced: false,
+        has_keyword: opener.is_some(),
+        open,
+        close,
+    });
     Ok(body)
 }
 

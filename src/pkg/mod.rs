@@ -17,7 +17,7 @@ pub mod version;
 
 pub use cli::run_pkg_cli;
 pub use lockfile::{LockedPackage, Lockfile};
-pub use manifest::{AppManifest, PackageManifest};
+pub use manifest::{AppManifest, BlockStyle, FmtManifest, PackageManifest};
 pub use paths::PackageName;
 pub use store::PackageStore;
 pub use version::{Version, VersionReq};

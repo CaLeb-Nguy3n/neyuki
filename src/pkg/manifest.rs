@@ -25,6 +25,49 @@ pub struct PackageManifest {
     pub app: AppManifest,
     /// `[native]`: prebuilt extension libraries per target (see `pkg::native`).
     pub native: Option<NativeManifest>,
+    /// The `[fmt]` section read by `neyuki fmt`.
+    pub fmt: FmtManifest,
+}
+
+/// How `neyuki fmt` spells blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockStyle {
+    /// `then`/`do` ... `end`.
+    #[default]
+    ThenEnd,
+    /// `{ ... }`.
+    Braces,
+}
+
+impl BlockStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BlockStyle::ThenEnd => "then-end",
+            BlockStyle::Braces => "braces",
+        }
+    }
+}
+
+impl FromStr for BlockStyle {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "then-end" => Ok(BlockStyle::ThenEnd),
+            "braces" => Ok(BlockStyle::Braces),
+            other => Err(format!(
+                "unknown block_style \"{}\": expected \"then-end\" or \"braces\"",
+                other
+            )),
+        }
+    }
+}
+
+/// `[fmt]`: formatter settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FmtManifest {
+    /// `block_style = "then-end" | "braces"` (unset: `then-end`).
+    pub block_style: Option<BlockStyle>,
 }
 
 /// `[app]`: how `neyuki build` packages the project as a desktop app.
@@ -92,6 +135,7 @@ impl Default for PackageManifest {
             scripts: BTreeMap::new(),
             app: AppManifest::default(),
             native: None,
+            fmt: FmtManifest::default(),
         }
     }
 }
@@ -127,6 +171,7 @@ impl PackageManifest {
                     "dev-dependencies" | "dev_dependencies" => "dev-dependencies",
                     "scripts" => "scripts",
                     "app" => "app",
+                    "fmt" => "fmt",
                     "native" | "native.targets" => {
                         manifest.native.get_or_insert_with(NativeManifest::default);
                         "native"
@@ -170,6 +215,12 @@ impl PackageManifest {
                         .native
                         .get_or_insert_with(NativeManifest::default)
                         .parse_line(key, val)?;
+                }
+                "fmt" => {
+                    if key == "block_style" {
+                        manifest.fmt.block_style =
+                            Some(val.parse().map_err(|e| format!("[fmt] {}", e))?);
+                    }
                 }
                 "app" => {
                     let app = &mut manifest.app;
@@ -261,10 +312,36 @@ impl PackageManifest {
             out.push('\n');
         }
 
+        if let Some(style) = self.fmt.block_style {
+            out.push_str("[fmt]\n");
+            out.push_str(&format!("block_style = \"{}\"\n\n", style.as_str()));
+        }
+
         if let Some(native) = &self.native {
             native.serialize(&mut out);
         }
 
         out
+    }
+}
+
+#[cfg(test)]
+mod fmt_tests {
+    use super::*;
+
+    #[test]
+    fn fmt_block_style_is_read_and_written() {
+        let manifest = PackageManifest::parse("[fmt]\nblock_style = \"braces\"\n").unwrap();
+        assert_eq!(manifest.fmt.block_style, Some(BlockStyle::Braces));
+        let again = PackageManifest::parse(&manifest.serialize()).unwrap();
+        assert_eq!(again.fmt.block_style, Some(BlockStyle::Braces));
+        let plain = PackageManifest::parse("[package]\nname = \"a\"\n").unwrap();
+        assert_eq!(plain.fmt.block_style, None);
+    }
+
+    #[test]
+    fn fmt_unknown_block_style_is_an_error() {
+        let err = PackageManifest::parse("[fmt]\nblock_style = \"curly\"\n").unwrap_err();
+        assert!(err.contains("curly") && err.contains("then-end"), "{}", err);
     }
 }

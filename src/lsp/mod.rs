@@ -298,7 +298,10 @@ impl LspServer {
                         .and_then(|u| u.as_str())
                         .unwrap_or("");
                     let edits = if let Some(content) = self.documents.get(uri) {
-                        if let Ok(formatted) = crate::fmt::format_source(content) {
+                        let style = modules::uri_to_path(uri)
+                            .and_then(|path| crate::fmt::manifest_block_style(&path).ok())
+                            .unwrap_or_default();
+                        if let Ok(formatted) = crate::fmt::format_source_styled(content, style) {
                             let line_count = content.lines().count();
                             let (end_line, end_char) = if content.ends_with('\n')
                                 || content.ends_with("\r\n")

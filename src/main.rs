@@ -52,7 +52,8 @@ Commands:
     --timeout=DUR         Stop after duration (e.g. 500ms, 5s, 1m)
     -O0, -O1              Set optimization level (default: -O1)
   <file> [args...]        Same as run
-  fmt [--check] <path>    Format .nyk source files
+  fmt [--check] [--block-style <then-end|braces>] <path>
+                          Format .nyk source files
   lint [--json] [--stdin] <file>
                           Report errors and warnings without running
   lsp                     Serve the Language Server Protocol on stdio

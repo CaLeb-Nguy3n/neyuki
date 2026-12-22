@@ -200,6 +200,15 @@ match shape {
 
 A braced `if` uses braces for every branch, and `else if` works like `elseif` there. A `{` right after a condition, loop header, parameter list, return type, `do`, `repeat` or `else` always opens a block, never a table, so `if opts ?? {} { ... }` reads as expected.
 
+`neyuki fmt` writes every block in one style. The default is `then`/`do` ... `end`; a `neyuki.toml` can ask for braces, and the nearest one above the file being formatted is used:
+
+```toml
+[fmt]
+block_style = "braces"   # or "then-end" (the default)
+```
+
+`neyuki fmt --block-style braces <path>` (or `then-end`) overrides the manifest, and the language server's formatting follows the same setting. The conversion covers `if`/`elseif`/`else` (`} else if` and `elseif` read the same), `while`, `for`, `do`, `repeat ... until` and every kind of function body. `match` and `enum` braces, tables and record types keep their form, and comments, blank lines and strings are untouched. A file is left in its own style if a conversion could not be proven to keep the program the same.
+
 `for k, v in t` walks any table: the array part in order, then the other keys. It also accepts an iterator function such as the ones `gmatch`, `fs.lines` and `utf8.codes` return, and `pairs(t)` or `ipairs(t)` as in Lua. `break` leaves a loop and `continue` skips to its next iteration.
 
 ## Enums and pattern matching

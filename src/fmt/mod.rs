@@ -15,8 +15,12 @@
 //! - Every formatting operation verifies that the token stream (`kind` and `value`) and
 //!   parsed syntax are 100% identical to the original source.
 
+mod blocks;
+
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use crate::pkg::manifest::{BlockStyle, PackageManifest};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockKind {
@@ -147,6 +151,40 @@ fn delimiter_frame(open: char, adds_indent: bool) -> BlockKind {
         '[' => BlockKind::Bracket { adds_indent },
         _ => BlockKind::Brace { adds_indent },
     }
+}
+
+/// Formats a Neyuki source string and writes every block in `style`
+/// (`then`/`do` ... `end` or braces). A block that can't be converted safely
+/// keeps its spelling.
+pub fn format_source_styled(source: &str, style: BlockStyle) -> Result<String, String> {
+    crate::compiler::parse(source)
+        .map_err(|err| format!("cannot format invalid source: {}", err))?;
+    let converted = blocks::convert_blocks(source, style);
+    if converted != source
+        && let Ok(formatted) = format_source(&converted)
+    {
+        return Ok(formatted);
+    }
+    format_source(source)
+}
+
+/// The `[fmt] block_style` of the nearest `neyuki.toml` above `file`, or
+/// `then-end` when there is none.
+pub fn manifest_block_style(file: &Path) -> Result<BlockStyle, String> {
+    let file = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    let mut dir = file.parent();
+    while let Some(current) = dir {
+        let manifest: PathBuf = current.join("neyuki.toml");
+        if manifest.is_file() {
+            let text = fs::read_to_string(&manifest)
+                .map_err(|e| format!("failed to read {}: {}", manifest.display(), e))?;
+            let parsed = PackageManifest::parse(&text)
+                .map_err(|e| format!("{}: {}", manifest.display(), e))?;
+            return Ok(parsed.fmt.block_style.unwrap_or_default());
+        }
+        dir = current.parent();
+    }
+    Ok(BlockStyle::default())
 }
 
 /// Formats a Neyuki source string.
@@ -661,11 +699,28 @@ fn normalize_line_spacing(line: &str) -> String {
 
 /// Formats a file or directory recursively.
 pub fn run_cli(args: &[String]) -> Result<(), String> {
-    let check = args.iter().any(|a| a == "--check");
-    let targets: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    const USAGE: &str = "Usage: neyuki fmt [--check] [--block-style <then-end|braces>] <file|dir>";
+    let mut check = false;
+    let mut style_flag: Option<BlockStyle> = None;
+    let mut targets: Vec<&String> = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--check" {
+            check = true;
+        } else if arg == "--block-style" {
+            let value = iter
+                .next()
+                .ok_or_else(|| "--block-style needs a value".to_string())?;
+            style_flag = Some(value.parse()?);
+        } else if let Some(value) = arg.strip_prefix("--block-style=") {
+            style_flag = Some(value.parse()?);
+        } else if !arg.starts_with("--") {
+            targets.push(arg);
+        }
+    }
 
     if targets.is_empty() {
-        return Err("Usage: neyuki fmt [--check] <file|dir>".to_string());
+        return Err(USAGE.to_string());
     }
 
     let mut unformatted_count = 0;
@@ -685,7 +740,11 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     for file in files {
         let content = fs::read_to_string(&file)
             .map_err(|e| format!("failed to read {}: {}", file.display(), e))?;
-        match format_source(&content) {
+        let style = match style_flag {
+            Some(style) => style,
+            None => manifest_block_style(&file)?,
+        };
+        match format_source_styled(&content, style) {
             Ok(formatted) => {
                 if formatted != content {
                     unformatted_count += 1;
@@ -1036,5 +1095,194 @@ mod tests {
             "export type Options = { name: string?, frame: ((events: {any}, dt: number) -> ())? }\ntype Point = {\n    x: number,\n    y: number,\n}\nlocal p: Point = { x = 1, y = 2 }\nif true then\n    type Inner = number\nend\n"
         );
         assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    const THEN_END: &str = "local function clamp(n, lo, hi)\n    if n < lo then\n        return lo\n    elseif n > hi then\n        return hi\n    else\n        return n\n    end\nend\n";
+    const BRACES: &str = "local function clamp(n, lo, hi) {\n    if n < lo {\n        return lo\n    } elseif n > hi {\n        return hi\n    } else {\n        return n\n    }\n}\n";
+
+    #[test]
+    fn test_block_style_then_end_to_braces_and_back() {
+        let braced = format_source_styled(THEN_END, BlockStyle::Braces).unwrap();
+        assert_eq!(braced, BRACES);
+        let back = format_source_styled(&braced, BlockStyle::ThenEnd).unwrap();
+        assert_eq!(back, THEN_END);
+    }
+
+    #[test]
+    fn test_block_style_is_idempotent() {
+        for style in [BlockStyle::Braces, BlockStyle::ThenEnd] {
+            let once = format_source_styled(THEN_END, style).unwrap();
+            assert_eq!(format_source_styled(&once, style).unwrap(), once);
+        }
+    }
+
+    #[test]
+    fn test_block_style_one_liners() {
+        let src = "for i = 1, 10 do print(i) end\nwhile x do x = f(x) end\nlocal f = function(a) return a end\ndo local t = {} end\nrepeat n = n - 1 until n == 0\nif a then b() else c() end\n";
+        let braced = format_source_styled(src, BlockStyle::Braces).unwrap();
+        assert_eq!(
+            braced,
+            "for i = 1, 10 { print(i) }\nwhile x { x = f(x) }\nlocal f = function(a) { return a }\ndo { local t = {} }\nrepeat { n = n - 1 } until n == 0\nif a { b() } else { c() }\n"
+        );
+        let back = format_source_styled(&braced, BlockStyle::ThenEnd).unwrap();
+        assert_eq!(back, src);
+    }
+
+    #[test]
+    fn test_block_style_else_if_chain() {
+        let braced = "if a {\n    x()\n} else if b {\n    y()\n} else {\n        z()\n}\n";
+        let plain = format_source_styled(braced, BlockStyle::ThenEnd).unwrap();
+        assert_eq!(
+            plain,
+            "if a then\n    x()\nelseif b then\n    y()\nelse\n    z()\nend\n"
+        );
+        let again = format_source_styled(&plain, BlockStyle::Braces).unwrap();
+        assert_eq!(
+            again,
+            "if a {\n    x()\n} elseif b {\n    y()\n} else {\n    z()\n}\n"
+        );
+    }
+
+    #[test]
+    fn test_block_style_repeat_and_methods() {
+        let src = "repeat\n    line = next()\nuntil line == nil\nfunction Account:deposit(n)\n    self.total = self.total + n\nend\n";
+        let braced = format_source_styled(src, BlockStyle::Braces).unwrap();
+        assert_eq!(
+            braced,
+            "repeat {\n    line = next()\n} until line == nil\nfunction Account:deposit(n) {\n    self.total = self.total + n\n}\n"
+        );
+        assert_eq!(
+            format_source_styled(&braced, BlockStyle::ThenEnd).unwrap(),
+            src
+        );
+    }
+
+    #[test]
+    fn test_block_style_keeps_comments_strings_and_blank_lines() {
+        let src = "-- if x then end\nlocal s = \"do end { }\" -- while true do\nlocal l = [[\nif a then\nend\n]]\n\nif s == nil then -- check\n    print(`end then {s} do`)\nend -- done\n";
+        let braced = format_source_styled(src, BlockStyle::Braces).unwrap();
+        assert_eq!(
+            braced,
+            "-- if x then end\nlocal s = \"do end { }\" -- while true do\nlocal l = [[\nif a then\nend\n]]\n\nif s == nil { -- check\n    print(`end then {s} do`)\n} -- done\n"
+        );
+        assert_eq!(
+            format_source_styled(&braced, BlockStyle::ThenEnd).unwrap(),
+            src
+        );
+    }
+
+    #[test]
+    fn test_block_style_leaves_match_enum_and_tables_alone() {
+        let src = "enum Shape { Circle(r), Square(s) }\nlocal t = { a = 1, b = { 2 } }\nmatch t {\n    case 1: print(1)\n    default: print(2)\n}\n";
+        for style in [BlockStyle::Braces, BlockStyle::ThenEnd] {
+            assert_eq!(format_source_styled(src, style).unwrap(), src);
+        }
+    }
+
+    #[test]
+    fn test_block_style_mixed_nesting() {
+        let src = "local function f(xs) {\n    for i, x in xs do\n        if x then\n            print(x)\n        end\n    end\n}\n";
+        let plain = format_source_styled(src, BlockStyle::ThenEnd).unwrap();
+        assert_eq!(
+            plain,
+            "local function f(xs)\n    for i, x in xs do\n        if x then\n            print(x)\n        end\n    end\nend\n"
+        );
+        let braced = format_source_styled(src, BlockStyle::Braces).unwrap();
+        assert_eq!(
+            braced,
+            "local function f(xs) {\n    for i, x in xs {\n        if x {\n            print(x)\n        }\n    }\n}\n"
+        );
+    }
+
+    #[test]
+    fn test_block_style_over_the_test_corpus() {
+        let mut files = Vec::new();
+        collect_nyk_files(Path::new("tests"), &mut files);
+        collect_nyk_files(Path::new("examples"), &mut files);
+        collect_nyk_files(Path::new("bootstrap"), &mut files);
+        for file in files {
+            let Ok(content) = fs::read_to_string(&file) else {
+                continue;
+            };
+            if format_source(&content).is_err() {
+                continue;
+            }
+            for style in [BlockStyle::Braces, BlockStyle::ThenEnd] {
+                let once = format_source_styled(&content, style).unwrap_or_else(|err| {
+                    panic!("{} in {} failed: {}", style.as_str(), file.display(), err)
+                });
+                crate::compiler::parse(&once).unwrap_or_else(|err| {
+                    panic!(
+                        "{} output of {} is invalid: {}",
+                        style.as_str(),
+                        file.display(),
+                        err
+                    )
+                });
+                let twice = format_source_styled(&once, style).unwrap();
+                assert_eq!(
+                    once,
+                    twice,
+                    "{} is not idempotent for {}",
+                    style.as_str(),
+                    file.display()
+                );
+            }
+        }
+    }
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("neyuki-fmt-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_block_style_manifest_setting_and_flag() {
+        let dir = scratch_dir("manifest");
+        fs::write(
+            dir.join("neyuki.toml"),
+            "[package]\nname = \"demo\"\n\n[fmt]\nblock_style = \"braces\"\n",
+        )
+        .unwrap();
+        let file = dir.join("src").join("a.nyk");
+        fs::write(&file, THEN_END).unwrap();
+        assert_eq!(manifest_block_style(&file).unwrap(), BlockStyle::Braces);
+
+        let path = file.to_string_lossy().to_string();
+        run_cli(std::slice::from_ref(&path)).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), BRACES);
+
+        run_cli(&[
+            "--block-style".to_string(),
+            "then-end".to_string(),
+            path.clone(),
+        ])
+        .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), THEN_END);
+
+        run_cli(&["--block-style=braces".to_string(), path]).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), BRACES);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_block_style_manifest_default_and_errors() {
+        let dir = scratch_dir("default");
+        let file = dir.join("src").join("a.nyk");
+        fs::write(&file, BRACES).unwrap();
+        // No manifest above the file (the scratch dir sits in the temp dir).
+        if manifest_block_style(&file).is_ok_and(|s| s == BlockStyle::ThenEnd) {
+            run_cli(&[file.to_string_lossy().to_string()]).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), THEN_END);
+        }
+
+        fs::write(dir.join("neyuki.toml"), "[fmt]\nblock_style = \"curly\"\n").unwrap();
+        let err = manifest_block_style(&file).unwrap_err();
+        assert!(err.contains("curly"), "{}", err);
+        let err = run_cli(&["--block-style", "curly", "x.nyk"].map(String::from)).unwrap_err();
+        assert!(err.contains("curly"), "{}", err);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

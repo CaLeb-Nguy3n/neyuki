@@ -27,6 +27,43 @@ pub(crate) const MAX_PARSE_DEPTH: usize = 120;
 pub struct ParserSnapshot {
     pub pos: usize,
     pub depth: usize,
+    marks: usize,
+}
+
+/// Where a block's delimiters sit in the token stream, recorded as the
+/// parser reads each block so `neyuki fmt` can switch a file between the
+/// `then`/`do` ... `end` and `{ ... }` spellings. Every number is an index
+/// into the parser's tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlockMark {
+    /// A function body, `do` block or `while`/`for` body. `open` is the `{`
+    /// or the `do` keyword (`has_keyword`); for an `end` block without a
+    /// keyword it is the first body token, which no delimiter precedes.
+    Body {
+        braced: bool,
+        has_keyword: bool,
+        open: usize,
+        close: usize,
+    },
+    /// `repeat ... until`, with `open` the `{` or the `repeat` keyword and
+    /// `close` the `}` or the `until` keyword.
+    Repeat {
+        braced: bool,
+        open: usize,
+        close: usize,
+    },
+    /// An `if` chain. `opens` are the `then` keywords or `{`s, `closes` the
+    /// `}`s (braced only), `joints` the `elseif`/`else` keywords, `end` the
+    /// closing `end` (unbraced only) and `else_if` the `if` of a braced
+    /// `else if`.
+    If {
+        braced: bool,
+        opens: Vec<usize>,
+        closes: Vec<usize>,
+        joints: Vec<usize>,
+        end: Option<usize>,
+        else_if: Option<usize>,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -51,6 +88,15 @@ pub struct Parser {
     /// Set while the next statement is one of the file's own, so `export type`
     /// can tell it from one nested in a block.
     pub(crate) top_level_stmt: bool,
+    pub(crate) block_marks: Vec<BlockMark>,
+}
+
+/// Parses `source` and returns its tokens with the position of every block's
+/// delimiters, for `neyuki fmt`.
+pub fn block_marks(source: &str) -> Result<(Vec<Token>, Vec<BlockMark>), String> {
+    let mut parser = Parser::new(source);
+    parser.parse_program()?;
+    Ok((parser.tokens, parser.block_marks))
 }
 
 impl Parser {
@@ -73,6 +119,7 @@ impl Parser {
             statements_count: 0,
             case_colon_pos: None,
             top_level_stmt: false,
+            block_marks: Vec::new(),
         }
     }
 
@@ -96,6 +143,7 @@ impl Parser {
                 statements_count: 0,
                 case_colon_pos: None,
                 top_level_stmt: false,
+                block_marks: Vec::new(),
             },
             comments,
         )
@@ -128,12 +176,14 @@ impl Parser {
         ParserSnapshot {
             pos: self.pos,
             depth: self.depth,
+            marks: self.block_marks.len(),
         }
     }
 
     pub fn rollback(&mut self, snapshot: ParserSnapshot) {
         self.pos = snapshot.pos;
         self.depth = snapshot.depth;
+        self.block_marks.truncate(snapshot.marks);
     }
 
     pub fn commit(&mut self, _snapshot: ParserSnapshot) {}

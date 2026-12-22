@@ -29,6 +29,7 @@ This document outlines the architectural milestones and engineering trajectory f
 - [x] Code Formatter (`neyuki fmt`):
   - [x] AST and token-based code formatter preserving indentation, operators, and doc comments.
   - [x] In-place source formatting by default and `--check` for CI verification.
+  - [x] Block style normalisation (`[fmt] block_style` in `neyuki.toml`, `--block-style` flag).
 - [x] Language Server Protocol (`neyuki lsp`):
   - [x] Stdio JSON-RPC 2.0 language server implementation.
   - [x] Diagnostics push on document open/edit.
