@@ -56,6 +56,9 @@ export type Parser = {
     -- Set while the next statement is one of the file's own, so
     -- `export type` can tell it from one nested in a block.
     top_level_stmt: boolean,
+    -- Statements a declaration expanded into after the one `parse_statement`
+    -- returned; the block loops take them right after it.
+    pending: {any},
 }
 
 local ParserMethods = {}
@@ -82,6 +85,7 @@ local function make(tokens: {any}, lex_error: string?): Parser
         statements_count = 0,
         case_colon_pos = nil,
         top_level_stmt = false,
+        pending = {},
     }, ParserMethods)
 end
 
@@ -316,7 +320,7 @@ local function program_loop(self): {any}
             continue
         end
         self.top_level_stmt = true
-        table.insert(program, self:parse_statement())
+        StmtP.push_stmt(self, self:parse_statement(), program)
         self:consume_semicolon_if_any()
     end
     return program
@@ -370,7 +374,7 @@ function ParserMethods:parse_program_with_recovery(): ({any}, any, any, {any})
         self.top_level_stmt = true
         local ok, stmt = self:try(self.parse_statement, self)
         if ok then
-            table.insert(program, stmt)
+            StmtP.push_stmt(self, stmt, program)
             self:consume_semicolon_if_any()
         else
             self.depth = depth

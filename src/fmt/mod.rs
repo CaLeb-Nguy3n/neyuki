@@ -798,6 +798,15 @@ mod tests {
     }
 
     #[test]
+    fn test_format_source_keeps_destructuring_a_table_pattern() {
+        let input = "local {\na,\nb as c = 1,\n} = t\nlocal { d: number } = u\nif x then\nlocal { e } = t\nprint(e)\nend\n";
+        let expected = "local {\n    a,\n    b as c = 1,\n} = t\nlocal { d: number } = u\nif x then\n    local { e } = t\n    print(e)\nend\n";
+        let formatted = format_source(input).unwrap();
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), expected);
+    }
+
+    #[test]
     fn test_format_source_indents_functions() {
         let input = "function add(a, b)\nreturn a + b\nend\n";
         let formatted = format_source(input).unwrap();

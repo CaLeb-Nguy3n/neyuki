@@ -69,6 +69,15 @@ TypeAliasStmt   ::= [ "export" ] "type" IDENTIFIER "=" TypeExpr
 
 BindingStmt     ::= ( "local" | "const" | "global" ) BindingDecl { "," BindingDecl }
 BindingDecl     ::= IDENTIFIER [ ":" TypeExpr ] [ "=" Expr ]
+                  | "{" PatternField { "," PatternField } [ "," ] "}" "=" Expr
+PatternField    ::= NAME [ "as" NAME ] [ ":" TypeExpr ] [ "=" Expr ]
+                    (* destructuring: a "{" right after "local", "const" or "global" starts a
+                       pattern. Exactly one Expr follows the "=" and the binding list has one
+                       pattern only. NAME may be a keyword; "as" is contextual. Nested and
+                       array patterns are rejected. Each name is declared as
+                       "local name = value.field" ("?? default" when a default is given) after
+                       the value is evaluated once into a hidden local; a nil value raises
+                       "cannot destructure nil (line N)". *)
 
 AssignStmt      ::= AssignTargetList "=" ExprList
                   | AssignTarget CompoundOp Expr

@@ -13,3 +13,9 @@ assert(usesModuleInFunction() != nil, "modules are visible inside functions")
 local ui = "mine"
 assert(ui == "mine", "own locals win")
 print(ui, "importall ok")
+
+-- Destructuring uses the modules and declares names of its own.
+local { exists } = fs
+assert(exists == fs.exists, "destructuring a module")
+local { log } = { log = "mine" }
+assert(log == "mine", "a destructured name keeps its own meaning")

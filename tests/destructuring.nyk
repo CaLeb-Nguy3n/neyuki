@@ -1,0 +1,147 @@
+-- Tests table destructuring in declarations: `local { x, y } = point`.
+
+-- 1. Names read the fields of the value
+local point = { x = 1, y = 2 }
+local { x, y } = point
+assert(x == 1 and y == 2, "fields become locals")
+
+-- 2. Renaming with `as`
+local { x as px, y as py } = point
+assert(px == 1 and py == 2, "as renames")
+-- `as` is an ordinary name everywhere else
+local as = 5
+assert(as == 5, "as is not reserved")
+
+-- 3. Defaults apply to nil fields only
+local opts: any = { host = "h", debug = false }
+local { host = "localhost", port = 8080, verbose = true, debug as dbg = true } = opts
+assert(host == "h", "a present field wins over its default")
+assert(port == 8080, "a missing field takes its default")
+assert(dbg == false, "false is not nil")
+assert(verbose == true, "missing boolean default")
+
+local calls = 0
+local function fallback()
+    calls += 1
+    return "fb"
+end
+local { host as h2 = fallback(), other = fallback() } = opts
+assert(h2 == "h" and other == "fb", "defaults")
+assert(calls == 1, "a default runs only when the field is nil")
+
+-- A default can read the names declared before it
+local { a = 1, b = a + 1 } = {}
+assert(a == 1 and b == 2, "defaults see earlier names")
+
+-- 4. Type annotations
+local typed = { n = 3, s = "z" }
+local { n: number, s: string = "unused" } = typed
+assert(n == 3 and s == "z", "annotations")
+
+-- 5. The value is evaluated once
+local evaluated = 0
+local function make()
+    evaluated += 1
+    return { m = 1, k = 2, j = 3 }
+end
+local { m, k, j } = make()
+assert(evaluated == 1, "the value is evaluated once")
+assert(m + k + j == 6, "all names read")
+
+-- 6. A missing field is nil
+local { missing } = opts
+assert(missing == nil, "missing field is nil")
+
+-- 7. const and global
+const { cx, cy } = { cx = 10, cy = 20 }
+assert(cx == 10 and cy == 20, "const")
+global { gx } = { gx = 7 }
+assert(gx == 7, "global")
+local function readsGlobal()
+    return gx
+end
+assert(readsGlobal() == 7, "global is visible in functions")
+
+-- 8. A bundled module
+local { exists, join } = require("@neyuki/fs")
+assert(type(exists) == "function" and type(join) == "function", "module members")
+assert(exists(join(".", "no-such-destructuring-file")) == false, "module function works")
+
+-- 9. Shadowing, and the scope of the names
+local sx = "outer"
+do
+    local { sx } = { sx = "inner" }
+    assert(sx == "inner", "inner name")
+end
+assert(sx == "outer", "outer name is untouched")
+
+local function shadows(t)
+    local { sx } = t
+    return sx
+end
+assert(shadows({ sx = "arg" }) == "arg", "inside a function")
+assert(sx == "outer", "still outer")
+
+-- 10. In loops, match cases and closures
+local total = 0
+for _, item in ipairs({ { v = 1 }, { v = 2 }, { v = 3 } }) do
+    local { v } = item
+    total += v
+end
+assert(total == 6, "in a loop")
+
+local function kind(value)
+    match value
+        case 1:
+            local { one } = { one = "uno" }
+            return one
+        default:
+            local { other } = { other = "otro" }
+            return other
+    end
+end
+assert(kind(1) == "uno" and kind(2) == "otro", "in match cases")
+
+local function counter()
+    local { start } = { start = 10 }
+    return function()
+        start += 1
+        return start
+    end
+end
+local next_id = counter()
+next_id()
+assert(next_id() == 12, "captured by closures")
+
+-- 11. Patterns can span lines and end with a comma
+local {
+    first,
+    second as other_second,
+    third = "default",
+} = { first = 1, second = 2 }
+assert(first == 1 and other_second == 2 and third == "default", "multi-line pattern")
+
+-- 12. A nil value is an error that names the line
+local function nothing(): any
+    return nil
+end
+local ok, err = pcall(function()
+    local { boom } = nothing()
+    return boom
+end)
+assert(not ok, "nil value fails")
+assert(string.find(err, "cannot destructure nil", 1, true) != nil, "message: " .. tostring(err))
+assert(string.find(err, "line 129", 1, true) != nil, "line in message: " .. tostring(err))
+
+local ok2, err2 = pcall(function()
+    local { boom } = 5
+    return boom
+end)
+assert(not ok2 and type(err2) == "string", "indexing a number fails too")
+
+-- 13. Lone braces keep their old meaning
+local plain = { 1, 2 }
+local fn = function() return { a = 1 } end
+assert(#plain == 2 and fn().a == 1, "tables are unchanged")
+
+print("[pass] destructuring")

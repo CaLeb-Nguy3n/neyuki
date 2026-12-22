@@ -556,6 +556,28 @@ print(\"1\" == 1, true == 1, nil == false)
 }
 
 #[test]
+fn destructuring_declarations_match_the_vm() {
+    check_extern_case(
+        "destructuring",
+        "\
+local function make() return { a = 1, b = 2, c = false } end
+local { a, b as bee, c = true, d = 4 } = make()
+print(a, bee, c, d)
+",
+        Expect::SameAsVm,
+    );
+    check_extern_case(
+        "destructure_nil",
+        "\
+local function nothing() return nil end
+local { a } = nothing()
+print(a)
+",
+        Expect::Error("cannot destructure nil"),
+    );
+}
+
+#[test]
 fn tables_and_functions_compare_by_identity() {
     check_case(
         "identity_eq",

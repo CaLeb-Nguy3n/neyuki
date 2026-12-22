@@ -542,6 +542,50 @@ print(old_fn())
     }
 
     #[test]
+    fn destructured_names_are_reported_where_they_are() {
+        let source = "\
+local point = { x = 1, y = 2 }
+local { x, y as why } = point
+print(x)";
+        let at = |name: &str, line, col| (format!("unused variable '{name}'"), line, col);
+        // The hidden local the value is read into is never reported.
+        assert_eq!(unused(source), [at("why", 2, 17)]);
+
+        let used = "\
+local point = { x = 1, y = 2 }
+local { x, y as why = 3 } = point
+print(x, why)";
+        assert_eq!(unused(used), []);
+        assert!(lint_source(used).is_empty(), "{:?}", lint_source(used));
+    }
+
+    #[test]
+    fn destructured_names_shadow_and_are_typed() {
+        let source = "\
+local x = 1
+do
+    local { x } = { x = 2 }
+    print(x)
+end
+print(x)";
+        let diags = lint_source(source);
+        let shadowed = diags
+            .iter()
+            .filter(|d| d.code == Some(ErrorCode::W0003) && d.message.contains("'x'"));
+        assert_eq!(shadowed.count(), 1, "{diags:?}");
+
+        let typed = "local p = { x = 1 }\nlocal { x: string } = p\nprint(x)";
+        assert!(
+            lint_source(typed)
+                .iter()
+                .any(|d| d.code == Some(ErrorCode::E0003)),
+            "a name takes the type of the field"
+        );
+        let fine = "local p = { x = 1 }\nlocal { x: number } = p\nprint(x)";
+        assert!(lint_source(fine).is_empty(), "{:?}", lint_source(fine));
+    }
+
+    #[test]
     fn invalid_attributes_have_their_own_code() {
         let source = "@allow
 local a = 1

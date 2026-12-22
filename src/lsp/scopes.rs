@@ -390,7 +390,15 @@ impl Resolver<'_> {
                 // A binding with no position is one `--!importall` added.
                 if let Some(start) = self.start_of(*id) {
                     let at = self.find_word(start, name);
-                    self.declare(name, at, *is_global, *is_global);
+                    let index = self.declare(name, at, *is_global, *is_global);
+                    // `local { x } = t` writes the field and the name once:
+                    // renaming the name would read another field.
+                    if let Some(Expr::Member { object, field, .. }) = initializer
+                        && field == name
+                        && matches!(&**object, Expr::Variable { name, .. } if name.starts_with("__destructure_"))
+                    {
+                        self.decls[index].incomplete = true;
+                    }
                 }
             }
             Stmt::LocalMany {
@@ -909,6 +917,24 @@ mod tests {
         assert_eq!(shadow.occurrences.len(), 2);
         let var = symbol(text, "i", 0);
         assert_eq!(var.occurrences.len(), 2);
+    }
+
+    #[test]
+    fn test_references_of_destructured_names() {
+        let text = "local p = { x = 1, y = 2 }\nlocal { x, y as why = 0 } = p\nprint(x, why)\nprint(why)\n";
+        // `why` is its own name: its declaration after `as` and both uses.
+        let why = symbol(text, "why", 0);
+        assert_eq!(
+            starts(&why),
+            vec![at(text, "why", 0), at(text, "why", 1), at(text, "why", 2)]
+        );
+        assert!(why.renamable);
+        // A name that is also the field cannot be renamed: the field would
+        // change with it. Its uses are still found.
+        let x = symbol(text, "x", 1);
+        assert_eq!(x.occurrences.len(), 2, "{:?}", x.occurrences);
+        assert!(x.occurrences[0].declaration);
+        assert!(!x.renamable);
     }
 
     #[test]

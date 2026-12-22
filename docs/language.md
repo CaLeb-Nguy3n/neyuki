@@ -53,6 +53,28 @@ local function area(w: number, h: number?): number
 end
 ```
 
+### Destructuring
+
+`local { x, y } = point` declares a local for each name and reads it from the field of the same name. `const` and `global` work the same way, and `const { ... }` makes every name a constant.
+
+```lua
+local { x, y } = point
+local { read, write } = require("@neyuki/fs")
+
+local { x as px, y as py } = point        -- rename: the local is px, the field is x
+local { port = 8080, host = "::" } = opts -- default: used when the field is nil
+local { x: number, y: number } = point    -- optional type per name
+local { timeout as t: number = 30 } = opts -- order: field, as name, : type, = default
+```
+
+- The value is evaluated once, then each name is read from it in order. A default is used when the field is `nil` (a `false` field is kept), runs only then, and can use the names declared before it in the same pattern.
+- If the value is `nil` the declaration fails with `cannot destructure nil (line N)`. A field that is missing is `nil`, as with `t.field`.
+- Exactly one value follows the `=`. `as` is only special after a field name inside a pattern; it stays an ordinary name everywhere else. Field names may be keywords.
+- A pattern is a flat list of names: nested patterns (`{ a, { b } }`), array patterns and destructuring in parameters or `for` are not supported yet, and the parser says so. Bind the field to a name and destructure that.
+- The checker treats each name like `local x = value.x`, so a name takes the field's type when the value's type is known, annotations are checked against it, and unused names and shadowing are reported at the name. Names declared this way keep their own meaning under `--!importall`.
+
+It is a declaration form: the compiler turns it into a hidden local `__destructure_N` holding the value, a `nil` check and one `local` per name, so every backend runs it the same way.
+
 ### Type declarations
 
 `type Name = ...` gives a type a name. The name can then be used in any annotation in its scope, and it is checked like the type it stands for:

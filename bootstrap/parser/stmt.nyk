@@ -386,7 +386,97 @@ end
 
 StmtP.parse_function = parse_function
 
+-- `local { a, b as c, d: number, e = 1 } = value`, after the keywords. The
+-- value is read once into a hidden local and each name is a local read from
+-- it; see `parse_destructure` in `src/parser/stmt.rs`. Returns the hidden
+-- local; the rest wait in `parser.pending`.
+local function parse_destructure(parser, is_const: boolean, is_global: boolean, start)
+    local line = parser:peek().line
+    parser:expect_symbol("{")
+    local names = {}
+    while not parser:check_symbol("}") do
+        if parser:check_symbol("{") or parser:check_symbol("[") then
+            parser:fail(`[line {parser:peek().line}] nested destructuring patterns are not supported: bind the field to a name, then destructure that`)
+        end
+        local field_at = parser:current_loc()
+        local field = parser:expect_name()
+        local next_tok = parser.tokens[parser.pos + 1]
+        local renamed = parser:check_word("as")
+            and next_tok != nil
+            and (next_tok.kind == "name" or next_tok.kind == "keyword")
+        local name, at = field, field_at
+        if renamed then
+            parser.pos += 1
+            at = parser:current_loc()
+            name = parser:expect_name()
+        end
+        for _, seen in ipairs(names) do
+            if seen.name == name then
+                parser:fail(`[line {parser:peek().line}] '{name}' is declared twice in the destructuring pattern`)
+            end
+        end
+        local type_name = nil
+        if parser:match_symbol(":") then
+            type_name = read_type_annotation(parser)
+        end
+        local dflt = nil
+        if parser:match_symbol("=") then
+            dflt = parse_expr(parser)
+        end
+        table.insert(names, { field = field, name = name, at = at, type_name = type_name, dflt = dflt })
+        if not parser:match_symbol(",") then break end
+    end
+    parser:expect_symbol("}")
+    if #names == 0 then
+        parser:fail(`[line {line}] a destructuring pattern needs at least one name`)
+    end
+    if not parser:check_symbol("=") then
+        parser:fail("[line " .. parser:peek().line .. "] a destructuring declaration needs a value: `local { a, b } = value`")
+    end
+    parser.pos += 1
+    local source = parse_expr(parser)
+    if parser:check_symbol(",") then
+        parser:fail(`[line {parser:peek().line}] a destructuring declaration takes exactly one value`)
+    end
+
+    local hidden_id = NodeId.next()
+    local hidden = `__destructure_{hidden_id}`
+    local function hidden_var()
+        return Expr.Variable(hidden, NodeId.next())
+    end
+    local rest = {}
+
+    local is_nil = Expr.Binary(hidden_var(), BinOp.Eq, ExprM.nil_(), NodeId.next())
+    local fail = Stmt.Expr(
+        Expr.Call(
+            Expr.Variable("error", NodeId.next()),
+            { ExprM.string(`cannot destructure nil (line {line})`) },
+            NodeId.next()
+        ),
+        NodeId.next()
+    )
+    local check = StmtM.if_stmt(is_nil, { fail }, {}, nil, NodeId.next())
+    parser:record_span(check.id, start)
+    table.insert(rest, check)
+
+    for _, entry in ipairs(names) do
+        local value = Expr.Member(hidden_var(), entry.field, NodeId.next())
+        if entry.dflt != nil then
+            value = Expr.Binary(value, BinOp.Coalesce, entry.dflt, NodeId.next())
+        end
+        local id = NodeId.next()
+        parser.span_pool:insert(id, SpanM.new(
+            entry.at,
+            SpanM.location(entry.at.line, entry.at.column + utf8.len(entry.name))
+        ))
+        table.insert(rest, Stmt.Local(entry.name, is_const, is_global, entry.type_name, value, id))
+    end
+    parser.pending = rest
+    return Stmt.Local(hidden, false, false, nil, source, hidden_id)
+end
+
 local function parse_binding(parser)
+    local start = parser:current_loc()
     local is_const, is_global = false, false
     while parser:check_keyword("local") or parser:check_keyword("const") or parser:check_keyword("global") do
         is_const = is_const or parser:check_keyword("const")
@@ -396,6 +486,10 @@ local function parse_binding(parser)
 
     if parser:check_keyword("function") then
         return parse_function(parser, is_const, is_global)
+    end
+
+    if parser:check_symbol("{") then
+        return parse_destructure(parser, is_const, is_global, start)
     end
 
     local name = parser:expect_name()
@@ -921,11 +1015,26 @@ end
 
 StmtP.substitute_expr = substitute_expr
 
+-- Adds a parsed statement to `out`, followed by the statements it expanded
+-- into (see `parser.pending`).
+local function push_stmt(parser, stmt, out: {any})
+    table.insert(out, stmt)
+    local pending = parser.pending
+    if #pending > 0 then
+        parser.pending = {}
+        for _, extra in ipairs(pending) do
+            table.insert(out, extra)
+        end
+    end
+end
+
+StmtP.push_stmt = push_stmt
+
 -- The statements of one clause, up to the next clause or `close`.
 local function parse_clause_body(parser, close: string, into: {any}): {any}
     while not parser:check_word("case") and not parser:check_word("default")
         and not parser:at_block_end(close) and not parser:is_eof() do
-        table.insert(into, parse_statement(parser))
+        push_stmt(parser, parse_statement(parser), into)
     end
     return into
 end
@@ -1052,6 +1161,10 @@ parse_statement = function(parser)
     parser.depth -= 1
     parser:record_span(stmt.id, start)
     if #attrs > 0 then
+        -- The statements a declaration expanded into carry its attributes.
+        for _, extra in ipairs(parser.pending) do
+            parser.attribute_pool:insert(extra.id, attrs)
+        end
         parser.attribute_pool:insert(stmt.id, attrs)
     end
     return stmt
@@ -1082,14 +1195,14 @@ parse_block_until_any = function(parser, end_words: {string}): {any}
             local depth = parser.depth
             local ok, stmt = parser:try(parse_statement, parser)
             if ok then
-                table.insert(block, stmt)
+                push_stmt(parser, stmt, block)
             else
                 parser.depth = depth
                 parser:record_error_msg(stmt)
                 parser:synchronize_from(stmt_start, end_words)
             end
         else
-            table.insert(block, parse_statement(parser))
+            push_stmt(parser, parse_statement(parser), block)
         end
     end
     return block

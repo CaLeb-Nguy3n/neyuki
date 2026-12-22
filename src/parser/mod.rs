@@ -89,6 +89,10 @@ pub struct Parser {
     /// can tell it from one nested in a block.
     pub(crate) top_level_stmt: bool,
     pub(crate) block_marks: Vec<BlockMark>,
+    /// Statements a declaration expanded into after the one `parse_statement`
+    /// returned (`local { a, b } = t` is a hidden local plus one local per
+    /// name). The block loops take them right after that statement.
+    pub(crate) pending: Vec<Stmt>,
 }
 
 /// Parses `source` and returns its tokens with the position of every block's
@@ -120,6 +124,7 @@ impl Parser {
             case_colon_pos: None,
             top_level_stmt: false,
             block_marks: Vec::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -144,6 +149,7 @@ impl Parser {
                 case_colon_pos: None,
                 top_level_stmt: false,
                 block_marks: Vec::new(),
+                pending: Vec::new(),
             },
             comments,
         )
@@ -336,7 +342,9 @@ impl Parser {
             }
 
             self.top_level_stmt = true;
-            program.push(self.parse_statement()?);
+            let stmt = self.parse_statement()?;
+            program.push(stmt);
+            program.append(&mut self.pending);
             self.consume_semicolon_if_any();
         }
         Ok((program, std::mem::take(&mut self.span_pool)))
@@ -388,6 +396,7 @@ impl Parser {
             match self.parse_statement() {
                 Ok(stmt) => {
                     program.push(stmt);
+                    program.append(&mut self.pending);
                     self.consume_semicolon_if_any();
                 }
                 Err(err) => {
@@ -1099,5 +1108,147 @@ end
         let mut p = Parser::new(match_src);
         let (stmts, _) = p.parse_program().expect("match cases parse");
         assert_eq!(stmts.len(), 2);
+    }
+
+    /// The (name, field it reads, type, has a default) of each local that
+    /// follows the hidden one and the `nil` check of a destructuring.
+    fn destructured(source: &str) -> Vec<(String, String, Option<String>, bool)> {
+        let mut parser = Parser::new(source);
+        let (stmts, _) = parser.parse_program().expect("destructuring parses");
+        match &stmts[0] {
+            Stmt::Local { name, .. } => assert!(name.starts_with("__destructure_")),
+            other => panic!("expected the hidden local, got {:?}", other),
+        }
+        assert!(matches!(stmts[1], Stmt::If { .. }), "the nil check");
+        stmts[2..]
+            .iter()
+            .map(|stmt| match stmt {
+                Stmt::Local {
+                    name,
+                    type_name,
+                    initializer: Some(init),
+                    ..
+                } => {
+                    let (member, has_default) = match init {
+                        Expr::Binary {
+                            left,
+                            op: crate::ast::op::BinOp::Coalesce,
+                            ..
+                        } => (&**left, true),
+                        other => (other, false),
+                    };
+                    let Expr::Member { object, field, .. } = member else {
+                        panic!("expected a field read, got {:?}", member)
+                    };
+                    assert!(matches!(
+                        &**object,
+                        Expr::Variable { name, .. } if name.starts_with("__destructure_")
+                    ));
+                    (name.clone(), field.clone(), type_name.clone(), has_default)
+                }
+                other => panic!("expected a local, got {:?}", other),
+            })
+            .collect()
+    }
+
+    fn parse_error(source: &str) -> String {
+        Parser::new(source)
+            .parse_program()
+            .expect_err("expected a syntax error")
+    }
+
+    #[test]
+    fn destructuring_expands_into_locals() {
+        let got = destructured("local { x, y } = point");
+        assert_eq!(
+            got,
+            vec![
+                ("x".into(), "x".into(), None, false),
+                ("y".into(), "y".into(), None, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn destructuring_renames_types_and_defaults() {
+        let got = destructured(
+            "const { x as px, y: number, port = 8080, z as pz: string = \"a\", } = opts",
+        );
+        assert_eq!(
+            got,
+            vec![
+                ("px".into(), "x".into(), None, false),
+                ("y".into(), "y".into(), Some("number".into()), false),
+                ("port".into(), "port".into(), None, true),
+                ("pz".into(), "z".into(), Some("string".into()), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn destructuring_keeps_as_and_keywords_usable() {
+        // `as` is only special after a name inside a pattern.
+        let got = destructured("local { as, end as e } = t");
+        assert_eq!(
+            got,
+            vec![
+                ("as".into(), "as".into(), None, false),
+                ("e".into(), "end".into(), None, false),
+            ]
+        );
+        let mut parser = Parser::new("local as = 1\nprint(as)");
+        assert!(parser.parse_program().is_ok());
+    }
+
+    #[test]
+    fn destructuring_works_in_blocks_and_match_cases() {
+        let src = "\
+if true then
+    local { a } = t
+    print(a)
+end
+match v
+    case 1:
+        local { b } = t
+        print(b)
+    default:
+        local { c } = t
+        print(c)
+end
+local function f()
+    local { d } = t
+    return d
+end";
+        let mut parser = Parser::new(src);
+        let (stmts, _) = parser.parse_program().expect("parses");
+        assert_eq!(stmts.len(), 3);
+        let Stmt::If { data, .. } = &stmts[0] else {
+            panic!("expected an if")
+        };
+        // hidden local, nil check, `a`, print
+        assert_eq!(data.then_branch.len(), 4);
+        let Stmt::Function { body, .. } = &stmts[2] else {
+            panic!("expected a function")
+        };
+        assert_eq!(body.len(), 4);
+    }
+
+    #[test]
+    fn destructuring_does_not_change_other_braces() {
+        let mut parser =
+            Parser::new("local t = { a = 1 }\nlocal function f() return { 1 } end\nprint(t)");
+        let (stmts, _) = parser.parse_program().expect("parses");
+        assert_eq!(stmts.len(), 3);
+    }
+
+    #[test]
+    fn destructuring_errors() {
+        assert!(parse_error("local { a, { b } } = t").contains("nested"));
+        assert!(parse_error("local { a, [b] } = t").contains("nested"));
+        assert!(parse_error("local {} = t").contains("at least one name"));
+        assert!(parse_error("local { a }").contains("needs a value"));
+        assert!(parse_error("local { a } = t, u").contains("exactly one value"));
+        assert!(parse_error("local { a, a } = t").contains("declared twice"));
+        assert!(parse_error("local { a as b, b } = t").contains("declared twice"));
     }
 }

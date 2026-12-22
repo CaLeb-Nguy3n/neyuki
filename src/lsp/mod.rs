@@ -1473,6 +1473,10 @@ fn collect_symbols_from_stmts(
             } => {
                 // No span: a binding `--!importall` added, not one in the file.
                 let Some(s) = spans.get(*id) else { continue };
+                // The hidden local `local { a } = t` reads `t` into.
+                if name.starts_with("__destructure_") {
+                    continue;
+                }
                 let (line_1, col_1) = (s.start.line, s.start.column);
                 let ty = type_name.as_deref().unwrap_or("any");
                 out.push(FoundSymbol {

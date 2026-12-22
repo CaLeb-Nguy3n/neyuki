@@ -34,9 +34,20 @@ pub fn parse_statement(parser: &mut Parser) -> Result<Stmt, String> {
     let stmt = stmt?;
     parser.record_span(stmt.node_id(), start);
     if !attrs.is_empty() {
+        // The statements a declaration expanded into carry its attributes.
+        for extra in &parser.pending {
+            parser.attribute_pool.insert(extra.node_id(), attrs.clone());
+        }
         parser.attribute_pool.insert(stmt.node_id(), attrs);
     }
     Ok(stmt)
+}
+
+/// Adds a parsed statement to `out`, followed by the statements it expanded
+/// into (see `Parser::pending`).
+fn push_stmt(parser: &mut Parser, stmt: Stmt, out: &mut Vec<Stmt>) {
+    out.push(stmt);
+    out.append(&mut parser.pending);
 }
 
 fn has_leading_attribute(parser: &Parser) -> bool {
@@ -469,6 +480,7 @@ fn parse_expr_or_assign(parser: &mut Parser) -> Result<Stmt, String> {
 }
 
 pub fn parse_binding(parser: &mut Parser) -> Result<Stmt, String> {
+    let start = parser.current_loc();
     let mut is_const = false;
     let mut is_global = false;
     while parser.check_keyword("local")
@@ -482,6 +494,10 @@ pub fn parse_binding(parser: &mut Parser) -> Result<Stmt, String> {
 
     if parser.check_keyword("function") {
         return parse_function(parser, is_const, is_global);
+    }
+
+    if parser.check_symbol("{") {
+        return parse_destructure(parser, is_const, is_global, start);
     }
 
     let mut name = parser.expect_name()?;
@@ -553,6 +569,183 @@ pub fn parse_binding(parser: &mut Parser) -> Result<Stmt, String> {
         is_global,
         type_name,
         initializer,
+    })
+}
+
+/// One name of a destructuring pattern.
+struct DestructuredName {
+    /// The field read from the table.
+    field: String,
+    /// The local that receives it (`field`, or the name after `as`).
+    name: String,
+    /// Where `name` is written.
+    at: SourceLocation,
+    type_name: Option<String>,
+    default: Option<Expr>,
+}
+
+/// `local { a, b as c, d: number, e = 1 } = value`, after the keywords. The
+/// value is read once into a hidden local, and each name is a local read from
+/// it:
+///
+/// ```text
+/// local __destructure_N = value
+/// if __destructure_N == nil then error("cannot destructure nil (line L)") end
+/// local a = __destructure_N.a
+/// local c = __destructure_N.b
+/// local d: number = __destructure_N.d
+/// local e = __destructure_N.e ?? 1
+/// ```
+///
+/// This returns the hidden local; the rest wait in `Parser::pending`.
+fn parse_destructure(
+    parser: &mut Parser,
+    is_const: bool,
+    is_global: bool,
+    start: SourceLocation,
+) -> Result<Stmt, String> {
+    let line = parser.peek().line;
+    parser.expect_symbol("{")?;
+    let mut names: Vec<DestructuredName> = Vec::new();
+    while !parser.check_symbol("}") {
+        if parser.check_symbol("{") || parser.check_symbol("[") {
+            return Err(format!(
+                "[line {}] nested destructuring patterns are not supported: bind the field to a name, then destructure that",
+                parser.peek().line
+            ));
+        }
+        let field_at = parser.current_loc();
+        let field = parser.expect_name()?;
+        let renamed = parser.check_word("as")
+            && parser
+                .tokens
+                .get(parser.pos + 1)
+                .is_some_and(|t| t.kind == "name" || t.kind == "keyword");
+        let (name, at) = if renamed {
+            parser.pos += 1;
+            let at = parser.current_loc();
+            (parser.expect_name()?, at)
+        } else {
+            (field.clone(), field_at)
+        };
+        if names.iter().any(|n| n.name == name) {
+            return Err(format!(
+                "[line {}] '{}' is declared twice in the destructuring pattern",
+                parser.peek().line,
+                name
+            ));
+        }
+        let type_name = if parser.match_symbol(":") {
+            Some(read_type_annotation(parser))
+        } else {
+            None
+        };
+        let default = if parser.match_symbol("=") {
+            Some(parse_expr(parser)?)
+        } else {
+            None
+        };
+        names.push(DestructuredName {
+            field,
+            name,
+            at,
+            type_name,
+            default,
+        });
+        if !parser.match_symbol(",") {
+            break;
+        }
+    }
+    parser.expect_symbol("}")?;
+    if names.is_empty() {
+        return Err(format!(
+            "[line {}] a destructuring pattern needs at least one name",
+            line
+        ));
+    }
+    if !parser.check_symbol("=") {
+        return Err(format!(
+            "[line {}] a destructuring declaration needs a value: `local {{ a, b }} = value`",
+            parser.peek().line
+        ));
+    }
+    parser.pos += 1;
+    let source = parse_expr(parser)?;
+    if parser.check_symbol(",") {
+        return Err(format!(
+            "[line {}] a destructuring declaration takes exactly one value",
+            parser.peek().line
+        ));
+    }
+
+    let hidden_id = NodeId::next();
+    let hidden = format!("__destructure_{}", hidden_id.0);
+    let hidden_var = || Expr::Variable {
+        name: hidden.clone(),
+        id: NodeId::next(),
+    };
+    let mut rest = Vec::with_capacity(names.len() + 1);
+
+    // The `nil` check reports the line of the declaration.
+    let is_nil = Expr::Binary {
+        left: Box::new(hidden_var()),
+        op: crate::ast::op::BinOp::Eq,
+        right: Box::new(Expr::nil()),
+        id: NodeId::next(),
+    };
+    let fail = Stmt::Expr {
+        expr: Expr::Call {
+            callee: Box::new(Expr::Variable {
+                name: "error".to_string(),
+                id: NodeId::next(),
+            }),
+            args: vec![Expr::string(format!(
+                "cannot destructure nil (line {})",
+                line
+            ))],
+            id: NodeId::next(),
+        },
+        id: NodeId::next(),
+    };
+    let check = Stmt::if_stmt(is_nil, vec![fail], Vec::new(), None, NodeId::next());
+    parser.record_span(check.node_id(), start);
+    rest.push(check);
+
+    for entry in names {
+        let mut value = Expr::Member {
+            object: Box::new(hidden_var()),
+            field: entry.field,
+            id: NodeId::next(),
+        };
+        if let Some(default) = entry.default {
+            value = Expr::Binary {
+                left: Box::new(value),
+                op: crate::ast::op::BinOp::Coalesce,
+                right: Box::new(default),
+                id: NodeId::next(),
+            };
+        }
+        let id = NodeId::next();
+        parser
+            .span_pool
+            .insert(id, name_span(entry.at, &entry.name));
+        rest.push(Stmt::Local {
+            name: entry.name,
+            is_const,
+            is_global,
+            type_name: entry.type_name,
+            initializer: Some(value),
+            id,
+        });
+    }
+    parser.pending = rest;
+    Ok(Stmt::Local {
+        name: hidden,
+        is_const: false,
+        is_global: false,
+        type_name: None,
+        initializer: Some(source),
+        id: hidden_id,
     })
 }
 
@@ -964,7 +1157,7 @@ pub fn parse_block_until_any(parser: &mut Parser, end_words: &[&str]) -> Result<
         }
         let stmt_start = parser.pos;
         match parse_statement(parser) {
-            Ok(stmt) => block.push(stmt),
+            Ok(stmt) => push_stmt(parser, stmt, &mut block),
             Err(err) if parser.recovering => {
                 parser.record_error_msg(&err);
                 parser.synchronize_from(stmt_start, end_words);
@@ -1220,7 +1413,8 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
                 && !at_block_end(parser, close)
                 && !parser.is_eof()
             {
-                stmts.push(parse_statement(parser)?);
+                let stmt = parse_statement(parser)?;
+                push_stmt(parser, stmt, &mut stmts);
             }
             default_body = Some(stmts);
         } else if parser.match_word("case") {
@@ -1233,7 +1427,8 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
                     && !at_block_end(parser, close)
                     && !parser.is_eof()
                 {
-                    stmts.push(parse_statement(parser)?);
+                    let stmt = parse_statement(parser)?;
+                    push_stmt(parser, stmt, &mut stmts);
                 }
                 default_body = Some(stmts);
             } else {
@@ -1291,7 +1486,8 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
                     && !at_block_end(parser, close)
                     && !parser.is_eof()
                 {
-                    body.push(parse_statement(parser)?);
+                    let stmt = parse_statement(parser)?;
+                    push_stmt(parser, stmt, &mut body);
                 }
                 bindings.extend(body);
                 cases.push((condition, bindings));
