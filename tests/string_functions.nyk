@@ -201,4 +201,10 @@ local okH, _ = try(string.char, 300)
 assert(not okH, "char rejects out of range")
 
 assert(string.reverse("añb") == "bña", "reverse keeps characters whole")
+-- A width or precision too long to fit is an error, not an overflow.
+local okW, _ = try(string.format, "%99999999999999999999999d", 1)
+assert(not okW, "format rejects a huge width")
+local okP, _ = try(string.format, "%.99999999999999999999999f", 1)
+assert(not okP, "format rejects a huge precision")
+
 print("[pass] string functions")

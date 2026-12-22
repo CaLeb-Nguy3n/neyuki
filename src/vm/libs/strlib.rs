@@ -1234,7 +1234,10 @@ pub(crate) fn builtin_format(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, 
         }
         let mut width_digits = 0;
         while i < fmt.len() && fmt[i].is_ascii_digit() {
-            spec.width = spec.width * 10 + (fmt[i] - b'0') as usize;
+            spec.width = spec
+                .width
+                .saturating_mul(10)
+                .saturating_add((fmt[i] - b'0') as usize);
             width_digits += 1;
             i += 1;
         }
@@ -1246,7 +1249,9 @@ pub(crate) fn builtin_format(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, 
             let mut precision = 0usize;
             let mut precision_digits = 0;
             while i < fmt.len() && fmt[i].is_ascii_digit() {
-                precision = precision * 10 + (fmt[i] - b'0') as usize;
+                precision = precision
+                    .saturating_mul(10)
+                    .saturating_add((fmt[i] - b'0') as usize);
                 precision_digits += 1;
                 i += 1;
             }
