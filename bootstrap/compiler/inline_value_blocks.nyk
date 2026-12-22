@@ -1,0 +1,451 @@
+-- Turns the `(function() if ... return a ... end end)()` that the parser
+-- builds for `if` and `match` expressions into plain statements when the
+-- value goes straight into a variable or a `return`, ported from
+-- `src/compiler/inline_value_blocks.rs`:
+--
+--     local v = (function() if c then return a else return b end end)()
+--         =>  local v; if c then v = a else v = b end
+--     x = (function() ... end)()      =>  the branches assign x
+--     return (function() ... end)()   =>  the branches return
+--
+-- It only applies when every `return` of the function is in tail position
+-- of its `if` chain.
+
+local Ast = require("ast/mod")
+
+local Expr, Stmt = Ast.Expr, Ast.Stmt
+local AssignTarget, InterpPart = Ast.AssignTarget, Ast.InterpPart
+local StmtM = Ast.stmt
+
+local InlineValueBlocks = {}
+
+local inline_block
+local rewrite_expr
+
+local function rewrite_list(exprs: {any}): {any}
+    local out = {}
+    for i, e in ipairs(exprs) do
+        out[i] = rewrite_expr(e)
+    end
+    return out
+end
+
+local function rewrite_target(t)
+    local v = t.__variant
+    if v == "Member" then return AssignTarget.Member(rewrite_expr(t.object), t.field) end
+    if v == "Index" then return AssignTarget.Index(rewrite_expr(t.object), rewrite_expr(t.index)) end
+    return t
+end
+
+-- Rewrites the function bodies inside an expression.
+rewrite_expr = function(expr)
+    local v = expr.__variant
+    if v == "Literal" or v == "Variable" or v == "Vararg" then
+        return expr
+    elseif v == "Interp" then
+        local parts = {}
+        for i, p in ipairs(expr.parts) do
+            if p.__variant == "Expr" then
+                parts[i] = InterpPart.Expr(rewrite_expr(p.expr))
+            else
+                parts[i] = p
+            end
+        end
+        return Expr.Interp(parts, expr.id)
+    elseif v == "Member" then
+        return Expr.Member(rewrite_expr(expr.object), expr.field, expr.id)
+    elseif v == "Index" then
+        return Expr.Index(rewrite_expr(expr.object), rewrite_expr(expr.index), expr.id)
+    elseif v == "Call" then
+        return Expr.Call(rewrite_expr(expr.callee), rewrite_list(expr.args), expr.id)
+    elseif v == "MethodCall" then
+        return Expr.MethodCall(rewrite_expr(expr.object), expr.method, rewrite_list(expr.args), expr.id)
+    elseif v == "Function" then
+        return Expr.Function(expr.params, inline_block(expr.body), expr.id)
+    elseif v == "Unary" then
+        return Expr.Unary(expr.op, rewrite_expr(expr.expr), expr.id)
+    elseif v == "Paren" then
+        return Expr.Paren(rewrite_expr(expr.expr), expr.id)
+    elseif v == "Binary" then
+        return Expr.Binary(rewrite_expr(expr.left), expr.op, rewrite_expr(expr.right), expr.id)
+    end
+    local entries = {}
+    for i, e in ipairs(expr.entries) do
+        local computed = nil
+        if e.computed != nil then computed = rewrite_expr(e.computed) end
+        entries[i] = { key = e.key, computed = computed, value = rewrite_expr(e.value) }
+    end
+    return Expr.Table(entries, expr.id)
+end
+
+-- Rewrites the blocks and function bodies nested in `stmt`.
+local function descend(stmt)
+    local v = stmt.__variant
+    if v == "Local" then
+        local init = nil
+        if stmt.initializer != nil then init = rewrite_expr(stmt.initializer) end
+        return Stmt.Local(stmt.name, stmt.is_const, stmt.is_global, stmt.type_name, init, stmt.id)
+    elseif v == "LocalMany" then
+        return Stmt.LocalMany(stmt.names, stmt.is_const, stmt.is_global, rewrite_list(stmt.initializers), stmt.id)
+    elseif v == "Assign" then
+        return Stmt.Assign(rewrite_target(stmt.target), rewrite_expr(stmt.value), stmt.is_const, stmt.id)
+    elseif v == "AssignMany" then
+        local targets = {}
+        for i, t in ipairs(stmt.targets) do
+            targets[i] = rewrite_target(t)
+        end
+        return Stmt.AssignMany(targets, rewrite_list(stmt.values), stmt.id)
+    elseif v == "Increment" then
+        return Stmt.Increment(rewrite_target(stmt.target), stmt.amount, stmt.id)
+    elseif v == "Function" then
+        return Stmt.Function(
+            stmt.name,
+            stmt.is_const,
+            stmt.is_global,
+            stmt.params,
+            stmt.return_type,
+            inline_block(stmt.body),
+            stmt.id
+        )
+    elseif v == "If" then
+        local d = stmt.data
+        local condition = rewrite_expr(d.condition)
+        local then_branch = inline_block(d.then_branch)
+        local else_ifs = {}
+        for i, b in ipairs(d.else_if_branches) do
+            else_ifs[i] = { condition = rewrite_expr(b.condition), body = inline_block(b.body) }
+        end
+        local else_b = nil
+        if d.else_branch != nil then else_b = inline_block(d.else_branch) end
+        return StmtM.if_stmt(condition, then_branch, else_ifs, else_b, stmt.id)
+    elseif v == "For" then
+        return Stmt.For(stmt.vars, rewrite_expr(stmt.source), inline_block(stmt.body), stmt.id)
+    elseif v == "NumericFor" then
+        local d = stmt.data
+        local start = rewrite_expr(d.start)
+        local finish = rewrite_expr(d["end"])
+        local step = nil
+        if d.step != nil then step = rewrite_expr(d.step) end
+        return StmtM.numeric_for(d.var, start, finish, step, inline_block(d.body), stmt.id)
+    elseif v == "While" then
+        return Stmt.While(rewrite_expr(stmt.condition), inline_block(stmt.body), stmt.id)
+    elseif v == "Repeat" then
+        local body = inline_block(stmt.body)
+        return Stmt.Repeat(body, rewrite_expr(stmt.condition), stmt.id)
+    elseif v == "Return" then
+        return Stmt.Return(rewrite_list(stmt.values), stmt.id)
+    elseif v == "Expr" then
+        return Stmt.Expr(rewrite_expr(stmt.expr), stmt.id)
+    end
+    return stmt
+end
+
+-- Read-only walks ----------------------------------------------------------------
+--
+-- `hooks.stmt` and `hooks.expr` see every node; one that returns true keeps
+-- the walk from going into that node's children.
+
+local walk_expr
+local walk_stmt
+
+local function walk_target(t, hooks)
+    local v = t.__variant
+    if v == "Member" then
+        walk_expr(t.object, hooks)
+    elseif v == "Index" then
+        walk_expr(t.object, hooks)
+        walk_expr(t.index, hooks)
+    end
+end
+
+local function walk_block(stmts, hooks)
+    for _, s in ipairs(stmts) do
+        walk_stmt(s, hooks)
+    end
+end
+
+walk_expr = function(expr, hooks)
+    if hooks.expr(expr) then return end
+    local v = expr.__variant
+    if v == "Interp" then
+        for _, p in ipairs(expr.parts) do
+            if p.__variant == "Expr" then walk_expr(p.expr, hooks) end
+        end
+    elseif v == "Member" or v == "Unary" or v == "Paren" then
+        walk_expr(v == "Member" and expr.object or expr.expr, hooks)
+    elseif v == "Index" then
+        walk_expr(expr.object, hooks)
+        walk_expr(expr.index, hooks)
+    elseif v == "Call" then
+        walk_expr(expr.callee, hooks)
+        for _, a in ipairs(expr.args) do walk_expr(a, hooks) end
+    elseif v == "MethodCall" then
+        walk_expr(expr.object, hooks)
+        for _, a in ipairs(expr.args) do walk_expr(a, hooks) end
+    elseif v == "Function" then
+        walk_block(expr.body, hooks)
+    elseif v == "Binary" then
+        walk_expr(expr.left, hooks)
+        walk_expr(expr.right, hooks)
+    elseif v == "Table" then
+        for _, e in ipairs(expr.entries) do
+            if e.computed != nil then walk_expr(e.computed, hooks) end
+            walk_expr(e.value, hooks)
+        end
+    end
+end
+
+walk_stmt = function(stmt, hooks)
+    if hooks.stmt(stmt) then return end
+    local v = stmt.__variant
+    if v == "Local" then
+        if stmt.initializer != nil then walk_expr(stmt.initializer, hooks) end
+    elseif v == "LocalMany" then
+        for _, e in ipairs(stmt.initializers) do walk_expr(e, hooks) end
+    elseif v == "Assign" then
+        walk_target(stmt.target, hooks)
+        walk_expr(stmt.value, hooks)
+    elseif v == "AssignMany" then
+        for _, t in ipairs(stmt.targets) do walk_target(t, hooks) end
+        for _, e in ipairs(stmt.values) do walk_expr(e, hooks) end
+    elseif v == "Increment" then
+        walk_target(stmt.target, hooks)
+    elseif v == "Function" then
+        walk_block(stmt.body, hooks)
+    elseif v == "If" then
+        local d = stmt.data
+        walk_expr(d.condition, hooks)
+        walk_block(d.then_branch, hooks)
+        for _, b in ipairs(d.else_if_branches) do
+            walk_expr(b.condition, hooks)
+            walk_block(b.body, hooks)
+        end
+        if d.else_branch != nil then walk_block(d.else_branch, hooks) end
+    elseif v == "For" then
+        walk_expr(stmt.source, hooks)
+        walk_block(stmt.body, hooks)
+    elseif v == "NumericFor" then
+        local d = stmt.data
+        walk_expr(d.start, hooks)
+        walk_expr(d["end"], hooks)
+        if d.step != nil then walk_expr(d.step, hooks) end
+        walk_block(d.body, hooks)
+    elseif v == "While" then
+        walk_expr(stmt.condition, hooks)
+        walk_block(stmt.body, hooks)
+    elseif v == "Repeat" then
+        walk_block(stmt.body, hooks)
+        walk_expr(stmt.condition, hooks)
+    elseif v == "Return" then
+        for _, e in ipairs(stmt.values) do walk_expr(e, hooks) end
+    elseif v == "Expr" then
+        walk_expr(stmt.expr, hooks)
+    end
+end
+
+-- Whether `name` appears anywhere in `body`, in an expression, a target or
+-- a declaration (nested functions included).
+local function mentions(body: {any}, name: string): boolean
+    local found = false
+    local hooks = {}
+    hooks.stmt = function(stmt)
+        local v = stmt.__variant
+        local hit = false
+        if v == "Local" then
+            hit = stmt.name == name
+        elseif v == "LocalMany" then
+            for _, n in ipairs(stmt.names) do
+                if n == name then hit = true end
+            end
+        elseif v == "Assign" or v == "Increment" then
+            hit = stmt.target.__variant == "Variable" and stmt.target.name == name
+        elseif v == "AssignMany" then
+            for _, t in ipairs(stmt.targets) do
+                if t.__variant == "Variable" and t.name == name then hit = true end
+            end
+        elseif v == "Function" then
+            hit = stmt.name == name
+            for _, p in ipairs(stmt.params) do
+                if p.name == name then hit = true end
+            end
+        elseif v == "For" then
+            for _, n in ipairs(stmt.vars) do
+                if n == name then hit = true end
+            end
+        elseif v == "NumericFor" then
+            hit = stmt.data.var == name
+        end
+        if hit then found = true end
+        return false
+    end
+    hooks.expr = function(expr)
+        local v = expr.__variant
+        if v == "Variable" then
+            if expr.name == name then found = true end
+        elseif v == "Function" then
+            for _, p in ipairs(expr.params) do
+                if p.name == name then found = true end
+            end
+        end
+        return false
+    end
+    walk_block(body, hooks)
+    return found
+end
+
+-- Counts the `return`s of a function body (not those of nested functions)
+-- and notes labels and gotos.
+local function count_returns(body: {any})
+    local count = 0
+    local labels = false
+    local hooks = {}
+    hooks.stmt = function(stmt)
+        local v = stmt.__variant
+        if v == "Return" then
+            count += 1
+        elseif v == "Goto" or v == "Label" then
+            labels = true
+        elseif v == "Function" then
+            return true
+        end
+        return false
+    end
+    hooks.expr = function(expr)
+        return expr.__variant == "Function"
+    end
+    walk_block(body, hooks)
+    return count, labels
+end
+
+-- The body of `(function() body end)()`: a call, without arguments, of a
+-- function without parameters.
+local function on_the_spot(expr)
+    if expr.__variant != "Call" or #expr.args != 0 then return nil end
+    local callee = expr.callee
+    if callee.__variant == "Function" and #callee.params == 0 then
+        return callee.body
+    end
+    return nil
+end
+
+local function local_stmt(name: string, initializer, id: int)
+    return Stmt.Local(name, false, false, nil, initializer, id)
+end
+
+local function assign_stmt(name: string, value, id: int)
+    return Stmt.Assign(AssignTarget.Variable(name), value, false, id)
+end
+
+-- The tail of `block` with every `return` sent to `dest` (`nil` keeps the
+-- `return`, a name assigns that variable); `state.converted` counts them.
+-- Returns nil when the block does anything else with `return`.
+local function tail(block: {any}, dest, state)
+    local out = {}
+    local n = #block
+    for i, stmt in ipairs(block) do
+        local v = stmt.__variant
+        if v == "Return" then
+            if i != n then return nil end
+            state.converted += 1
+            if dest == nil then
+                table.insert(out, stmt)
+            else
+                if #stmt.values != 1 then return nil end
+                table.insert(out, assign_stmt(dest, stmt.values[1], stmt.id))
+            end
+            return out
+        elseif v == "If" then
+            local d = stmt.data
+            local rest = {}
+            for j = i + 1, n do
+                table.insert(rest, block[j])
+            end
+            local else_branch = d.else_branch
+            if else_branch != nil then
+                if #rest != 0 then return nil end
+            else
+                -- What follows runs when no branch was taken.
+                if #rest == 0 then return nil end
+                else_branch = rest
+            end
+            local then_branch = tail(d.then_branch, dest, state)
+            if then_branch == nil then return nil end
+            local else_ifs = {}
+            for j, b in ipairs(d.else_if_branches) do
+                local body = tail(b.body, dest, state)
+                if body == nil then return nil end
+                else_ifs[j] = { condition = b.condition, body = body }
+            end
+            local last = tail(else_branch, dest, state)
+            if last == nil then return nil end
+            table.insert(out, StmtM.if_stmt(d.condition, then_branch, else_ifs, last, stmt.id))
+            return out
+        else
+            table.insert(out, stmt)
+        end
+    end
+    -- Falling off the end is only allowed after a call to `error`.
+    local last = out[#out]
+    if last != nil and last.__variant == "Expr" then
+        local call = last.expr
+        if call.__variant == "Call" and call.callee.__variant == "Variable" and call.callee.name == "error" then
+            return out
+        end
+    end
+    return nil
+end
+
+local function convert(body: {any}, dest)
+    local count, labels = count_returns(body)
+    if labels then return nil end
+    local state = { converted = 0 }
+    local out = tail(body, dest, state)
+    if out == nil or state.converted != count then return nil end
+    return out
+end
+
+-- The statements that stand for `stmt`.
+local function try_inline(stmt)
+    local v = stmt.__variant
+    local plain_local = v == "Local" and not stmt.is_const and not stmt.is_global and stmt.type_name == nil
+    if plain_local and stmt.initializer != nil then
+        local body = on_the_spot(stmt.initializer)
+        if body != nil and not mentions(body, stmt.name) then
+            local converted = convert(body, stmt.name)
+            if converted != nil then
+                local block = { local_stmt(stmt.name, nil, stmt.id) }
+                for _, s in ipairs(converted) do
+                    table.insert(block, s)
+                end
+                return block
+            end
+        end
+    elseif v == "Assign" and stmt.target.__variant == "Variable" and not stmt.is_const then
+        local body = on_the_spot(stmt.value)
+        if body != nil then
+            local converted = convert(body, stmt.target.name)
+            if converted != nil then return converted end
+        end
+    elseif v == "Return" and #stmt.values == 1 then
+        local body = on_the_spot(stmt.values[1])
+        if body != nil then
+            local converted = convert(body, nil)
+            if converted != nil then return converted end
+        end
+    end
+    return { stmt }
+end
+
+inline_block = function(stmts: {any}): {any}
+    local out = {}
+    for _, stmt in ipairs(stmts) do
+        for _, s in ipairs(try_inline(descend(stmt))) do
+            table.insert(out, s)
+        end
+    end
+    return out
+end
+
+InlineValueBlocks.inline_value_blocks = inline_block
+
+return InlineValueBlocks

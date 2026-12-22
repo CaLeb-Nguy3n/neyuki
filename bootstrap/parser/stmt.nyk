@@ -314,7 +314,7 @@ end
 -- the table holds.
 local function lower_struct(parser, name: string, fields: {any}, defaults: {any})
     local thunk_params, known, params, entries, by_name = {}, {}, {}, {}, {}
-    local checks, show = {}, {}
+    local checks, show, count = {}, {}, {}
     local next_default = 0
     for i, field in ipairs(fields) do
         local index = tostring(i - 1)
@@ -324,6 +324,7 @@ local function lower_struct(parser, name: string, fields: {any}, defaults: {any}
         table.insert(params, arg)
         table.insert(entries, "[" .. key .. "] = " .. arg)
         table.insert(by_name, "_t[" .. key .. "]")
+        table.insert(count, "            if _t[" .. key .. "] ~= nil then\n                _n = _n + 1\n            end\n")
         if field.has_default then
             local thunk = "_d" .. tostring(next_default)
             next_default += 1
@@ -378,9 +379,13 @@ local function lower_struct(parser, name: string, fields: {any}, defaults: {any}
         .. "            if _t == nil then\n"
         .. "                _t = {}\n"
         .. "            end\n"
-        .. "            for _k, _w in pairs(_t) do\n"
-        .. "                if _K[_k] == nil then\n"
-        .. "                    error(\"unknown field '\" .. tostring(_k) .. \"' for struct " .. name .. "\")\n"
+        .. "            local _n = 0\n"
+        .. table.concat(count)
+        .. "            if table.length(_t) ~= _n then\n"
+        .. "                for _k, _w in pairs(_t) do\n"
+        .. "                    if _K[_k] == nil then\n"
+        .. "                        error(\"unknown field '\" .. tostring(_k) .. \"' for struct " .. name .. "\")\n"
+        .. "                    end\n"
         .. "                end\n"
         .. "            end\n"
         .. "            return _build(" .. table.concat(by_name, ", ") .. ")\n"

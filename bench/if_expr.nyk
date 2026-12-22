@@ -1,0 +1,37 @@
+-- if-expression vs the older idioms. Run: neyuki bench/if_expr.nyk
+local N = 2000000
+
+local function time(name, f)
+    local t0 = os.clock()
+    local r = f()
+    print(string.format("%-18s %7.1f ms  (%s)", name, (os.clock() - t0) * 1000, tostring(r)))
+end
+
+time("and/or", function()
+    local s = 0
+    for i = 1, N do
+        local v = i % 2 == 0 and i or -i
+        s = s + v
+    end
+    return s
+end)
+
+time("if statement", function()
+    local s = 0
+    for i = 1, N do
+        local v
+        if i % 2 == 0 then v = i else v = -i end
+        s = s + v
+    end
+    return s
+end)
+
+time("if expression", function()
+    local s = 0
+    for i = 1, N do
+        local v = if i % 2 == 0 then i else -i
+        s = s + v
+    end
+    return s
+end)
+

@@ -9,6 +9,7 @@
 
 local Ast = require("ast/mod")
 local IntM = require("compiler/int")
+local InlineValueBlocks = require("compiler/inline_value_blocks")
 
 local Expr, Stmt, Literal = Ast.Expr, Ast.Stmt, Ast.Literal
 local AssignTarget, InterpPart = Ast.AssignTarget, Ast.InterpPart
@@ -702,6 +703,8 @@ local FoldM = {}
 -- Folds a whole program, repeating until nothing changes (at most 16
 -- rounds, as Rust does).
 function FoldM.fold_program(stmts: {any}): {any}
+    -- `if` and `match` expressions run as plain branches when they can.
+    stmts = InlineValueBlocks.inline_value_blocks(stmts)
     for _ = 1, 16 do
         local folded = fold_block(stmts, scope(nil))
         if Ast.equal(folded, stmts) then

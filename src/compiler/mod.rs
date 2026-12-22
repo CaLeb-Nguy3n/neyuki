@@ -5,6 +5,7 @@ pub mod builtins_folding;
 pub mod constant_fold;
 pub mod cost_model;
 pub mod hir;
+pub mod inline_value_blocks;
 pub mod ir;
 pub mod llvm;
 pub mod mir;

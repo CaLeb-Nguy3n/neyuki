@@ -1534,6 +1534,7 @@ fn lower_struct(name: &str, fields: &[StructField], defaults: Vec<Expr>) -> Resu
     let mut entries = Vec::new();
     let mut by_name = Vec::new();
     let mut show = String::new();
+    let mut count = String::new();
     let mut next_default = 0;
     for (index, field) in fields.iter().enumerate() {
         let arg = format!("_a{index}");
@@ -1542,6 +1543,9 @@ fn lower_struct(name: &str, fields: &[StructField], defaults: Vec<Expr>) -> Resu
         params.push(arg.clone());
         entries.push(format!("[{key}] = {arg}"));
         by_name.push(format!("_t[{key}]"));
+        count.push_str(&format!(
+            "            if _t[{key}] ~= nil then\n                _n = _n + 1\n            end\n"
+        ));
         if field.has_default {
             let thunk = format!("_d{next_default}");
             next_default += 1;
@@ -1590,9 +1594,12 @@ fn lower_struct(name: &str, fields: &[StructField], defaults: Vec<Expr>) -> Resu
             if _t == nil then
                 _t = {{}}
             end
-            for _k, _w in pairs(_t) do
-                if _K[_k] == nil then
-                    error(\"unknown field '\" .. tostring(_k) .. \"' for struct {name}\")
+            local _n = 0
+{count}            if table.length(_t) ~= _n then
+                for _k, _w in pairs(_t) do
+                    if _K[_k] == nil then
+                        error(\"unknown field '\" .. tostring(_k) .. \"' for struct {name}\")
+                    end
                 end
             end
             return _build({by_name})
@@ -1606,6 +1613,7 @@ end
         params = params.join(", "),
         entries = entries.join(", "),
         by_name = by_name.join(", "),
+        count = count,
     );
     let (mut stmts, _) = Parser::new(&source)
         .parse_program()
