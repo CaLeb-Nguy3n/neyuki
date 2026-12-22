@@ -1479,7 +1479,14 @@ fn collect_symbols_from_stmts(
                 };
                 let param_str = params
                     .iter()
-                    .map(|p| p.name.as_str())
+                    .map(|p| {
+                        // A destructured parameter shows as its pattern.
+                        if p.name.starts_with("__destructure_") {
+                            "{...}"
+                        } else {
+                            p.name.as_str()
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 out.push(FoundSymbol {

@@ -454,6 +454,30 @@ describe("parser constructs", function()
         expect(contains(parse_err("local { a } = t, u"), "exactly one value")):toBe(true)
     end)
 
+    it("expands destructured parameters and loop variables", function()
+        local program = parse("local function f(a, { x, y as why = 1 })\n    return x\nend")
+        local fn = program[1]
+        expect(#fn.params):toBe(2)
+        expect(fn.params[2].name:sub(1, 14)):toBe("__destructure_")
+        -- the nil check, x, why, then the written body
+        expect(#fn.body):toBe(4)
+        expect(fn.body[1].__variant):toBe("If")
+        expect(fn.body[2].name):toBe("x")
+        expect(fn.body[3].name):toBe("why")
+        expect(fn.body[4].__variant):toBe("Return")
+
+        local lambda = parse("local g = function({ z }) return z end")[1].initializer
+        expect(lambda.params[1].name:sub(1, 14)):toBe("__destructure_")
+        expect(#lambda.body):toBe(3)
+
+        local loop = parse("for _, { x, y } in ipairs(t) do print(x) end")[1]
+        expect(#loop.vars):toBe(2)
+        expect(loop.vars[1]):toBe("_")
+        expect(loop.vars[2]:sub(1, 14)):toBe("__destructure_")
+        expect(#loop.body):toBe(4)
+        expect(contains(parse_err("function f({ a, { b } }) end"), "nested")):toBe(true)
+    end)
+
     it("binds operators by precedence", function()
         local program = parse("x = a ?? b * c or d")
         local value = program[1].value

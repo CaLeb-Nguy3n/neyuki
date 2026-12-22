@@ -506,6 +506,31 @@ impl Resolver<'_> {
                 // The names follow the `for`.
                 let mut cursor = start.map(|s| s + "for".len());
                 for var in vars {
+                    if var.starts_with("__destructure_") {
+                        // A pattern: its names are the locals that follow.
+                        // Skip it so a later name is not found inside it.
+                        if let Some(from) = cursor
+                            && let Some(open) = self.masked[from..].find('{')
+                        {
+                            let mut depth = 0usize;
+                            let tail = &self.masked.as_bytes()[from + open..];
+                            for (i, byte) in tail.iter().enumerate() {
+                                match byte {
+                                    b'{' => depth += 1,
+                                    b'}' => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            cursor = Some(from + open + i + 1);
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        self.declare(var, None, false, false);
+                        continue;
+                    }
                     let at = cursor.and_then(|from| self.find_word(from, var));
                     if let Some(at) = at {
                         cursor = Some(at + var.len());

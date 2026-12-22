@@ -601,6 +601,8 @@ fn params_of(params: &[crate::ast::expr::Param], skip_receiver: bool) -> Vec<Par
         .map(|param| {
             let name = if param.variadic {
                 "...".to_string()
+            } else if param.name.starts_with("__destructure_") {
+                "{...}".to_string()
             } else {
                 param.name.clone()
             };

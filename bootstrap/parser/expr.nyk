@@ -139,12 +139,17 @@ local function parse_prefix_inner(parser)
         parser:expect_keyword("function")
         parser:expect_symbol("(")
         local params = parser:parse_param_list()
+        local prologue = parser.prologue
+        parser.prologue = {}
         if parser:match_symbol(":") then
             Types.read_type_annotation(parser)
         end
         local close = parser:open_block(nil)
         local body = parser:parse_block_until(close)
         parser:close_block(close)
+        for i = #prologue, 1, -1 do
+            table.insert(body, 1, prologue[i])
+        end
         local expr = Expr.Function(params, body, NodeId.next())
         parser:record_span(expr.id, start)
         return expr

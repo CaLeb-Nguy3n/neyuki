@@ -59,6 +59,9 @@ export type Parser = {
     -- Statements a declaration expanded into after the one `parse_statement`
     -- returned; the block loops take them right after it.
     pending: {any},
+    -- Statements a function's destructured parameters expand into; the
+    -- caller of `parse_param_list` puts them at the start of the body.
+    prologue: {any},
     -- Set while a header such as `if cond {` is being read, where a `{`
     -- after an expression opens the body instead of passing a table:
     -- `f { ... }` calls `f` with a table everywhere else. Brackets,
@@ -91,6 +94,7 @@ local function make(tokens: {any}, lex_error: string?): Parser
         case_colon_pos = nil,
         top_level_stmt = false,
         pending = {},
+        prologue = {},
         no_table_call = false,
     }, ParserMethods)
 end

@@ -633,6 +633,34 @@ print(a)
 }
 
 #[test]
+fn destructured_parameters_and_loops_match_the_vm() {
+    check_extern_case(
+        "destructuring_params_for",
+        "\
+local function area({ w, h = 2 }, { scale as s = 1 })
+    return w * h * s
+end
+print(area({ w = 3 }, {}), area({ w = 3, h = 5 }, { scale = 2 }))
+local add = function({ a }, { b }) return a + b end
+print(add({ a = 1 }, { b = 2 }))
+local points = { { x = 1, y = 2 }, { x = 3, y = 4 } }
+for i, { x, y as why } in ipairs(points) do
+    print(i, x, why)
+end
+",
+        Expect::SameAsVm,
+    );
+    check_extern_case(
+        "destructure_nil_param",
+        "\
+local function f({ a }) return a end
+print(f(nil))
+",
+        Expect::Error("cannot destructure nil"),
+    );
+}
+
+#[test]
 fn tables_and_functions_compare_by_identity() {
     check_case(
         "identity_eq",

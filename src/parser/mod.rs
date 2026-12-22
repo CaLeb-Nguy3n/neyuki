@@ -93,6 +93,9 @@ pub struct Parser {
     /// returned (`local { a, b } = t` is a hidden local plus one local per
     /// name). The block loops take them right after that statement.
     pub(crate) pending: Vec<Stmt>,
+    /// Statements a function's destructured parameters expand into; the
+    /// caller of `parse_param_list` puts them at the start of the body.
+    pub(crate) prologue: Vec<Stmt>,
     /// Set while a header such as `if cond {` is being read, where a `{`
     /// after an expression opens the body instead of passing a table:
     /// `f { ... }` calls `f` with a table everywhere else. Brackets,
@@ -130,6 +133,7 @@ impl Parser {
             top_level_stmt: false,
             block_marks: Vec::new(),
             pending: Vec::new(),
+            prologue: Vec::new(),
             no_table_call: false,
         }
     }
@@ -156,6 +160,7 @@ impl Parser {
                 top_level_stmt: false,
                 block_marks: Vec::new(),
                 pending: Vec::new(),
+                prologue: Vec::new(),
                 no_table_call: false,
             },
             comments,
@@ -1246,6 +1251,66 @@ end";
             Parser::new("local t = { a = 1 }\nlocal function f() return { 1 } end\nprint(t)");
         let (stmts, _) = parser.parse_program().expect("parses");
         assert_eq!(stmts.len(), 3);
+    }
+
+    #[test]
+    fn destructured_parameters_expand_into_the_body() {
+        let mut parser = Parser::new(
+            "local function f(a, { x, y as why = 1 }, ...)\n    return x\nend\nlocal g = function({ z }) return z end",
+        );
+        let (stmts, _) = parser.parse_program().expect("parses");
+        let Stmt::Function { params, body, .. } = &stmts[0] else {
+            panic!("expected a function")
+        };
+        assert_eq!(params.len(), 4 - 1);
+        assert_eq!(params[0].name, "a");
+        assert!(params[1].name.starts_with("__destructure_"));
+        assert!(params[2].variadic);
+        // nil check, x, why, then the written body
+        assert_eq!(body.len(), 4);
+        assert!(matches!(body[0], Stmt::If { .. }));
+        assert!(matches!(&body[1], Stmt::Local { name, .. } if name == "x"));
+        assert!(matches!(&body[2], Stmt::Local { name, .. } if name == "why"));
+        assert!(matches!(body[3], Stmt::Return { .. }));
+        let Stmt::Local {
+            initializer: Some(Expr::Function { params, body, .. }),
+            ..
+        } = &stmts[1]
+        else {
+            panic!("expected a function value")
+        };
+        assert!(params[0].name.starts_with("__destructure_"));
+        assert_eq!(body.len(), 3);
+    }
+
+    #[test]
+    fn destructured_loop_variables_expand_into_the_body() {
+        let mut parser = Parser::new(
+            "for _, { x, y } in ipairs(t) do print(x, y) end\nfor { a }, k in f do end\nfor i = 1, 2 do end",
+        );
+        let (stmts, _) = parser.parse_program().expect("parses");
+        let Stmt::For { vars, body, .. } = &stmts[0] else {
+            panic!("expected a for")
+        };
+        assert_eq!(vars.len(), 2);
+        assert_eq!(vars[0], "_");
+        assert!(vars[1].starts_with("__destructure_"));
+        assert_eq!(body.len(), 4);
+        let Stmt::For { vars, body, .. } = &stmts[1] else {
+            panic!("expected a for")
+        };
+        assert!(vars[0].starts_with("__destructure_"));
+        assert_eq!(vars[1], "k");
+        assert_eq!(body.len(), 2);
+        assert!(matches!(stmts[2], Stmt::NumericFor { .. }));
+    }
+
+    #[test]
+    fn destructured_parameters_and_loops_reject_what_declarations_reject() {
+        assert!(parse_error("function f({ a, { b } }) end").contains("nested"));
+        assert!(parse_error("function f({}) end").contains("at least one name"));
+        assert!(parse_error("function f({ a, a }) end").contains("declared twice"));
+        assert!(parse_error("for _, { a, [b] } in t do end").contains("nested"));
     }
 
     #[test]

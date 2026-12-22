@@ -594,6 +594,39 @@ print(x)";
     }
 
     #[test]
+    fn destructured_parameters_and_loop_names_are_checked() {
+        let source = "\
+local function f({ a, b as bee })
+    return a
+end
+print(f({ a = 1 }))
+for _, { x, y } in ipairs({}) do
+    print(x)
+end";
+        let at = |name: &str, line, col| (format!("unused variable '{name}'"), line, col);
+        assert_eq!(unused(source), [at("bee", 1, 28), at("y", 5, 13)]);
+
+        let used = "\
+local function f({ a, b }): number
+    return a + b
+end
+print(f({ a = 1, b = 2 }))
+for _, { x } in ipairs({}) do
+    print(x)
+end";
+        assert!(lint_source(used).is_empty(), "{:?}", lint_source(used));
+
+        let shadow = "local x = 1\nlocal function f({ x }) return x end\nprint(x, f({}))";
+        assert!(
+            lint_source(shadow)
+                .iter()
+                .any(|d| d.code == Some(ErrorCode::W0003) && d.message.contains("'x'")),
+            "{:?}",
+            lint_source(shadow)
+        );
+    }
+
+    #[test]
     fn invalid_attributes_have_their_own_code() {
         let source = "@allow
 local a = 1

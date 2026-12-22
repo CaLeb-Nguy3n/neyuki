@@ -102,6 +102,7 @@ BraceBlock      ::= "{" StatementList "}"
 
 ParamList       ::= Param { "," Param } [ "," VarargParam ] | VarargParam
 Param           ::= IDENTIFIER [ ":" TypeExpr ]
+                  | Pattern
 VarargParam     ::= "..." [ ":" TypeExpr ]
 
 IfStmt          ::= "if" Expr "then"
@@ -117,7 +118,12 @@ ForStmt         ::= "for" IDENTIFIER "=" Expr "," Expr [ "," Expr ] LoopBody
                   | "for" NameList "in" ExprList LoopBody
 LoopBody        ::= "do" StatementList "end" | BraceBlock
 
-NameList        ::= IDENTIFIER { "," IDENTIFIER }
+NameList        ::= LoopName { "," LoopName }
+LoopName        ::= IDENTIFIER | Pattern
+Pattern         ::= "{" PatternField { "," PatternField } [ "," ] "}"
+                    (* in a parameter list or generic "for" only: the parameter or loop
+                       variable is a hidden name, and the body starts with the nil check
+                       and one local per PatternField, as for a destructuring declaration. *)
 
 WhileStmt       ::= "while" Expr LoopBody
 

@@ -682,26 +682,9 @@ struct DestructuredName {
     default: Option<Expr>,
 }
 
-/// `local { a, b as c, d: number, e = 1 } = value`, after the keywords. The
-/// value is read once into a hidden local, and each name is a local read from
-/// it:
-///
-/// ```text
-/// local __destructure_N = value
-/// if __destructure_N == nil then error("cannot destructure nil (line L)") end
-/// local a = __destructure_N.a
-/// local c = __destructure_N.b
-/// local d: number = __destructure_N.d
-/// local e = __destructure_N.e ?? 1
-/// ```
-///
-/// This returns the hidden local; the rest wait in `Parser::pending`.
-fn parse_destructure(
-    parser: &mut Parser,
-    is_const: bool,
-    is_global: bool,
-    start: SourceLocation,
-) -> Result<Stmt, String> {
+/// A destructuring pattern `{ a, b as c, d: number, e = 1 }`, with the line
+/// it starts on.
+fn parse_pattern(parser: &mut Parser) -> Result<(Vec<DestructuredName>, usize), String> {
     let line = parser.peek().line;
     parser.expect_symbol("{")?;
     let mut names: Vec<DestructuredName> = Vec::new();
@@ -761,25 +744,22 @@ fn parse_destructure(
             line
         ));
     }
-    if !parser.check_symbol("=") {
-        return Err(format!(
-            "[line {}] a destructuring declaration needs a value: `local {{ a, b }} = value`",
-            parser.peek().line
-        ));
-    }
-    parser.pos += 1;
-    let source = parse_expr(parser)?;
-    if parser.check_symbol(",") {
-        return Err(format!(
-            "[line {}] a destructuring declaration takes exactly one value",
-            parser.peek().line
-        ));
-    }
+    Ok((names, line))
+}
 
-    let hidden_id = NodeId::next();
-    let hidden = format!("__destructure_{}", hidden_id.0);
+/// The `nil` check and one local per name that follow the hidden local
+/// `hidden` (a hidden local or parameter holding the value).
+fn expand_pattern(
+    parser: &mut Parser,
+    hidden: &str,
+    names: Vec<DestructuredName>,
+    line: usize,
+    start: SourceLocation,
+    is_const: bool,
+    is_global: bool,
+) -> Vec<Stmt> {
     let hidden_var = || Expr::Variable {
-        name: hidden.clone(),
+        name: hidden.to_string(),
         id: NodeId::next(),
     };
     let mut rest = Vec::with_capacity(names.len() + 1);
@@ -836,7 +816,48 @@ fn parse_destructure(
             id,
         });
     }
-    parser.pending = rest;
+    rest
+}
+
+/// `local { a, b as c, d: number, e = 1 } = value`, after the keywords. The
+/// value is read once into a hidden local, and each name is a local read from
+/// it:
+///
+/// ```text
+/// local __destructure_N = value
+/// if __destructure_N == nil then error("cannot destructure nil (line L)") end
+/// local a = __destructure_N.a
+/// local c = __destructure_N.b
+/// local d: number = __destructure_N.d
+/// local e = __destructure_N.e ?? 1
+/// ```
+///
+/// This returns the hidden local; the rest wait in `Parser::pending`.
+fn parse_destructure(
+    parser: &mut Parser,
+    is_const: bool,
+    is_global: bool,
+    start: SourceLocation,
+) -> Result<Stmt, String> {
+    let (names, line) = parse_pattern(parser)?;
+    if !parser.check_symbol("=") {
+        return Err(format!(
+            "[line {}] a destructuring declaration needs a value: `local {{ a, b }} = value`",
+            parser.peek().line
+        ));
+    }
+    parser.pos += 1;
+    let source = parse_expr(parser)?;
+    if parser.check_symbol(",") {
+        return Err(format!(
+            "[line {}] a destructuring declaration takes exactly one value",
+            parser.peek().line
+        ));
+    }
+
+    let hidden_id = NodeId::next();
+    let hidden = format!("__destructure_{}", hidden_id.0);
+    parser.pending = expand_pattern(parser, &hidden, names, line, start, is_const, is_global);
     Ok(Stmt::Local {
         name: hidden,
         is_const: false,
@@ -845,6 +866,16 @@ fn parse_destructure(
         initializer: Some(source),
         id: hidden_id,
     })
+}
+
+/// `body` led by the statements destructured parameters or loop variables
+/// expanded into.
+fn with_prologue(mut prologue: Vec<Stmt>, body: Vec<Stmt>) -> Vec<Stmt> {
+    if prologue.is_empty() {
+        return body;
+    }
+    prologue.extend(body);
+    prologue
 }
 
 pub fn parse_function(
@@ -891,6 +922,7 @@ pub fn parse_function(
     } else {
         Vec::new()
     };
+    let prologue = std::mem::take(&mut parser.prologue);
     if is_method {
         params.insert(0, Param::new("self".to_string(), None, false));
     }
@@ -901,7 +933,7 @@ pub fn parse_function(
         None
     };
 
-    let body = parse_body(parser, None)?;
+    let body = with_prologue(prologue, parse_body(parser, None)?);
     Ok(Stmt::Function {
         id: NodeId::next(),
         name,
@@ -1042,12 +1074,15 @@ fn parse_brace_if_rest(parser: &mut Parser, condition: Expr) -> Result<Stmt, Str
 
 pub fn parse_for(parser: &mut Parser) -> Result<Stmt, String> {
     parser.expect_keyword("for")?;
+    if parser.check_symbol("{") {
+        return parse_generic_for(parser, None);
+    }
     let first_name = parser.expect_name()?;
     if parser.match_symbol("=") {
         let start = parse_expr(parser)?;
         parse_numeric_for(parser, first_name, start)
     } else {
-        parse_generic_for(parser, first_name)
+        parse_generic_for(parser, Some(first_name))
     }
 }
 
@@ -1072,20 +1107,38 @@ fn parse_numeric_for(parser: &mut Parser, var: String, start: Expr) -> Result<St
 }
 
 #[inline(never)]
-fn parse_generic_for(parser: &mut Parser, first_name: String) -> Result<Stmt, String> {
-    let mut vars = vec![first_name];
-    while parser.match_symbol(",") {
+fn parse_generic_for(parser: &mut Parser, first_name: Option<String>) -> Result<Stmt, String> {
+    let mut vars = Vec::new();
+    let mut prologue = Vec::new();
+    let mut next = first_name;
+    loop {
         if vars.len() >= 200 {
             return Err(format!(
                 "[line {}] too many loop variables in generic 'for'",
                 parser.peek().line
             ));
         }
-        vars.push(parser.expect_name()?);
+        let var = match next.take() {
+            Some(name) => name,
+            None if parser.check_symbol("{") => {
+                let start = parser.current_loc();
+                let (names, line) = parse_pattern(parser)?;
+                let hidden = format!("__destructure_{}", NodeId::next().0);
+                prologue.extend(expand_pattern(
+                    parser, &hidden, names, line, start, false, false,
+                ));
+                hidden
+            }
+            None => parser.expect_name()?,
+        };
+        vars.push(var);
+        if !parser.match_symbol(",") {
+            break;
+        }
     }
     parser.expect_keyword("in")?;
     let source = parse_header_expr(parser)?;
-    let body = parse_body(parser, Some("do"))?;
+    let body = with_prologue(prologue, parse_body(parser, Some("do"))?);
     Ok(Stmt::For {
         id: NodeId::next(),
         vars,
@@ -1144,7 +1197,17 @@ pub fn parse_repeat(parser: &mut Parser) -> Result<Stmt, String> {
     })
 }
 
+/// Parses the parameters after `(`. The statements destructured parameters
+/// expand into are left in `Parser::prologue` for the caller to take.
 pub fn parse_param_list(parser: &mut Parser) -> Result<Vec<Param>, String> {
+    // A default value may hold a function of its own, so collect locally.
+    let mut prologue = Vec::new();
+    let params = parse_params(parser, &mut prologue)?;
+    parser.prologue = prologue;
+    Ok(params)
+}
+
+fn parse_params(parser: &mut Parser, prologue: &mut Vec<Stmt>) -> Result<Vec<Param>, String> {
     let mut params = Vec::new();
     if parser.check_symbol(")") {
         parser.expect_symbol(")")?;
@@ -1163,6 +1226,23 @@ pub fn parse_param_list(parser: &mut Parser) -> Result<Vec<Param>, String> {
                 type_name,
                 variadic: true,
             });
+            parser.expect_symbol(")")?;
+            break;
+        }
+        if parser.check_symbol("{") {
+            let start = parser.current_loc();
+            let (names, line) = parse_pattern(parser)?;
+            let hidden = format!("__destructure_{}", NodeId::next().0);
+            let rest = expand_pattern(parser, &hidden, names, line, start, false, false);
+            prologue.extend(rest);
+            params.push(Param {
+                name: hidden,
+                type_name: None,
+                variadic: false,
+            });
+            if parser.match_symbol(",") {
+                continue;
+            }
             parser.expect_symbol(")")?;
             break;
         }

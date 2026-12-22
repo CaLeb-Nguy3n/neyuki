@@ -926,6 +926,15 @@ mod tests {
     }
 
     #[test]
+    fn test_format_source_keeps_destructured_parameters_and_loop_names() {
+        let input = "local function f({ a, b as c = 1 }, d)\nreturn a\nend\nlocal g = function({ z }) return z end\nfor _, { x, y } in ipairs(t) do\nprint(x)\nend\n";
+        let expected = "local function f({ a, b as c = 1 }, d)\n    return a\nend\nlocal g = function({ z }) return z end\nfor _, { x, y } in ipairs(t) do\n    print(x)\nend\n";
+        let formatted = format_source(input).unwrap();
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), expected);
+    }
+
+    #[test]
     fn test_format_source_indents_functions() {
         let input = "function add(a, b)\nreturn a + b\nend\n";
         let formatted = format_source(input).unwrap();

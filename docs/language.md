@@ -70,10 +70,24 @@ local { timeout as t: number = 30 } = opts -- order: field, as name, : type, = d
 - The value is evaluated once, then each name is read from it in order. A default is used when the field is `nil` (a `false` field is kept), runs only then, and can use the names declared before it in the same pattern.
 - If the value is `nil` the declaration fails with `cannot destructure nil (line N)`. A field that is missing is `nil`, as with `t.field`.
 - Exactly one value follows the `=`. `as` is only special after a field name inside a pattern; it stays an ordinary name everywhere else. Field names may be keywords.
-- A pattern is a flat list of names: nested patterns (`{ a, { b } }`), array patterns and destructuring in parameters or `for` are not supported yet, and the parser says so. Bind the field to a name and destructure that.
+- A pattern is a flat list of names: nested patterns (`{ a, { b } }`) and array patterns are not supported yet, and the parser says so. Bind the field to a name and destructure that.
 - The checker treats each name like `local x = value.x`, so a name takes the field's type when the value's type is known, annotations are checked against it, and unused names and shadowing are reported at the name. Names declared this way keep their own meaning under `--!importall`.
 
 It is a declaration form: the compiler turns it into a hidden local `__destructure_N` holding the value, a `nil` check and one `local` per name, so every backend runs it the same way.
+
+A parameter and the variables of a generic `for` can be patterns too, with the same names, `as`, types and defaults:
+
+```lua
+local function area({ w, h = 1 }, { scale as s: number = 1 })
+    return w * h * s
+end
+local add = function({ a }, { b }) return a + b end
+
+for _, { x, y } in ipairs(points) do print(x, y) end
+for name, { size = 0 } in pairs(files) do print(name, size) end
+```
+
+The parameter (or loop variable) becomes the hidden `__destructure_N`, and the `nil` check and the locals start the function or loop body, so a `nil` argument fails with `cannot destructure nil (line N)`. The names are locals of the body: they are new on every iteration, closures can capture them, and unused names and shadowing are reported at the name. A pattern is also allowed as the first loop variable (`for { x }, i in ...`). Numeric `for` loops take only plain names.
 
 ### Type declarations
 

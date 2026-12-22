@@ -600,8 +600,11 @@ local function parse_function(parser, is_const: boolean, is_global: boolean)
     end
 
     local params = {}
+    local prologue = {}
     if parser:match_symbol("(") then
         params = parser:parse_param_list()
+        prologue = parser.prologue
+        parser.prologue = {}
     end
     if is_method then
         table.insert(params, 1, ExprM.param("self", nil, false))
@@ -615,16 +618,17 @@ local function parse_function(parser, is_const: boolean, is_global: boolean)
     local close = parser:open_block(nil)
     local body = parse_block_until_any(parser, { close })
     parser:close_block(close)
+    for i = #prologue, 1, -1 do
+        table.insert(body, 1, prologue[i])
+    end
     return Stmt.Function(name, is_const, is_global, params, return_type, body, NodeId.next())
 end
 
 StmtP.parse_function = parse_function
 
--- `local { a, b as c, d: number, e = 1 } = value`, after the keywords. The
--- value is read once into a hidden local and each name is a local read from
--- it; see `parse_destructure` in `src/parser/stmt.rs`. Returns the hidden
--- local; the rest wait in `parser.pending`.
-local function parse_destructure(parser, is_const: boolean, is_global: boolean, start)
+-- A destructuring pattern `{ a, b as c, d: number, e = 1 }`, and the line it
+-- starts on.
+local function parse_pattern(parser)
     local line = parser:peek().line
     parser:expect_symbol("{")
     local names = {}
@@ -664,17 +668,12 @@ local function parse_destructure(parser, is_const: boolean, is_global: boolean, 
     if #names == 0 then
         parser:fail(`[line {line}] a destructuring pattern needs at least one name`)
     end
-    if not parser:check_symbol("=") then
-        parser:fail("[line " .. parser:peek().line .. "] a destructuring declaration needs a value: `local { a, b } = value`")
-    end
-    parser.pos += 1
-    local source = parse_expr(parser)
-    if parser:check_symbol(",") then
-        parser:fail(`[line {parser:peek().line}] a destructuring declaration takes exactly one value`)
-    end
+    return names, line
+end
 
-    local hidden_id = NodeId.next()
-    local hidden = `__destructure_{hidden_id}`
+-- The `nil` check and one local per name that follow the hidden local (or
+-- parameter) `hidden` holding the value.
+local function expand_pattern(parser, hidden: string, names: {any}, line: int, start, is_const: boolean, is_global: boolean): {any}
     local function hidden_var()
         return Expr.Variable(hidden, NodeId.next())
     end
@@ -705,7 +704,27 @@ local function parse_destructure(parser, is_const: boolean, is_global: boolean, 
         ))
         table.insert(rest, Stmt.Local(entry.name, is_const, is_global, entry.type_name, value, id))
     end
-    parser.pending = rest
+    return rest
+end
+
+-- `local { a, b as c, d: number, e = 1 } = value`, after the keywords. The
+-- value is read once into a hidden local and each name is a local read from
+-- it; see `parse_destructure` in `src/parser/stmt.rs`. Returns the hidden
+-- local; the rest wait in `parser.pending`.
+local function parse_destructure(parser, is_const: boolean, is_global: boolean, start)
+    local names, line = parse_pattern(parser)
+    if not parser:check_symbol("=") then
+        parser:fail("[line " .. parser:peek().line .. "] a destructuring declaration needs a value: `local { a, b } = value`")
+    end
+    parser.pos += 1
+    local source = parse_expr(parser)
+    if parser:check_symbol(",") then
+        parser:fail(`[line {parser:peek().line}] a destructuring declaration takes exactly one value`)
+    end
+
+    local hidden_id = NodeId.next()
+    local hidden = `__destructure_{hidden_id}`
+    parser.pending = expand_pattern(parser, hidden, names, line, start, is_const, is_global)
     return Stmt.Local(hidden, false, false, nil, source, hidden_id)
 end
 
@@ -841,24 +860,47 @@ local function parse_numeric_for(parser, var: string, start)
     return StmtM.numeric_for(var, start, finish, step, body, NodeId.next())
 end
 
-local function parse_generic_for(parser, first_name: string)
-    local vars = { first_name }
-    while parser:match_symbol(",") do
+local function parse_generic_for(parser, first_name: string?)
+    local vars = {}
+    local prologue = {}
+    local nxt = first_name
+    while true do
         if #vars >= 200 then
             parser:fail(`[line {parser:peek().line}] too many loop variables in generic 'for'`)
         end
-        table.insert(vars, parser:expect_name())
+        local var = nxt
+        nxt = nil
+        if var == nil then
+            if parser:check_symbol("{") then
+                local start = parser:current_loc()
+                local names, line = parse_pattern(parser)
+                var = `__destructure_{NodeId.next()}`
+                for _, stmt in ipairs(expand_pattern(parser, var, names, line, start, false, false)) do
+                    table.insert(prologue, stmt)
+                end
+            else
+                var = parser:expect_name()
+            end
+        end
+        table.insert(vars, var)
+        if not parser:match_symbol(",") then break end
     end
     parser:expect_keyword("in")
     local source = parse_header_expr(parser)
     local close = parser:open_block("do")
     local body = parse_block_until_any(parser, { close })
     parser:close_block(close)
+    for i = #prologue, 1, -1 do
+        table.insert(body, 1, prologue[i])
+    end
     return Stmt.For(vars, source, body, NodeId.next())
 end
 
 local function parse_for(parser)
     parser:expect_keyword("for")
+    if parser:check_symbol("{") then
+        return parse_generic_for(parser, nil)
+    end
     local first_name = parser:expect_name()
     if parser:match_symbol("=") then
         local start = parse_expr(parser)
@@ -903,7 +945,17 @@ end
 
 StmtP.parse_repeat = parse_repeat
 
+-- The parameters after `(`. The statements destructured parameters expand
+-- into are left in `parser.prologue` for the caller to take.
 function StmtP.parse_param_list(parser): {any}
+    -- A default value may hold a function of its own, so collect locally.
+    local prologue = {}
+    local params = StmtP.parse_params(parser, prologue)
+    parser.prologue = prologue
+    return params
+end
+
+function StmtP.parse_params(parser, prologue: {any}): {any}
     local params = {}
     if parser:check_symbol(")") then
         parser:expect_symbol(")")
@@ -919,6 +971,20 @@ function StmtP.parse_param_list(parser): {any}
             table.insert(params, ExprM.param("...", type_name, true))
             parser:expect_symbol(")")
             break
+        end
+        if parser:check_symbol("{") then
+            local start = parser:current_loc()
+            local names, line = parse_pattern(parser)
+            local hidden = `__destructure_{NodeId.next()}`
+            for _, stmt in ipairs(expand_pattern(parser, hidden, names, line, start, false, false)) do
+                table.insert(prologue, stmt)
+            end
+            table.insert(params, ExprM.param(hidden, nil, false))
+            if not parser:match_symbol(",") then
+                parser:expect_symbol(")")
+                break
+            end
+            continue
         end
         local name = parser:expect_name()
         local type_name = nil

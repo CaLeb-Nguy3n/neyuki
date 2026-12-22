@@ -112,10 +112,16 @@ pub fn parse_prefix_inner(parser: &mut Parser) -> Result<Expr, String> {
         parser.expect_keyword("function")?;
         parser.expect_symbol("(")?;
         let params = parse_param_list(parser)?;
+        let prologue = std::mem::take(&mut parser.prologue);
         if parser.match_symbol(":") {
             read_type_annotation(parser);
         }
         let body = parse_body(parser, None)?;
+        let body = if prologue.is_empty() {
+            body
+        } else {
+            prologue.into_iter().chain(body).collect()
+        };
         let expr = Expr::Function {
             id: NodeId::next(),
             params,
