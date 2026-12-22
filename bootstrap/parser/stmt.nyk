@@ -20,6 +20,7 @@ local Op = require("ast/op")
 
 local Expr, InterpPart = ExprM.Expr, ExprM.InterpPart
 local Stmt = StmtM.Stmt
+local AssignTarget = Pattern.AssignTarget
 local Literal = LiteralM.Literal
 local AttributeArg = Attr.AttributeArg
 local BinOp = Op.BinOp
@@ -494,6 +495,50 @@ end
 
 StmtP.match_compound_assignment = match_compound_assignment
 
+-- `target op= value`. The target is both read and written, so its object and
+-- index expressions are evaluated once: anything but a plain name or a
+-- literal is first read into a hidden local inside a scope of its own.
+local function build_compound_assign(parser, target_expr, op, right, start)
+    local prelude = {}
+    -- A reusable operand for `e`, hoisted into a hidden local unless
+    -- evaluating it twice is harmless.
+    local function hoist(e)
+        if e.__variant == "Variable" or e.__variant == "Literal" then
+            return e
+        end
+        local local_id = NodeId.next()
+        local name = `__compound_{local_id}`
+        parser:record_span(local_id, start)
+        table.insert(prelude, Stmt.Local(name, false, false, nil, e, local_id))
+        return Expr.Variable(name, NodeId.next())
+    end
+    local v = target_expr.__variant
+    local target, read
+    if v == "Variable" then
+        target = assign_target(parser, target_expr)
+        read = target_expr
+    elseif v == "Member" then
+        local object = hoist(target_expr.object)
+        target = AssignTarget.Member(object, target_expr.field)
+        read = Expr.Member(object, target_expr.field, NodeId.next())
+    elseif v == "Index" then
+        local object = hoist(target_expr.object)
+        local index = hoist(target_expr.index)
+        target = AssignTarget.Index(object, index)
+        read = Expr.Index(object, index, NodeId.next())
+    else
+        target = assign_target(parser, target_expr)
+    end
+    local bin_expr = Expr.Binary(read, op, right, NodeId.next())
+    parser:record_span(bin_expr.id, start)
+    local assign = Stmt.Assign(target, bin_expr, false, NodeId.next())
+    if #prelude == 0 then
+        return assign
+    end
+    table.insert(prelude, assign)
+    return StmtM.if_stmt(ExprM.bool(true), prelude, {}, nil, NodeId.next())
+end
+
 local function parse_expr_or_assign(parser)
     local expr = parse_expr(parser)
     if parser:match_symbol("++") then
@@ -518,7 +563,6 @@ local function parse_expr_or_assign(parser)
     end
     local op = match_compound_assignment(parser)
     if op != nil then
-        local target = assign_target(parser, expr)
         local right = parse_expr(parser)
         local bin_op = Op.binop_parse_str(op)
         if bin_op == nil then
@@ -526,9 +570,7 @@ local function parse_expr_or_assign(parser)
         end
         local span = parser.span_pool:get(expr.id)
         local bin_start = span and span.start or parser:current_loc()
-        local bin_expr = Expr.Binary(expr, bin_op, right, NodeId.next())
-        parser:record_span(bin_expr.id, bin_start)
-        return Stmt.Assign(target, bin_expr, false, NodeId.next())
+        return build_compound_assign(parser, expr, bin_op, right, bin_start)
     end
     return Stmt.Expr(expr, NodeId.next())
 end

@@ -453,7 +453,6 @@ fn parse_expr_or_assign(parser: &mut Parser) -> Result<Stmt, String> {
         });
     }
     if let Some(op) = match_compound_assignment(parser) {
-        let target = AssignTarget::from_expr_ref(&expr)?;
         let right = parse_expr(parser)?;
         let bin_op = BinOp::parse_str(&op).ok_or_else(|| {
             format!(
@@ -467,24 +466,115 @@ fn parse_expr_or_assign(parser: &mut Parser) -> Result<Stmt, String> {
             .get(expr.node_id())
             .map(|s| s.start)
             .unwrap_or_else(|| parser.current_loc());
-        let bin_expr = Expr::Binary {
-            id: NodeId::next(),
-            left: Box::new(expr),
-            op: bin_op,
-            right: Box::new(right),
-        };
-        parser.record_span(bin_expr.node_id(), bin_start);
-        return Ok(Stmt::Assign {
-            id: NodeId::next(),
-            target,
-            value: bin_expr,
-            is_const: false,
-        });
+        return build_compound_assign(parser, expr, bin_op, right, bin_start);
     }
     Ok(Stmt::Expr {
         id: NodeId::next(),
         expr,
     })
+}
+
+/// `target op= value`. The target is both read and written, so its object
+/// and index expressions are evaluated once: anything but a plain name or a
+/// literal is first read into a hidden local inside a scope of its own.
+///
+/// ```text
+/// do
+///     local __compound_N = obj()
+///     local __compound_M = key()
+///     __compound_N[__compound_M] = __compound_N[__compound_M] op value
+/// end
+/// ```
+fn build_compound_assign(
+    parser: &mut Parser,
+    target: Expr,
+    op: BinOp,
+    right: Expr,
+    start: SourceLocation,
+) -> Result<Stmt, String> {
+    let mut prelude: Vec<Stmt> = Vec::new();
+    // Returns a reusable operand for `e`, hoisting it into a hidden local
+    // unless evaluating it twice is harmless.
+    let mut hoist = |parser: &mut Parser, e: Box<Expr>| -> Box<Expr> {
+        if matches!(*e, Expr::Variable { .. } | Expr::Literal { .. }) {
+            return e;
+        }
+        let local_id = NodeId::next();
+        let name = format!("__compound_{}", local_id.0);
+        parser.record_span(local_id, start);
+        prelude.push(Stmt::Local {
+            name: name.clone(),
+            is_const: false,
+            is_global: false,
+            type_name: None,
+            initializer: Some(*e),
+            id: local_id,
+        });
+        Box::new(Expr::Variable {
+            name,
+            id: NodeId::next(),
+        })
+    };
+    let (assign_target, read) = match target {
+        Expr::Variable { name, id } => (
+            AssignTarget::Variable(name.clone()),
+            Expr::Variable { name, id },
+        ),
+        Expr::Member { object, field, .. } => {
+            let object = hoist(parser, object);
+            (
+                AssignTarget::Member {
+                    object: object.clone(),
+                    field: field.clone(),
+                },
+                Expr::Member {
+                    object,
+                    field,
+                    id: NodeId::next(),
+                },
+            )
+        }
+        Expr::Index { object, index, .. } => {
+            let object = hoist(parser, object);
+            let index = hoist(parser, index);
+            (
+                AssignTarget::Index {
+                    object: object.clone(),
+                    index: index.clone(),
+                },
+                Expr::Index {
+                    object,
+                    index,
+                    id: NodeId::next(),
+                },
+            )
+        }
+        _ => return Err("invalid assignment target".to_string()),
+    };
+    let bin_expr = Expr::Binary {
+        id: NodeId::next(),
+        left: Box::new(read),
+        op,
+        right: Box::new(right),
+    };
+    parser.record_span(bin_expr.node_id(), start);
+    let assign = Stmt::Assign {
+        id: NodeId::next(),
+        target: assign_target,
+        value: bin_expr,
+        is_const: false,
+    };
+    if prelude.is_empty() {
+        return Ok(assign);
+    }
+    prelude.push(assign);
+    Ok(Stmt::if_stmt(
+        Expr::bool(true),
+        prelude,
+        Vec::new(),
+        None,
+        NodeId::next(),
+    ))
 }
 
 pub fn parse_binding(parser: &mut Parser) -> Result<Stmt, String> {

@@ -311,6 +311,61 @@ fn check_files(name: &str, files: &[(&str, &str)], expect: &Expect, modes: &[Mod
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn compound_assignment_evaluates_its_target_once() {
+    check_extern_case(
+        "compound_assign_once",
+        r#"
+local n = 0
+local function i() n += 1; return n end
+local t = {10, 20, 30}
+t[i()] += 5
+print(t[1], t[2], t[3], n)
+
+local calls = 0
+local box = {hp = 100, list = {1, 2, 3}}
+local function get() calls += 1; return box end
+get().hp -= 10
+get().hp *= 2
+get().list[2] += 40
+print(box.hp, box.list[2], calls)
+
+calls = 0
+get().hp //= 3
+get().hp %= 7
+print(box.hp, calls)
+
+local m = 0
+local function f() m += 1; return 1 end
+local a = {b = {{c = 1}, {c = 2}}}
+a.b[f()].c += 1
+print(a.b[1].c, a.b[2].c, m)
+
+local s = 0
+local function k() s += 1; return "x" end
+local d = {}
+d[k()] ??= 5
+d[k()] ??= 9
+print(d.x, s)
+
+local r = 0
+local function rhs() r += 1; return 7 end
+local e = {v = 1}
+e.v ??= rhs()
+local ee = {}
+ee.v ??= rhs()
+print(e.v, ee.v, r)
+
+local c3 = 0
+local function key() c3 += 1; return "s" end
+local str = {s = "a"}
+str[key()] ..= "b"
+print(str.s, c3)
+"#,
+        Expect::Output("15\t20\t30\t1\n180\t42\t3\n4\t2\n2\t2\t1\n5\t2\n1\t7\t1\nab\t1\n"),
+    );
+}
+
 // Operands come in through function parameters where the MIR folder would
 // otherwise compute the result at compile time, so the runtime helpers run.
 
