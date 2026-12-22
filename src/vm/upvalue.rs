@@ -33,6 +33,7 @@ impl VM {
                 .pop()
                 .expect("the loop condition saw an open upvalue");
             let val = self.stack.get(idx).cloned().unwrap_or(Value::NIL);
+            self.gc.barrier_value(&val);
             uv.close(val);
         }
     }
@@ -44,6 +45,7 @@ impl VM {
         if self.open_upvalues.get(pos).is_some_and(|(i, _)| *i == idx) {
             let (_, uv) = self.open_upvalues.remove(pos);
             let val = self.stack.get(idx).cloned().unwrap_or(Value::NIL);
+            self.gc.barrier_value(&val);
             uv.close(val);
         }
     }
@@ -71,6 +73,7 @@ impl VM {
         let parked = std::mem::take(&mut self.open_upvalues);
         for (idx, uv) in &parked {
             let val = self.stack.get(*idx).cloned().unwrap_or(Value::NIL);
+            self.gc.barrier_value(&val);
             uv.close(val);
         }
         parked
@@ -100,7 +103,10 @@ impl VM {
     pub fn upvalue_set(&mut self, uv: &Upvalue, val: Value) {
         match uv.location.get() {
             Some(idx) => self.set_reg_grow(idx, val),
-            None => uv.set_closed(val),
+            None => {
+                self.gc.barrier_value(&val);
+                uv.set_closed(val)
+            }
         }
     }
 }

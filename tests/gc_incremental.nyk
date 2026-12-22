@@ -1,0 +1,147 @@
+-- Incremental collection: old objects are made to point at new ones while a
+-- cycle is marking, through every kind of store. A missing write barrier
+-- loses or corrupts one of them (and, in the Rust test that also runs this
+-- script, breaks the tri-color invariant `gc_verify` checks between steps).
+local verify = _G.gc_verify or function() return true end
+
+local N = 3000
+local old = {}
+for i = 1, N do
+    old[i] = { id = i, kids = {}, list = {} }
+end
+
+-- Enough background heap that a cycle takes many steps.
+local ballast = {}
+for i = 1, 20000 do
+    ballast[i] = { i, i + 1, tag = i }
+end
+
+local weak = setmetatable({}, { __mode = "v" })
+
+-- A closure whose upvalue is closed on return, and one that is reassigned
+-- after it was closed.
+local function make_cell()
+    local box = { n = 0 }
+    local function get() return box end
+    local function set(t) box = t end
+    return get, set
+end
+local getters = {}
+local setters = {}
+for i = 1, 200 do
+    local g, s = make_cell()
+    getters[i] = g
+    setters[i] = s
+end
+
+local function make_callback(k)
+    local t = { k = k }
+    return function() return t end
+end
+
+local last_fixed = {}
+local last_cb = {}
+local last_cell = {}
+local kid_count = 0
+local cycles = 0
+
+for k = 1, 3000 do
+    local idx = (k * 7) % N + 1
+    local o = old[idx]
+    local n = { v = k, inner = { w = k } }
+    o.kids[#o.kids + 1] = n
+    kid_count = kid_count + 1
+    o["dyn" .. (k % 5)] = n
+    o.fixed = { v = k }
+    last_fixed[idx] = k
+    o.list[#o.list + 1] = { k }
+    table.insert(o.list, { k + 1 })
+    rawset(o, "raw", { k })
+    setmetatable(o, { __index = { shared = k } })
+    o.cb = make_callback(k)
+    last_cb[idx] = k
+    weak[k % 50 + 1] = n
+    local j = k % 200 + 1
+    setters[j]({ n = k })
+    last_cell[j] = k
+
+    if collectgarbage("step", 0) then
+        cycles = cycles + 1
+    end
+    assert(verify() == true)
+end
+assert(cycles > 0, "no cycle finished")
+
+-- Finish whatever is under way, then collect everything.
+collectgarbage("collect")
+collectgarbage("collect")
+
+local kids = 0
+for i = 1, N do
+    local o = old[i]
+    kids = kids + #o.kids
+    for _, n in o.kids do
+        assert(n.inner.w == n.v)
+    end
+    if last_fixed[i] ~= nil then
+        assert(o.fixed.v == last_fixed[i])
+        assert(o.cb().k == last_cb[i])
+        assert(o.shared ~= nil)
+        assert(o.raw[1] ~= nil)
+    end
+    for _, e in o.list do
+        assert(e[1] ~= nil)
+    end
+end
+assert(kids == kid_count)
+for j = 1, 200 do
+    if last_cell[j] ~= nil then
+        assert(getters[j]().n == last_cell[j])
+    end
+end
+-- The weak entries point at tables old objects still hold.
+for j = 1, 50 do
+    assert(weak[j] ~= nil)
+    assert(weak[j].inner.w == weak[j].v)
+end
+for i = 1, 20000 do
+    assert(ballast[i].tag == i)
+end
+
+-- An explicit collection in the middle of a cycle redoes it from scratch and
+-- still finds the garbage.
+local function garbage()
+    local a = {}
+    local b = { a = a }
+    a.b = b
+end
+garbage()
+collectgarbage("step", 0)
+local probe = setmetatable({}, { __mode = "k" })
+local function churn()
+    local x = {}
+    local y = { x = x }
+    x.y = y
+    probe[x] = true
+end
+churn()
+collectgarbage("step", 0)
+-- Unoptimized code leaves copies of `x` in registers `churn` used, and the
+-- stack is a root, so overwrite them.
+local function overwrite_registers()
+    local a, b, c, d, e, f, g, h = 1, 2, 3, 4, 5, 6, 7, 8
+    return a + b + c + d + e + f + g + h
+end
+overwrite_registers()
+collectgarbage("collect")
+local left = 0
+for _ in probe do
+    left = left + 1
+end
+assert(left == 0)
+
+-- The tuning options.
+assert(collectgarbage("incremental", 200, 100, 13) == "incremental")
+assert(collectgarbage("setpause", 150) == 200)
+assert(collectgarbage("setpause", 200) == 150)
+assert(collectgarbage("isrunning") == true)

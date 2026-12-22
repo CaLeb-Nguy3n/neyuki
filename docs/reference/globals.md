@@ -116,7 +116,16 @@ The length of a table or string without invoking `__len`.
 
 ## collectgarbage(option: string?, arg: number?): any
 
-Controls the garbage collector: `"collect"` (the default) runs a full cycle, `"count"` returns the memory in use in KiB, `"step"` runs one increment, `"stop"` and `"restart"` pause and resume automatic collection and `"isrunning"` reports whether it is running.
+Controls the garbage collector, which is incremental on the VM: it marks and sweeps in small slices paid for by allocation, so no pause grows with the size of the heap.
+
+- `"collect"` (the default) abandons a cycle under way and runs a full one.
+- `"step", n` does one slice of work worth about `n` KiB of allocation (a basic step for 0 or none), starting a cycle if none is running. It returns `true` when the step finished a cycle.
+- `"incremental", pause, stepmul, stepsize` sets the parameters that are given (0 or `nil` keeps one) and returns `"incremental"`. `pause` is the percentage of the heap a cycle leaves that the heap grows to before the next one starts (default 200), `stepmul` how much work each allocated byte pays for, in percent (default 200), and `stepsize` the base-2 logarithm of the bytes allocated between two steps (default 13, 8 KiB). A smaller step shortens the worst pause and costs more steps.
+- `"setpause", n` and `"setstepmul", n` set one parameter and return the previous value.
+- `"generational"` is not supported.
+- `"count"` returns the memory in use in KiB, `"stop"` and `"restart"` pause and resume automatic collection and `"isrunning"` reports whether it is running.
+
+Native builds still collect stop-the-world; see [Garbage collection in native builds](../runtime.md#garbage-collection-in-native-builds).
 
 ## warn(...: any): ()
 

@@ -89,7 +89,7 @@ fn float_arg(args: &[Value], index: usize, name: &str) -> Result<f64, String> {
 
 pub(crate) fn new_buffer(vm: &mut VM, data: Vec<u8>) -> Result<Vec<Value>, String> {
     let needed = 32usize.saturating_add(data.len());
-    if vm.gc.should_collect() || vm.gc.sweeping {
+    if vm.gc.step_due() {
         vm.gc_auto_step()?;
     }
     if let Some(limit) = vm.limits.heap_limit_bytes

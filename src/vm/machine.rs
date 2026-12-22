@@ -558,49 +558,69 @@ impl VM {
         self.co_states_pruned_at = self.co_states.len();
     }
 
+    /// Marks the roots the collector cannot find through the heap: the stack,
+    /// the globals and what the VM keeps beside them.
+    fn gc_mark_roots(&mut self) {
+        self.gc.mark_root_values(&self.stack, &self.globals);
+        let (gc, frames, modules) = (&mut self.gc, &self.frames, &self.modules);
+        for frame in frames {
+            gc.mark_closure_rc(&frame.closure);
+            for v in frame.varargs() {
+                gc.mark_value(v);
+            }
+        }
+        for v in modules.values() {
+            gc.mark_value(v);
+        }
+        if let Some(hook) = &self.hook {
+            gc.mark_value(&hook.func);
+        }
+        for v in &self.returned {
+            gc.mark_value(v);
+        }
+        gc.mark_value(&self.string_lib);
+        self.tasks.for_each_root(|v| gc.mark_value(v));
+    }
+
     pub(crate) fn gc_collect(&mut self) -> Result<(), String> {
         if self.gc.in_gc {
             return Ok(());
         }
         self.gc.in_gc = true;
         while !self.gc.sweep_slice(usize::MAX) {}
+        // A cycle under way is abandoned and redone from scratch, so the
+        // collection sees everything that is garbage now.
+        self.gc.abort_cycle();
+        self.gc.begin_cycle();
+        self.gc_mark_roots();
+        self.gc.finish_mark(|_| {});
+        while !self.gc.scan_slice(usize::MAX) {}
+        let res = self.gc_plan_and_settle(usize::MAX);
+        self.prune_co_states();
+        self.gc.in_gc = false;
+        res.map(|_| ())
+    }
+
+    /// The end of a cycle's scan: works out the garbage, runs the finalizers
+    /// (newest first) and stages the sweep, then takes `budget` units of it.
+    /// A handler error is recorded and returned once the whole queue ran; its
+    /// table is still collected (run-once guarantee). Returns whether the
+    /// sweep finished within the budget, which ends the cycle.
+    fn gc_plan_and_settle(&mut self, budget: usize) -> Result<bool, String> {
         let crate::vm::gc::SweepPlan {
             queue,
             internal,
             plain,
             dropped,
-        } = self
-            .gc
-            .collect_plan_with_roots(&self.stack, &self.globals, |gc| {
-                for frame in &self.frames {
-                    gc.mark_closure_rc(&frame.closure);
-                    for v in frame.varargs() {
-                        gc.mark_value(v);
-                    }
-                }
-                for v in self.modules.values() {
-                    gc.mark_value(v);
-                }
-                if let Some(hook) = &self.hook {
-                    gc.mark_value(&hook.func);
-                }
-                for v in &self.returned {
-                    gc.mark_value(v);
-                }
-                gc.mark_value(&self.string_lib);
-                self.tasks.for_each_root(|v| gc.mark_value(v));
-            });
+        } = self.gc.build_plan();
         let (settled_cleared, settled_freed, first_err) = self.settle_queue(&queue, &internal);
         self.gc
-            .sweep_finish(plain, dropped, settled_cleared, settled_freed);
-        // Dead coroutine weaks need no GC decision (liveness follows the
-        // handle's refcount, visible or not); drop them here every cycle.
-        self.prune_co_states();
-        self.gc.in_gc = false;
-        if let Some(e) = first_err {
-            return Err(e);
+            .sweep_begin(plain, dropped, settled_cleared, settled_freed);
+        let done = self.gc.sweep_slice(budget);
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(done),
         }
-        Ok(())
     }
 
     /// Runs one finalizer queue, settling each table afterwards. Shared by
@@ -632,21 +652,15 @@ impl VM {
         (settled_cleared, settled_freed, first_err)
     }
 
-    /// Allocation-triggered collection step: advances an in-progress sweep
-    /// by one bounded slice, or starts a new cycle (plan, settle, begin)
-    /// when over threshold and takes its first slice. Bounds pause times;
-    /// explicit collections still drain fully. Slice size is fixed; pacing
-    /// itself comes from the allocation threshold.
+    /// Allocation-triggered collection step: one bounded slice of the cycle
+    /// under way, or the start of a new one when the heap is past its
+    /// threshold. The slice is paid for by what was allocated since the last
+    /// one (see the module docs of `gc`).
     pub(crate) fn gc_auto_step(&mut self) -> Result<(), String> {
-        const SLICE_BUDGET: usize = 256;
         if self.gc.in_gc {
             return Ok(());
         }
-        if self.gc.sweeping {
-            self.gc.sweep_slice(SLICE_BUDGET);
-            return Ok(());
-        }
-        if !self.gc.should_collect() {
+        if self.gc.state == crate::vm::gc::GCState::Pause && !self.gc.step_due() {
             if let Some(limit) = self.limits.heap_limit_bytes
                 && self.gc.bytes_allocated > limit
             {
@@ -655,56 +669,66 @@ impl VM {
             }
             return Ok(());
         }
-        // Reap dead acyclic tables from the nursery and promote survivors into
-        // `tables` (safe even when `__gc` or weak tables exist, since pinned
-        // and referenced entries keep `strong_count > 0`). Skip the full cycle
-        // collector only while total occupancy stays comfortably below the
-        // threshold and consecutive nursery-only reaps remain bounded.
-        let dropped = self.gc.reap_young();
-        if dropped > 0
-            && self.gc.bytes_allocated <= self.gc.threshold * 3 / 4
-            && self.gc.nursery_reaps_since_cycle < 12
-        {
-            self.gc.nursery_reaps_since_cycle += 1;
-            self.gc.last_freed = dropped;
-            return Ok(());
+        let work = self.gc.take_step_work();
+        self.gc_step(work, false).map(|_| ())
+    }
+
+    /// Advances the collection by one slice of about `work` slots; `force`
+    /// starts a cycle even below the threshold. Returns true when this step
+    /// finished a cycle.
+    pub(crate) fn gc_step(&mut self, work: usize, force: bool) -> Result<bool, String> {
+        use crate::vm::gc::GCState;
+        if self.gc.in_gc {
+            return Ok(false);
         }
-        self.gc.in_gc = true;
-        let crate::vm::gc::SweepPlan {
-            queue,
-            internal,
-            plain,
-            dropped,
-        } = self
-            .gc
-            .collect_plan_with_roots(&self.stack, &self.globals, |gc| {
-                for frame in &self.frames {
-                    gc.mark_closure_rc(&frame.closure);
-                    for v in frame.varargs() {
-                        gc.mark_value(v);
+        match self.gc.state {
+            GCState::Pause => {
+                if !force {
+                    // Reap dead acyclic tables from the nursery and promote
+                    // survivors into `tables`. Skip starting a cycle while
+                    // total occupancy stays comfortably below the threshold
+                    // and consecutive nursery-only reaps remain bounded.
+                    let dropped = self.gc.reap_young();
+                    if dropped > 0
+                        && self.gc.bytes_allocated <= self.gc.threshold * 3 / 4
+                        && self.gc.nursery_reaps_since_cycle < 12
+                    {
+                        self.gc.nursery_reaps_since_cycle += 1;
+                        self.gc.last_freed = dropped;
+                        return Ok(false);
                     }
                 }
-                for v in self.modules.values() {
-                    gc.mark_value(v);
+                self.gc.begin_cycle();
+                self.gc_mark_roots();
+                self.gc.propagate_n(work);
+                Ok(false)
+            }
+            GCState::Propagate => {
+                if self.gc.propagate_n(work) {
+                    self.gc_atomic();
                 }
-                if let Some(hook) = &self.hook {
-                    gc.mark_value(&hook.func);
+                Ok(false)
+            }
+            GCState::Scan => {
+                if self.gc.scan_slice((work / 2).max(1)) {
+                    self.gc.in_gc = true;
+                    let res = self.gc_plan_and_settle((work / 8).max(1));
+                    self.prune_co_states();
+                    self.gc.in_gc = false;
+                    return res;
                 }
-                for v in &self.returned {
-                    gc.mark_value(v);
-                }
-                gc.mark_value(&self.string_lib);
-                self.tasks.for_each_root(|v| gc.mark_value(v));
-            });
-        let (settled_cleared, settled_freed, first_err) = self.settle_queue(&queue, &internal);
-        self.gc
-            .sweep_begin(plain, dropped, settled_cleared, settled_freed);
-        self.gc.sweep_slice(SLICE_BUDGET);
-        self.gc.in_gc = false;
-        if let Some(e) = first_err {
-            return Err(e);
+                Ok(false)
+            }
+            GCState::Sweep => Ok(self.gc.sweep_slice((work / 8).max(1))),
         }
-        Ok(())
+    }
+
+    /// The end of marking: roots are marked again and what is left drained.
+    fn gc_atomic(&mut self) {
+        // Tables made since the last slice must be visible to the marking.
+        self.gc.sync_young();
+        self.gc_mark_roots();
+        self.gc.finish_mark(|_| {});
     }
 }
 
@@ -736,6 +760,50 @@ mod tests {
         let proto = compile_to_proto(&stmts);
         let mut vm = VM::new();
         vm.execute(proto).expect_err("expected an error")
+    }
+
+    /// `gc_verify()`: checks the tri-color invariant while marking is in
+    /// progress (true at any other time).
+    fn gc_verify(vm: &mut VM, _args: &[Value]) -> Result<Vec<Value>, String> {
+        if vm.gc.state == crate::vm::gc::GCState::Propagate {
+            vm.gc.verify_tricolor()?;
+        }
+        Ok(vec![Value::TRUE])
+    }
+
+    #[test]
+    fn test_incremental_gc_barriers_hold_between_steps() {
+        // The script mutates old tables to point at new ones through every
+        // store while `collectgarbage("step")` interleaves marking slices;
+        // `gc_verify` fails the run if a black table ever points at a white one.
+        let src = include_str!("../../tests/gc_incremental.nyk");
+        let mut parser = Parser::new(src);
+        let (stmts, _pool) = parser.parse_program().expect("syntax error");
+        let proto = compile_to_proto(&stmts);
+        let mut vm = VM::new();
+        vm.register_native(crate::native_def!("gc_verify", gc_verify));
+        vm.execute(proto).expect("execution error");
+    }
+
+    #[test]
+    fn test_incremental_gc_step_finishes_a_cycle() {
+        let mut vm = VM::new();
+        let mut parser = Parser::new(
+            "local keep = {}\n\
+             for i = 1, 5000 do keep[i] = { i } end\n\
+             local steps = 0\n\
+             while not collectgarbage(\"step\", 0) do steps = steps + 1 end\n\
+             assert(#keep == 5000) -- keeps `keep` alive during the cycle\n\
+             return steps",
+        );
+        let (stmts, _pool) = parser.parse_program().expect("syntax error");
+        let proto = compile_to_proto(&stmts);
+        let steps = vm.execute(proto).expect("execution error");
+        assert!(
+            steps.as_int().is_some_and(|n| n > 3),
+            "a cycle over 5000 tables should take several steps, got {steps}"
+        );
+        assert_eq!(vm.gc.state, crate::vm::gc::GCState::Pause);
     }
 
     #[test]

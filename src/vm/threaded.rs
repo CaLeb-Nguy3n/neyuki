@@ -840,6 +840,7 @@ fn cold_set_upval_dispatch(
                 }
             }
             None => {
+                vm.gc.barrier_value(&*regs.add(src as usize));
                 uv.set_closed_ref(&*regs.add(src as usize));
             }
         }
@@ -928,7 +929,7 @@ fn new_table_inner(
     array_cap: u8,
     fields_cap: u8,
 ) -> Result<*mut Value, String> {
-    if vm.gc.should_collect() || vm.gc.sweeping {
+    if vm.gc.step_due() {
         vm.gc_auto_step()?;
     }
     let table = if array_cap == 0 && fields_cap == 0 {
@@ -1291,6 +1292,8 @@ fn cold_set_table(
         unsafe { std::hint::unreachable_unchecked() }
     };
     unsafe {
+        vm.gc
+            .write_barrier(&*regs.add(table as usize), &*regs.add(val as usize));
         if try_set_table_fast(regs, table, key, val) {
             dispatch!(vm, regs, pc, consts, dtbl);
         }
@@ -1466,6 +1469,10 @@ fn cold_set_table_k(
         ExecInst::SetTableKDynamic { table, key_k, val } => (table, key_k, val, None),
         _ => unsafe { std::hint::unreachable_unchecked() },
     };
+    unsafe {
+        vm.gc
+            .write_barrier(&*regs.add(table as usize), &*regs.add(val as usize));
+    }
     if let Some(site) = site_opt {
         unsafe {
             if try_set_table_k_fast(vm, regs, consts, table, key_k, val, site) {
@@ -1539,6 +1546,8 @@ fn cold_append_array(
         unsafe { std::hint::unreachable_unchecked() }
     };
     unsafe {
+        vm.gc
+            .write_barrier(&*regs.add(table as usize), &*regs.add(src as usize));
         if let Err(msg) = append_array_inner(regs, table, src) {
             return fail_msg(vm, pc, msg);
         }
@@ -6476,6 +6485,11 @@ fn set_list_inner(vm: &mut VM, base: usize, table: u8, list: u8, count: u8) -> R
         start + count as usize
     };
     let end = end.min(vm.stack.len());
+    if vm.gc.is_marking() {
+        for v in &vm.stack[start..end] {
+            vm.gc.write_barrier(&vm.stack[base + table as usize], v);
+        }
+    }
     if let Some(t) = vm.stack[base + table as usize].as_table() {
         let mut tbl = t.borrow_mut();
         if tbl.frozen {

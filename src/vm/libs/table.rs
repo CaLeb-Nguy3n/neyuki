@@ -55,8 +55,11 @@ fn table_length(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
 }
 
 /// `insert(t, v)` appends; `insert(t, pos, v)` shifts later elements up.
-fn table_insert(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+fn table_insert(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let t = writable(args, "t")?;
+    if let Some(v) = args.last().filter(|_| args.len() >= 2) {
+        vm.gc.write_barrier(&args[0], v);
+    }
     let mut tbl = t.borrow_mut();
     match args.len() {
         0 | 1 => Err("insert expects a value".to_string()),
@@ -274,18 +277,14 @@ fn table_clone(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     };
     let rc = Rc::new(RefCell::new(copy));
     vm.gc.register_table(&rc);
-    if let Some(mt) = rc.borrow().metatable.clone() {
-        if mt
+    if let Some(mt) = rc.borrow().metatable.clone()
+        && mt
             .borrow()
             .fields
             .get("__gc")
             .is_some_and(|h| h.is_callable())
-        {
-            vm.gc.pin_table(&rc);
-        }
-        if crate::vm::gc::table_is_weak(&rc) {
-            vm.gc.has_weak_tables = true;
-        }
+    {
+        vm.gc.pin_table(&rc);
     }
     Ok(vec![Value::table(rc)])
 }

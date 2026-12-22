@@ -1,0 +1,45 @@
+-- GC pause benchmark: a big live heap plus a per-"frame" allocation loop, the
+-- shape of a game that keeps its world in tables and builds garbage each frame.
+-- Prints the longest frame, which is where a collector's pause shows.
+--
+--   neyuki bench/gc_pause.nyk [live_tables] [frames]
+local args = { ... }
+local live = tonumber(args[1]) or 500000
+local frames = tonumber(args[2]) or 600
+
+local world = {}
+for i = 1, live do
+    world[i] = { id = i, pos = { x = i, y = -i } }
+end
+
+local worst = 0
+local total = 0
+local slow = 0
+for f = 1, frames do
+    local t0 = os.clock()
+    -- Per-frame work: short-lived tables, some cycles, and a few writes into
+    -- old tables (the barrier path).
+    local scratch = {}
+    for i = 1, 400 do
+        local a = { i }
+        local b = { a = a }
+        a.b = b
+        scratch[i] = a
+    end
+    for i = 1, 50 do
+        local old = world[(f * 50 + i) % live + 1]
+        old.last = scratch[i]
+    end
+    local dt = (os.clock() - t0) * 1000
+    total = total + dt
+    if dt > worst then
+        worst = dt
+    end
+    if dt > 10 then
+        slow = slow + 1
+    end
+end
+
+print(string.format(
+    "live=%d frames=%d  worst frame: %.2f ms  mean: %.3f ms  frames over 10 ms: %d",
+    live, frames, worst, total / frames, slow))

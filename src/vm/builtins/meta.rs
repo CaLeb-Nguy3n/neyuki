@@ -43,9 +43,7 @@ pub fn builtin_setmetatable(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, S
             } else {
                 vm.gc.unpin_table(&t_rc);
             }
-            if crate::vm::gc::table_is_weak(&t_rc) {
-                vm.gc.has_weak_tables = true;
-            }
+            vm.gc.write_barrier(tbl_val, mt_val);
             Ok(vec![tbl_val.clone()])
         }
         _ => Err("metatable must be a table or nil".to_string()),

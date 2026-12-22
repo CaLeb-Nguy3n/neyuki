@@ -35,6 +35,16 @@
 //! table first, and may bring its table back. An entry with a weak key is
 //! kept only while something other than its own value refers to the key.
 //!
+//! # Pauses
+//!
+//! A collection is stop-the-world: the pause grows with the live heap. The VM
+//! collects incrementally (`src/vm/gc.rs`: tri-color marking in slices with
+//! write barriers). TODO(native incremental GC): do the same here. It needs a
+//! barrier on every store into a table, cell or closure, both in the runtime's
+//! Rust code and in the stores the LLVM backend emits inline, mark bits that
+//! survive between slices (the per-cell kind byte already has room), and the
+//! conservative stack scan redone in an atomic phase.
+//!
 //! # Layout
 //!
 //! Small objects live in 64 KiB blocks of equal cells, aligned to their size

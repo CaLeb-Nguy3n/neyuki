@@ -522,7 +522,7 @@ impl VM {
                     array_cap,
                     fields_cap,
                 } => {
-                    if self.gc.should_collect() || self.gc.sweeping {
+                    if self.gc.step_due() {
                         self.gc_auto_step().inspect_err(|_| {
                             sync_ip!();
                         })?;
@@ -710,6 +710,7 @@ impl VM {
                     let tbl_val = &reg!(table);
                     let k = &reg!(key);
                     let v = &reg!(val);
+                    self.gc.write_barrier(tbl_val, v);
                     if let Some(t) = tbl_val.as_table()
                         && !v.is_nil()
                     {
@@ -762,6 +763,7 @@ impl VM {
                     let tbl_val = &reg!(table);
                     let k = &consts[key_k as usize];
                     let v = &reg!(val);
+                    self.gc.write_barrier(tbl_val, v);
                     if let (Some(t), Some(s)) = (tbl_val.as_table(), k.as_str_ref())
                         && !v.is_nil()
                     {
@@ -821,6 +823,7 @@ impl VM {
                     let tbl_val = &reg!(table);
                     let k = &consts[key_k as usize];
                     let v = &reg!(val);
+                    self.gc.write_barrier(tbl_val, v);
                     if !Self::table_set_fast(tbl_val, k, v) {
                         let (tbl, k, v) = (tbl_val.clone(), k.clone(), v.clone());
                         sync_ip!();
@@ -829,6 +832,7 @@ impl VM {
                 }
                 ExecInst::AppendArray { table, src } => {
                     let val = reg!(src).clone();
+                    self.gc.write_barrier(&reg!(table), &val);
                     if let Some(t) = reg!(table).as_table() {
                         let mut tbl = t.borrow_mut();
                         if tbl.frozen {
@@ -851,6 +855,11 @@ impl VM {
                         start + count as usize
                     };
                     let end = end.min(self.stack.len());
+                    if self.gc.is_marking() {
+                        for v in &self.stack[start..end] {
+                            self.gc.write_barrier(&reg!(table), v);
+                        }
+                    }
                     if let Some(t) = reg!(table).as_table() {
                         let t = t.to_rc();
                         let mut tbl = t.borrow_mut();

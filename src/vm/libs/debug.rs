@@ -365,8 +365,8 @@ fn debug_setmetatable(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String>
     } else {
         vm.gc.unpin_table(&t_rc);
     }
-    if crate::vm::gc::table_is_weak(&t_rc) {
-        vm.gc.has_weak_tables = true;
+    if let Some(mt) = args.get(1) {
+        vm.gc.write_barrier(&args[0], mt);
     }
     Ok(vec![args[0].clone()])
 }

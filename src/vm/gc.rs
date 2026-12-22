@@ -1,5 +1,88 @@
-//! The cycle collector. Values are reference counted; this mark-and-sweep
-//! pass frees tables and closures that only keep each other alive.
+//! The cycle collector. Values are reference counted; this incremental
+//! tri-color mark-and-sweep frees the tables and closures that only keep each
+//! other alive, in slices small enough that no frame of a game loop sees a
+//! pause that grows with the heap.
+//!
+//! # Design
+//!
+//! Reference counting frees most garbage at once. The collector only finds
+//! cycles, and its result is always checked against the reference counts: a
+//! table that something outside the collector's graph still holds (a Rust
+//! local, a native library) is *spared* together with everything it reaches,
+//! whatever its color says. So a missed barrier can cost precision (a weak
+//! entry or a finalizer that is late) but cannot free a live value; the
+//! barriers below are still placed everywhere they belong, and
+//! [`GcTracker::verify_tricolor`] checks them in tests.
+//!
+//! A cycle goes through four states, each advanced a bounded amount per
+//! step:
+//!
+//! 1. `Propagate`: the roots (stack, globals, frames, modules, hooks, task
+//!    state) are marked, then gray tables are traversed `budget` slots at a
+//!    time while the program runs. Objects made meanwhile are white.
+//! 2. Atomic (the end of `Propagate`, `finish_mark`): the roots are marked
+//!    again, tables that own a coroutine are traversed again (a coroutine's
+//!    stack changes with no barrier), and the gray stack is drained. This is
+//!    the only unsliced marking and depends on what the program changed
+//!    during the cycle, not on the heap.
+//! 3. `Scan`: the tracked tables are walked in slices (a cursor over a dense
+//!    array) to collect the unmarked ones and to forget tables refcounting
+//!    already freed. Then, at once, the finalizer queue and the spared set
+//!    are worked out (`build_plan`), which depends on the garbage found, and
+//!    finalizers run.
+//! 4. `Sweep`: the garbage is cleared in slices. At the end the epoch moves
+//!    on; colors are only valid in the epoch they were painted in, so every
+//!    object turns white at once, with no walk over the heap.
+//!
+//! ## Barriers
+//!
+//! The invariant during `Propagate` is that no black table refers to a white
+//! one. Wherever the program stores a value into an existing object it must
+//! keep it:
+//!
+//! - Table stores (the interpreters' set instructions, `table_set`, `rawset`,
+//!   `table.insert`/`table.move`) and `setmetatable` use the backward barrier
+//!   [`GcTracker::write_barrier`]: a black table that receives a possibly
+//!   white value (a closure counts as white) turns gray again.
+//! - A closed upvalue is a cell with no object of its own to gray, so closing
+//!   one or storing into one uses the forward barrier
+//!   [`GcTracker::barrier_value`]: the stored value is marked.
+//! - The stack and registers need no barrier: they are roots, marked again in
+//!   the atomic phase, as are the other VM-owned roots.
+//! - Coroutine state lives in the table that owns it and is traversed again
+//!   in the atomic phase.
+//! - Tables made during the cycle start white (and in `young`, which every
+//!   slice promotes first so marking can see them).
+//!
+//! Both barriers are no-ops unless the state is `Propagate`.
+//!
+//! ## Pacing
+//!
+//! A cycle starts when the heap reaches `threshold` (`pause` percent of what
+//! the last cycle left, at least 1 MiB). After that every `step_bytes`
+//! (default 8 KiB, Lua's `stepsize`) of allocation triggers one slice of
+//! `bytes * stepmul / 100 / 4` slots of work (a slot is a value looked at),
+//! so with the default `stepmul` of 200 the collector looks at 8 values for
+//! each 64-byte table the program makes, which finishes a cycle well before
+//! the heap doubles. The worst pause is one slice, plus one table that is
+//! itself huge, plus the atomic phase and the finalizers; it scales with the
+//! step size, not with the heap. `collectgarbage("collect")` abandons a cycle
+//! under way and runs a full one.
+//!
+//! ## Finalizers and weak tables
+//!
+//! Weak tables skip their weak links while marking and are listed
+//! (`weak_marked`) so pruning and the live-weak-holder correction visit only
+//! them. Finalizers run at the end of `Scan`, in one go and newest first,
+//! exactly as in a stop-the-world collection, because they are user code; a
+//! slow finalizer is a pause this design does not bound. `__gc` tables are
+//! pinned until settled, so refcounting cannot free one early.
+//!
+//! ## Not bounded yet
+//!
+//! `sweep_begin` still walks the buffers once, and traversing one table is
+//! atomic. The native runtime (`crates/nyk_rt/src/gc.rs`) is still
+//! stop-the-world.
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -91,24 +174,19 @@ fn gc_handler(t: &Rc<RefCell<VmTable>>) -> Option<Value> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GcColor {
-    White0,
-    White1,
+    White,
     Gray,
     Black,
 }
 
-impl GcColor {
-    pub fn other_white(self) -> Self {
-        match self {
-            GcColor::White0 => GcColor::White1,
-            GcColor::White1 => GcColor::White0,
-            _ => self,
-        }
-    }
-}
-
 pub struct GcHeader {
+    /// Only meaningful while `epoch` is the tracker's current epoch; see
+    /// [`GcHeader::shade`].
     pub color: GcColor,
+    /// The cycle `color` was painted in. A header from an earlier cycle is
+    /// white whatever `color` says, so ending a cycle repaints the whole heap
+    /// by bumping the tracker's epoch instead of walking it.
+    pub epoch: u64,
     pub size: usize,
     /// Creation order; finalizers run newest-first (Lua: reverse chronological).
     pub alloc_id: u64,
@@ -116,27 +194,145 @@ pub struct GcHeader {
     pub finalized: bool,
 }
 
-#[derive(PartialEq, Eq, Debug)]
+impl GcHeader {
+    fn new_white(epoch: u64, size: usize, alloc_id: u64, finalized: bool) -> Self {
+        Self {
+            color: GcColor::White,
+            epoch: epoch.wrapping_sub(1),
+            size,
+            alloc_id,
+            finalized,
+        }
+    }
+
+    /// The color in the cycle `epoch`: anything not painted in it is white.
+    #[inline]
+    pub fn shade(&self, epoch: u64) -> GcColor {
+        if self.epoch == epoch {
+            self.color
+        } else {
+            GcColor::White
+        }
+    }
+
+    #[inline]
+    fn paint(&mut self, epoch: u64, color: GcColor) {
+        self.color = color;
+        self.epoch = epoch;
+    }
+
+    #[inline]
+    fn whiten(&mut self, epoch: u64) {
+        self.color = GcColor::White;
+        self.epoch = epoch.wrapping_sub(1);
+    }
+}
+
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub enum GCState {
+    /// No cycle is running.
     Pause,
+    /// Marking from the roots in slices while the program runs.
     Propagate,
+    /// Marking is finished; walking the tracked tables in slices to find
+    /// the unmarked ones.
+    Scan,
+    /// Clearing the garbage in slices.
     Sweep,
+}
+
+/// What the collector keeps per table.
+pub type TableEntry = (Weak<RefCell<VmTable>>, GcHeader);
+
+struct TableSlot {
+    ptr: *const RefCell<VmTable>,
+    entry: TableEntry,
+}
+
+/// The tracked tables: a map by address on top of a dense array, so a
+/// collection can walk them with a cursor that stays valid while the
+/// program adds tables. Removal swaps the last slot into the hole, which
+/// the scan accounts for by visiting from the end towards the start.
+#[derive(Default)]
+pub struct TableSet {
+    index: FxHashMap<*const RefCell<VmTable>, usize>,
+    slots: Vec<TableSlot>,
+}
+
+impl TableSet {
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub fn contains_key(&self, ptr: &*const RefCell<VmTable>) -> bool {
+        self.index.contains_key(ptr)
+    }
+
+    #[inline]
+    pub fn get(&self, ptr: &*const RefCell<VmTable>) -> Option<&TableEntry> {
+        let &i = self.index.get(ptr)?;
+        Some(&self.slots[i].entry)
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, ptr: &*const RefCell<VmTable>) -> Option<&mut TableEntry> {
+        let &i = self.index.get(ptr)?;
+        Some(&mut self.slots[i].entry)
+    }
+
+    pub fn insert(&mut self, ptr: *const RefCell<VmTable>, entry: TableEntry) {
+        if let Some(&i) = self.index.get(&ptr) {
+            self.slots[i].entry = entry;
+            return;
+        }
+        self.index.insert(ptr, self.slots.len());
+        self.slots.push(TableSlot { ptr, entry });
+    }
+
+    pub fn remove(&mut self, ptr: &*const RefCell<VmTable>) -> Option<TableEntry> {
+        let &i = self.index.get(ptr)?;
+        Some(self.remove_at(i))
+    }
+
+    /// Removes slot `i`; the last slot moves into its place.
+    fn remove_at(&mut self, i: usize) -> TableEntry {
+        let slot = self.slots.swap_remove(i);
+        self.index.remove(&slot.ptr);
+        if let Some(moved) = self.slots.get(i) {
+            self.index.insert(moved.ptr, i);
+        }
+        slot.entry
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &TableEntry> {
+        self.slots.iter().map(|slot| &slot.entry)
+    }
 }
 
 pub struct GcTracker {
     pub bytes_allocated: usize,
     pub total_allocations: usize,
     pub threshold: usize,
+    /// How much collection work each allocated byte pays for, in percent
+    /// (Lua's `stepmul`).
     pub step_multiplier: usize,
+    /// A cycle starts when the heap reaches this percentage of what the last
+    /// cycle left (Lua's `pause`).
     pub pause_multiplier: usize,
+    /// Bytes allocated between two steps of a running cycle.
+    pub step_bytes: usize,
     pub is_running: bool,
-    pub has_weak_tables: bool,
 
-    pub current_white: GcColor,
+    /// The current cycle number; see [`GcHeader::epoch`].
+    pub epoch: u64,
     pub state: GCState,
-    pub tables: FxHashMap<*const RefCell<VmTable>, (Weak<RefCell<VmTable>>, GcHeader)>,
+    pub tables: TableSet,
     pub buffers: FxHashMap<*const RefCell<VmBuffer>, (Weak<RefCell<VmBuffer>>, GcHeader)>,
-    /// Tables registered since the last cycle, with their size and
+    /// Tables registered since the last promotion, with their size and
     /// creation id. Most die young, so only those still alive when a
     /// collection starts are moved into `tables`.
     pub young: Vec<(Weak<RefCell<VmTable>>, usize, u64)>,
@@ -167,6 +363,26 @@ pub struct GcTracker {
     /// bounded so even small unreachable cycles or pending `__gc`/weak entries
     /// are still collected promptly under steady acyclic churn.
     pub nursery_reaps_since_cycle: u8,
+
+    /// Tables with weak keys or values that marking has traversed this cycle
+    /// (possibly more than once); the only ones weak pruning has to visit.
+    weak_marked: Vec<*const RefCell<VmTable>>,
+    /// Tables that own a coroutine, traversed this cycle. A coroutine's
+    /// stack changes without any barrier, so the atomic phase traverses
+    /// these again (as Lua does with its threads).
+    co_marked: Vec<*const RefCell<VmTable>>,
+    /// Tables that were borrowed when marking reached them; tried again in
+    /// the atomic phase.
+    retry_gray: Vec<*const RefCell<VmTable>>,
+    /// Bytes of tables found dead (freed by refcounting) since the cycle
+    /// began, left for `sweep_begin` to subtract.
+    cycle_dropped: usize,
+    /// Bytes allocated since the last step.
+    alloc_debt: usize,
+    /// The scan walks `tables` from here down to 0.
+    scan_cursor: usize,
+    /// The unmarked live tables the scan found so far.
+    scan_white: FxHashMap<*const RefCell<VmTable>, Rc<RefCell<VmTable>>>,
 }
 
 /// Sweep work extracted for the driver: plain garbage to clear, the
@@ -186,6 +402,13 @@ impl Default for GcTracker {
     }
 }
 
+/// Default for `step_bytes`: 8 KiB, Lua's default `stepsize` of 2^13.
+pub const DEFAULT_STEP_BYTES: usize = 1 << 13;
+
+/// The least work one traversed table costs, in slots (a slot is a value,
+/// or an entry to look at).
+const TABLE_BASE_COST: usize = 4;
+
 impl GcTracker {
     pub fn new() -> Self {
         Self {
@@ -194,12 +417,12 @@ impl GcTracker {
             threshold: 1024 * 1024, // 1 MB
             step_multiplier: 200,
             pause_multiplier: 200,
+            step_bytes: DEFAULT_STEP_BYTES,
             is_running: true,
-            has_weak_tables: false,
 
-            current_white: GcColor::White0,
+            epoch: 1,
             state: GCState::Pause,
-            tables: FxHashMap::default(),
+            tables: TableSet::default(),
             buffers: FxHashMap::default(),
             young: Vec::new(),
             gray_stack: Vec::new(),
@@ -213,6 +436,14 @@ impl GcTracker {
             sweep_freed: 0,
             sweeping: false,
             nursery_reaps_since_cycle: 0,
+
+            weak_marked: Vec::new(),
+            co_marked: Vec::new(),
+            retry_gray: Vec::new(),
+            cycle_dropped: 0,
+            alloc_debt: 0,
+            scan_cursor: 0,
+            scan_white: FxHashMap::default(),
         }
     }
 
@@ -236,6 +467,7 @@ impl GcTracker {
 
     pub fn register_table_sized(&mut self, rc: &Rc<RefCell<VmTable>>, size: usize) {
         self.bytes_allocated += size;
+        self.alloc_debt += size;
         self.total_allocations += 1;
         let alloc_id = self.next_alloc_id;
         self.next_alloc_id = self.next_alloc_id.wrapping_add(1);
@@ -244,20 +476,16 @@ impl GcTracker {
 
     /// Drains `young`, dropping entries already freed by refcounting and
     /// promoting every surviving entry into `tables` so survivors are never
-    /// rescanned on subsequent nursery reaps. Returns the bytes dropped
-    /// without mutating `bytes_allocated`.
+    /// rescanned on subsequent nursery reaps. Promoted tables are white.
+    /// Returns the bytes dropped without mutating `bytes_allocated`.
     fn drain_young(&mut self) -> usize {
         let mut dropped = 0;
-        for (weak, size, alloc_id) in self.young.drain(..) {
+        let epoch = self.epoch;
+        for (weak, size, alloc_id) in std::mem::take(&mut self.young) {
             if weak.strong_count() == 0 {
                 dropped += size;
             } else {
-                let header = GcHeader {
-                    color: self.current_white,
-                    size,
-                    alloc_id,
-                    finalized: false,
-                };
+                let header = GcHeader::new_white(epoch, size, alloc_id, false);
                 self.tables.insert(weak.as_ptr(), (weak, header));
             }
         }
@@ -285,72 +513,112 @@ impl GcTracker {
         let ptr = Rc::as_ptr(rc);
         let size = 32 + rc.borrow().len();
         self.bytes_allocated += size;
+        self.alloc_debt += size;
         self.total_allocations += 1;
         self.buffers.insert(
             ptr,
             (
                 Rc::downgrade(rc),
-                GcHeader {
-                    color: self.current_white,
-                    size,
-                    alloc_id: 0,
-                    finalized: true,
-                },
+                GcHeader::new_white(self.epoch, size, 0, true),
             ),
         );
     }
 
+    // ---- barriers ------------------------------------------------------------------
+
+    /// True while marking is in progress, so the program must run its
+    /// write barriers.
+    #[inline(always)]
+    pub fn is_marking(&self) -> bool {
+        self.state == GCState::Propagate
+    }
+
+    /// The backward barrier: `val` is being stored into `table`. If `table`
+    /// is already black and `val` might be white, `table` is grayed so
+    /// marking looks at it again. Only active while marking.
     #[inline]
     pub fn write_barrier(&mut self, table: &Value, val: &Value) {
+        if self.state != GCState::Propagate {
+            return;
+        }
+        self.write_barrier_marking(table, val);
+    }
+
+    fn write_barrier_marking(&mut self, table: &Value, val: &Value) {
         if !(val.is_table() || val.is_buffer() || val.is_closure()) {
             return;
         }
+        let Some(t_ptr) = table.table_ptr() else {
+            return;
+        };
+        let epoch = self.epoch;
+        // A closure is not a tracked object, so whatever its upvalues hold
+        // might be white: treat it as white.
         let needs_gray = val.is_closure() || self.is_value_white(val);
         if needs_gray
-            && let Some(t_ptr) = table.table_ptr()
             && let Some((_, header)) = self.tables.get_mut(&t_ptr)
-            && header.color == GcColor::Black
+            && header.shade(epoch) == GcColor::Black
         {
             header.color = GcColor::Gray;
             self.gray_stack.push(t_ptr);
         }
     }
 
+    /// The forward barrier, for a value stored somewhere with no object of
+    /// its own to gray (the cell of a closed upvalue): the value itself is
+    /// marked.
+    #[inline]
+    pub fn barrier_value(&mut self, val: &Value) {
+        if self.state != GCState::Propagate {
+            return;
+        }
+        if !(val.is_table() || val.is_buffer() || val.is_closure()) {
+            return;
+        }
+        // A table made since marking started is still in `young`, where
+        // marking cannot see it.
+        self.cycle_dropped += self.drain_young();
+        self.mark_value(val);
+    }
+
     fn is_value_white(&self, val: &Value) -> bool {
+        let epoch = self.epoch;
         if let Some(t_ptr) = val.table_ptr() {
             return match self.tables.get(&t_ptr) {
-                Some((_, header)) => {
-                    header.color == GcColor::White0 || header.color == GcColor::White1
-                }
-                // Newly allocated tables still in `young` become white on flush.
-                None => !self.young.is_empty(),
+                Some((_, header)) => header.shade(epoch) == GcColor::White,
+                // Still in `young`: white once promoted.
+                None => true,
             };
         }
-        if let ValueView::Buffer(b) = val.view()
-            && let Some((_, header)) = self.buffers.get(&b.as_ptr())
-        {
-            return header.color == GcColor::White0 || header.color == GcColor::White1;
+        if let ValueView::Buffer(b) = val.view() {
+            return match self.buffers.get(&b.as_ptr()) {
+                Some((_, header)) => header.shade(epoch) == GcColor::White,
+                None => true,
+            };
         }
         false
     }
 
+    // ---- marking -------------------------------------------------------------------
+
     pub fn mark_value(&mut self, val: &Value) {
+        let epoch = self.epoch;
         match val.view() {
             ValueView::Table(t_rc) => {
                 let t_ptr = t_rc.as_ptr();
                 if let Some((_, header)) = self.tables.get_mut(&t_ptr)
-                    && (header.color == GcColor::White0 || header.color == GcColor::White1)
+                    && header.shade(epoch) == GcColor::White
                 {
-                    header.color = GcColor::Gray;
+                    header.paint(epoch, GcColor::Gray);
                     self.gray_stack.push(t_ptr);
                 }
             }
             ValueView::Buffer(b_rc) => {
                 let b_ptr = b_rc.as_ptr();
                 if let Some((_, header)) = self.buffers.get_mut(&b_ptr)
-                    && (header.color == GcColor::White0 || header.color == GcColor::White1)
+                    && header.shade(epoch) == GcColor::White
                 {
-                    header.color = GcColor::Black;
+                    header.paint(epoch, GcColor::Black);
                 }
             }
             ValueView::Closure(c) => {
@@ -397,93 +665,67 @@ impl GcTracker {
         }
     }
 
-    pub fn mark_roots(&mut self, stack: &[Value], globals: &Globals) {
+    /// Promotes the young tables so marking can see them.
+    pub fn sync_young(&mut self) {
+        self.cycle_dropped += self.drain_young();
+    }
+
+    /// Starts a cycle: promotes the young tables (so marking can see them)
+    /// and resets the per-cycle lists. The caller then marks the roots with
+    /// `mark_value` / `mark_root_values` and steps with `propagate_n`.
+    pub fn begin_cycle(&mut self) {
+        self.cycle_dropped += self.drain_young();
         self.gray_stack.clear();
+        self.weak_marked.clear();
+        self.co_marked.clear();
+        self.retry_gray.clear();
+        self.scan_white.clear();
+        self.scan_cursor = 0;
+        self.pending_doomed_closures.clear();
+        self.alloc_debt = 0;
+        self.state = GCState::Propagate;
+    }
+
+    /// Marks the stack and the globals.
+    pub fn mark_root_values(&mut self, stack: &[Value], globals: &Globals) {
         for val in stack {
             self.mark_value(val);
         }
         for val in globals.values() {
             self.mark_value(val);
         }
-        self.state = GCState::Propagate;
     }
 
-    /// Propagates at most `budget` gray entries; returns true when the
-    /// gray stack is empty (marking complete, state moves to Sweep).
-    /// Unbounded callers pass `usize::MAX`.
+    /// Gives up a cycle that has not reached its sweep, as if it had never
+    /// started: bumping the epoch makes everything it painted white again.
+    pub fn abort_cycle(&mut self) {
+        if !matches!(self.state, GCState::Propagate | GCState::Scan) {
+            return;
+        }
+        self.epoch += 1;
+        self.gray_stack.clear();
+        self.weak_marked.clear();
+        self.co_marked.clear();
+        self.retry_gray.clear();
+        self.scan_white.clear();
+        self.scan_cursor = 0;
+        self.state = GCState::Pause;
+    }
+
+    /// Traverses gray tables until `budget` slots of work are spent (at
+    /// least one table, if any is gray); returns true when the gray stack is
+    /// empty. Unbounded callers pass `usize::MAX`.
     pub fn propagate_n(&mut self, budget: usize) -> bool {
-        let mut remaining = budget;
-        while remaining > 0 {
+        // Tables made since the last slice must be visible to marking.
+        self.cycle_dropped += self.drain_young();
+        let mut spent = 0;
+        while spent < budget {
             let Some(t_ptr) = self.gray_stack.pop() else {
                 break;
             };
-            remaining -= 1;
-            if let Some((weak_rc, header)) = self.tables.get_mut(&t_ptr) {
-                header.color = GcColor::Black;
-                if let Some(rc) = weak_rc.upgrade() {
-                    let tbl = rc.borrow();
-                    // Weak tables do not mark their weak keys/values: entries
-                    // only reachable through weak links die at sweep.
-                    let weak_v = tbl.metatable.is_some() && table_weak_values(&rc);
-                    let weak_k = tbl.metatable.is_some() && table_weak_keys(&rc);
-                    if weak_v || weak_k {
-                        self.has_weak_tables = true;
-                    }
-                    for val in &tbl.array {
-                        if !(weak_v && is_collectible(val)) {
-                            self.mark_value(val);
-                        }
-                    }
-                    for val in tbl.fields.values() {
-                        if !(weak_v && is_collectible(val)) {
-                            self.mark_value(val);
-                        }
-                    }
-                    if let Some(general) = &tbl.general {
-                        for (key, val) in general.values() {
-                            if !(weak_k && is_collectible(key)) {
-                                self.mark_value(key);
-                            }
-                            if !(weak_v && is_collectible(val)) {
-                                self.mark_value(val);
-                            }
-                        }
-                    }
-                    if let Some(co) = &tbl.co_state
-                        && let Ok(state) = co.try_borrow()
-                    {
-                        self.mark_value(&state.func);
-                        for val in &state.stack {
-                            self.mark_value(val);
-                        }
-                        for val in &state.yield_values {
-                            self.mark_value(val);
-                        }
-                        for frame in &state.frames {
-                            self.mark_closure(&frame.closure);
-                            for val in frame.varargs() {
-                                self.mark_value(val);
-                            }
-                        }
-                    }
-                    if let Some(mt) = &tbl.metatable {
-                        let mt_ptr = Rc::as_ptr(mt);
-                        if let Some((_, header)) = self.tables.get_mut(&mt_ptr)
-                            && (header.color == GcColor::White0 || header.color == GcColor::White1)
-                        {
-                            header.color = GcColor::Gray;
-                            self.gray_stack.push(mt_ptr);
-                        }
-                    }
-                }
-            }
+            spent += self.traverse(t_ptr);
         }
-        if self.gray_stack.is_empty() {
-            self.state = GCState::Sweep;
-            true
-        } else {
-            false
-        }
+        self.gray_stack.is_empty()
     }
 
     /// Drains the gray stack completely (see `propagate_n`).
@@ -491,53 +733,216 @@ impl GcTracker {
         while !self.propagate_n(usize::MAX) {}
     }
 
+    /// Blackens one gray table and grays what it holds. Returns the work it
+    /// took, in slots.
+    fn traverse(&mut self, t_ptr: *const RefCell<VmTable>) -> usize {
+        let epoch = self.epoch;
+        let rc = match self.tables.get_mut(&t_ptr) {
+            Some((weak_rc, header)) => {
+                header.paint(epoch, GcColor::Black);
+                weak_rc.upgrade()
+            }
+            None => None,
+        };
+        let Some(rc) = rc else {
+            return 1;
+        };
+        let Ok(tbl) = rc.try_borrow() else {
+            // Something is writing to it right now; look again in the
+            // atomic phase.
+            if let Some((_, header)) = self.tables.get_mut(&t_ptr) {
+                header.paint(epoch, GcColor::Gray);
+            }
+            self.retry_gray.push(t_ptr);
+            return TABLE_BASE_COST;
+        };
+        let mut cost = TABLE_BASE_COST + tbl.array.len() + tbl.fields.len();
+        // Weak tables do not mark their weak keys/values: entries
+        // only reachable through weak links die at sweep.
+        let weak_v = tbl.metatable.is_some() && table_weak_values(&rc);
+        let weak_k = tbl.metatable.is_some() && table_weak_keys(&rc);
+        if weak_v || weak_k {
+            self.weak_marked.push(t_ptr);
+        }
+        for val in &tbl.array {
+            if !(weak_v && is_collectible(val)) {
+                self.mark_value(val);
+            }
+        }
+        for val in tbl.fields.values() {
+            if !(weak_v && is_collectible(val)) {
+                self.mark_value(val);
+            }
+        }
+        if let Some(general) = &tbl.general {
+            cost += general.len();
+            for (key, val) in general.values() {
+                if !(weak_k && is_collectible(key)) {
+                    self.mark_value(key);
+                }
+                if !(weak_v && is_collectible(val)) {
+                    self.mark_value(val);
+                }
+            }
+        }
+        if let Some(co) = &tbl.co_state {
+            self.co_marked.push(t_ptr);
+            if let Ok(state) = co.try_borrow() {
+                cost += state.stack.len() + state.frames.len();
+                self.mark_value(&state.func);
+                for val in &state.stack {
+                    self.mark_value(val);
+                }
+                for val in &state.yield_values {
+                    self.mark_value(val);
+                }
+                for frame in &state.frames {
+                    self.mark_closure(&frame.closure);
+                    for val in frame.varargs() {
+                        self.mark_value(val);
+                    }
+                }
+            }
+        }
+        if let Some(mt) = &tbl.metatable {
+            let mt_ptr = Rc::as_ptr(mt);
+            if let Some((_, header)) = self.tables.get_mut(&mt_ptr)
+                && header.shade(epoch) == GcColor::White
+            {
+                header.paint(epoch, GcColor::Gray);
+                self.gray_stack.push(mt_ptr);
+            }
+        }
+        cost
+    }
+
+    /// Ends marking. `remark` marks the roots again (the program has run
+    /// since they were first marked); the tables that can change without a
+    /// barrier are traversed again; then the gray stack is drained. The
+    /// program must not run in between. Afterwards the state is `Scan`.
+    pub fn finish_mark(&mut self, remark: impl FnOnce(&mut Self)) {
+        let epoch = self.epoch;
+        self.cycle_dropped += self.drain_young();
+        remark(self);
+        let mut again = std::mem::take(&mut self.co_marked);
+        again.append(&mut self.retry_gray);
+        again.sort_unstable();
+        again.dedup();
+        for ptr in again {
+            if let Some((_, header)) = self.tables.get_mut(&ptr)
+                && header.shade(epoch) != GcColor::White
+            {
+                header.paint(epoch, GcColor::Gray);
+                self.gray_stack.push(ptr);
+            }
+        }
+        self.propagate_all();
+        // A table that was still borrowed this time stays unvisited; the
+        // reference counts spare whatever it alone holds.
+        self.retry_gray.clear();
+        self.scan_cursor = self.tables.len();
+        self.scan_white.clear();
+        self.state = GCState::Scan;
+    }
+
+    /// Walks up to `budget` tracked tables looking for the unmarked ones,
+    /// dropping those refcounting already freed. Returns true when every
+    /// table has been seen. Tables the program makes meanwhile are not
+    /// candidates: they were born after marking.
+    pub fn scan_slice(&mut self, budget: usize) -> bool {
+        let epoch = self.epoch;
+        let mut remaining = budget;
+        while remaining > 0 && self.scan_cursor > 0 {
+            remaining -= 1;
+            self.scan_cursor -= 1;
+            let i = self.scan_cursor;
+            let Some(slot) = self.tables.slots.get(i) else {
+                continue;
+            };
+            let (weak_rc, header) = &slot.entry;
+            let white = header.shade(epoch) == GcColor::White;
+            let size = header.size;
+            let ptr = slot.ptr;
+            let rc = if white {
+                weak_rc.upgrade()
+            } else if weak_rc.strong_count() > 0 {
+                continue;
+            } else {
+                None
+            };
+            match rc {
+                Some(rc) => {
+                    self.scan_white.insert(ptr, rc);
+                }
+                None => {
+                    self.cycle_dropped += size;
+                    self.tables.remove_at(i);
+                }
+            }
+        }
+        self.scan_cursor == 0
+    }
+
     /// Mark + propagate + identify + extract. Leaves colors and contents
     /// untouched (except marking); clearing, pruning and flips happen in
-    /// `sweep_finish` after the driver settles finalizers.
+    /// `sweep_finish` after the driver settles finalizers. A cycle already
+    /// under way is dropped and started over.
     pub fn collect_plan(&mut self, stack: &[Value], globals: &Globals) -> SweepPlan {
         self.collect_plan_with_roots(stack, globals, |_| {})
     }
 
     /// Like [`Self::collect_plan`], letting the VM mark additional roots
-    /// (frames, modules, hooks, tasks) after young promotion and before propagation.
+    /// (frames, modules, hooks, tasks) after the stack and globals.
     pub fn collect_plan_with_roots(
         &mut self,
         stack: &[Value],
         globals: &Globals,
         mark_extra: impl FnOnce(&mut Self),
     ) -> SweepPlan {
-        self.pending_doomed_closures.clear();
-        let mut dropped = self.flush_young();
-        if self.state == GCState::Pause {
-            self.mark_roots(stack, globals);
-            mark_extra(self);
+        self.abort_cycle();
+        self.begin_cycle();
+        self.mark_root_values(stack, globals);
+        mark_extra(self);
+        self.finish_mark(|_| {});
+        while !self.scan_slice(usize::MAX) {}
+        self.build_plan()
+    }
+
+    // ---- pacing --------------------------------------------------------------------
+
+    /// True when the program should take a collection step now: a cycle is
+    /// running and enough was allocated since the last step, or none is and
+    /// the heap reached the threshold.
+    #[inline]
+    pub fn step_due(&self) -> bool {
+        if !self.is_running {
+            return false;
         }
-        while self.state == GCState::Propagate {
-            self.propagate_all();
+        match self.state {
+            GCState::Pause => self.bytes_allocated >= self.threshold,
+            _ => self.alloc_debt >= self.step_bytes,
         }
-        // From here the state stays Sweep until `sweep_finish`, which also
-        // makes nested collections back out instead of re-entering.
-        // Drop entries refcounting already freed and collect remaining white
-        // candidates in one pass over `self.tables`.
-        let mut white_tables: FxHashMap<*const RefCell<VmTable>, Rc<RefCell<VmTable>>> =
-            FxHashMap::default();
-        self.tables.retain(|&ptr, (weak_rc, header)| {
-            if header.color == GcColor::White0 || header.color == GcColor::White1 {
-                if let Some(rc) = weak_rc.upgrade() {
-                    white_tables.insert(ptr, rc);
-                    true
-                } else {
-                    dropped += header.size;
-                    false
-                }
-            } else {
-                let live = weak_rc.strong_count() > 0;
-                if !live {
-                    dropped += header.size;
-                }
-                live
-            }
-        });
+    }
+
+    /// The work, in slots, that `bytes` of allocation pays for.
+    pub fn work_for(&self, bytes: usize) -> usize {
+        (bytes.saturating_mul(self.step_multiplier) / 100 / 4).max(TABLE_BASE_COST)
+    }
+
+    /// Takes the allocation debt and returns the work it pays for, at least
+    /// that of one step.
+    pub fn take_step_work(&mut self) -> usize {
+        let debt = std::mem::take(&mut self.alloc_debt).max(self.step_bytes);
+        self.work_for(debt)
+    }
+
+    /// Decides, once the scan is done, which of the unmarked tables are
+    /// garbage, which must run a finalizer, and which something outside
+    /// the heap still holds.
+    pub fn build_plan(&mut self) -> SweepPlan {
+        let epoch = self.epoch;
+        let dropped = std::mem::take(&mut self.cycle_dropped);
+        let white_tables = std::mem::take(&mut self.scan_white);
         if white_tables.is_empty() {
             return SweepPlan {
                 plain: Vec::new(),
@@ -720,9 +1125,15 @@ impl GcTracker {
 
             // Live-but-weak holders: their weak entries are unmarked by design,
             // so without this their targets would look externally held.
-            if self.has_weak_tables {
-                for (weak_rc, header) in self.tables.values() {
-                    if header.color != GcColor::Black {
+            {
+                let mut weak_holders = self.weak_marked.clone();
+                weak_holders.sort_unstable();
+                weak_holders.dedup();
+                for ptr in weak_holders {
+                    let Some((weak_rc, header)) = self.tables.get(&ptr) else {
+                        continue;
+                    };
+                    if header.shade(epoch) != GcColor::Black {
                         continue;
                     }
                     let Some(rc) = weak_rc.upgrade() else {
@@ -862,7 +1273,7 @@ impl GcTracker {
         // from inside a finalizer) sees them as live instead of re-queuing.
         for (rc, _) in &queue {
             if let Some((_, header)) = self.tables.get_mut(&Rc::as_ptr(rc)) {
-                header.color = GcColor::Black;
+                header.paint(epoch, GcColor::Black);
             }
         }
 
@@ -959,8 +1370,9 @@ impl GcTracker {
                 // skips non-black tables, so a weak resurrected table
                 // keeps its entries this cycle.
                 self.pinned.remove(&ptr);
+                let epoch = self.epoch;
                 if let Some((_, h)) = self.tables.get_mut(&ptr) {
-                    h.color = self.current_white.other_white();
+                    h.whiten(epoch);
                 }
                 return (None, 0);
             }
@@ -1035,26 +1447,26 @@ impl GcTracker {
             doomed_tables.insert(Rc::as_ptr(rc));
         }
 
-        // Weak survivors to prune before any doomed object is dropped.
-        let weak_black: Vec<(Rc<RefCell<VmTable>>, bool, bool)> = if self.has_weak_tables {
-            self.tables
-                .iter()
-                .filter_map(|(_, (weak_rc, header))| {
-                    if header.color == GcColor::Black {
-                        let rc = weak_rc.upgrade()?;
-                        rc.borrow().metatable.as_ref()?;
-                        let wk = table_weak_keys(&rc);
-                        let wv = table_weak_values(&rc);
-                        (wk || wv).then_some((rc, wk, wv))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        self.has_weak_tables = !weak_black.is_empty();
+        // Weak survivors to prune before any doomed object is dropped: the
+        // weak tables marking traversed that are still black.
+        let epoch = self.epoch;
+        let mut weak_ptrs = std::mem::take(&mut self.weak_marked);
+        weak_ptrs.sort_unstable();
+        weak_ptrs.dedup();
+        let weak_black: Vec<(Rc<RefCell<VmTable>>, bool, bool)> = weak_ptrs
+            .into_iter()
+            .filter_map(|ptr| {
+                let (weak_rc, header) = self.tables.get(&ptr)?;
+                if header.shade(epoch) != GcColor::Black {
+                    return None;
+                }
+                let rc = weak_rc.upgrade()?;
+                rc.borrow().metatable.as_ref()?;
+                let wk = table_weak_keys(&rc);
+                let wv = table_weak_values(&rc);
+                (wk || wv).then_some((rc, wk, wv))
+            })
+            .collect();
 
         // Count buffer references held solely by live weak tables so buffers
         // in 0, 1, or N weak tables are decided accurately without `> 2`.
@@ -1082,15 +1494,13 @@ impl GcTracker {
 
         let mut doomed_buffers: FxHashSet<*const RefCell<VmBuffer>> = FxHashSet::default();
         let mut to_remove_buffers = Vec::new();
-        for (&ptr, (weak_buf, header)) in self.buffers.iter_mut() {
-            if header.color == GcColor::White0 || header.color == GcColor::White1 {
+        for (&ptr, (weak_buf, header)) in self.buffers.iter() {
+            if header.shade(epoch) == GcColor::White {
                 match weak_buf.upgrade() {
                     Some(rc) => {
                         let strong = Rc::strong_count(&rc) - 1;
                         let weak_refs = weak_buf_refs.get(&ptr).copied().unwrap_or(0);
-                        if strong > weak_refs {
-                            header.color = self.current_white.other_white();
-                        } else {
+                        if strong <= weak_refs {
                             doomed_buffers.insert(ptr);
                             to_remove_buffers.push(ptr);
                         }
@@ -1099,8 +1509,6 @@ impl GcTracker {
                         to_remove_buffers.push(ptr);
                     }
                 }
-            } else {
-                header.color = self.current_white.other_white();
             }
         }
 
@@ -1144,6 +1552,7 @@ impl GcTracker {
         self.sweep_buf_remove = to_remove_buffers;
         self.sweep_freed = settled_freed + dropped;
         self.sweeping = true;
+        self.state = GCState::Sweep;
     }
 
     /// Performs up to `budget` units of staged sweep work (one cleared
@@ -1187,19 +1596,61 @@ impl GcTracker {
         if !self.sweep_plain.is_empty() || !self.sweep_buf_remove.is_empty() {
             return false;
         }
-        for (_, header) in self.tables.values_mut() {
-            if header.color == GcColor::Black {
-                header.color = self.current_white.other_white();
-            }
-        }
+        // Everything marked this cycle turns white at once: no header is
+        // touched, the epoch moves on.
+        self.epoch += 1;
         self.last_freed = self.sweep_freed;
         self.sweep_freed = 0;
-        self.current_white = self.current_white.other_white();
         self.state = GCState::Pause;
         self.threshold =
             (self.bytes_allocated.saturating_mul(self.pause_multiplier) / 100).max(1024 * 1024);
         self.sweeping = false;
         true
+    }
+
+    /// Checks the tricolor invariant: no black table refers to a white one
+    /// (weak references excepted). Holds whenever the program is stopped
+    /// between slices of marking, if every store ran its barrier; for tests.
+    pub fn verify_tricolor(&self) -> Result<(), String> {
+        let epoch = self.epoch;
+        let white = |val: &Value| {
+            val.table_ptr()
+                .and_then(|p| self.tables.get(&p))
+                .is_some_and(|(_, h)| h.shade(epoch) == GcColor::White)
+        };
+        for (weak_rc, header) in self.tables.values() {
+            if header.shade(epoch) != GcColor::Black {
+                continue;
+            }
+            let Some(rc) = weak_rc.upgrade() else {
+                continue;
+            };
+            let Ok(tbl) = rc.try_borrow() else {
+                continue;
+            };
+            let weak_v = tbl.metatable.is_some() && table_weak_values(&rc);
+            let weak_k = tbl.metatable.is_some() && table_weak_keys(&rc);
+            let mut bad = tbl
+                .array
+                .iter()
+                .chain(tbl.fields.values())
+                .any(|v| !weak_v && white(v));
+            if let Some(general) = &tbl.general {
+                bad |= general
+                    .values()
+                    .any(|(k, v)| (!weak_k && white(k)) || (!weak_v && white(v)));
+            }
+            if let Some(mt) = &tbl.metatable
+                && let Some((_, h)) = self.tables.get(&Rc::as_ptr(mt))
+                && h.shade(epoch) == GcColor::White
+            {
+                bad = true;
+            }
+            if bad {
+                return Err("a black table refers to a white one".to_string());
+            }
+        }
+        Ok(())
     }
 
     pub fn sweep_finish(
@@ -1381,32 +1832,210 @@ mod tests {
         );
     }
 
+    fn color_of(gc: &GcTracker, rc: &Rc<RefCell<VmTable>>) -> GcColor {
+        let (_, header) = gc.tables.get(&Rc::as_ptr(rc)).expect("tracked table");
+        header.shade(gc.epoch)
+    }
+
     #[test]
     fn test_gc_write_barrier() {
         let mut gc = GcTracker::new();
 
         let parent_rc = Rc::new(RefCell::new(VmTable::new()));
         gc.register_table(&parent_rc);
-        gc.flush_young();
-
-        let p_ptr = Rc::as_ptr(&parent_rc);
-        if let Some((_, h)) = gc.tables.get_mut(&p_ptr) {
-            h.color = GcColor::Black;
-        }
-
         let child_rc = Rc::new(RefCell::new(VmTable::new()));
         gc.register_table(&child_rc);
-        gc.flush_young();
+        gc.begin_cycle();
+
+        let p_ptr = Rc::as_ptr(&parent_rc);
+        let epoch = gc.epoch;
+        if let Some((_, h)) = gc.tables.get_mut(&p_ptr) {
+            h.paint(epoch, GcColor::Black);
+        }
 
         let parent_val = Value::table(parent_rc.clone());
         let child_val = Value::table(child_rc.clone());
 
         gc.write_barrier(&parent_val, &child_val);
 
-        if let Some((_, h)) = gc.tables.get(&p_ptr) {
-            assert_eq!(h.color, GcColor::Gray);
-        }
+        assert_eq!(color_of(&gc, &parent_rc), GcColor::Gray);
         assert_eq!(gc.gray_stack.len(), 1);
+    }
+
+    #[test]
+    fn test_gc_write_barrier_is_off_outside_marking() {
+        let mut gc = GcTracker::new();
+        let parent_rc = Rc::new(RefCell::new(VmTable::new()));
+        let child_rc = Rc::new(RefCell::new(VmTable::new()));
+        gc.register_table(&parent_rc);
+        gc.register_table(&child_rc);
+        gc.flush_young();
+        let epoch = gc.epoch;
+        let p_ptr = Rc::as_ptr(&parent_rc);
+        if let Some((_, h)) = gc.tables.get_mut(&p_ptr) {
+            h.paint(epoch, GcColor::Black);
+        }
+        gc.write_barrier(
+            &Value::table(parent_rc.clone()),
+            &Value::table(child_rc.clone()),
+        );
+        assert_eq!(color_of(&gc, &parent_rc), GcColor::Black);
+        assert!(gc.gray_stack.is_empty());
+    }
+
+    /// A chain root -> t1 -> ... -> tN, rooted on the stack.
+    fn build_chain(gc: &mut GcTracker, n: usize) -> (Vec<Value>, Rc<RefCell<VmTable>>) {
+        let root = Rc::new(RefCell::new(VmTable::new()));
+        gc.register_table(&root);
+        let mut prev = root.clone();
+        for _ in 0..n {
+            let next = Rc::new(RefCell::new(VmTable::new()));
+            gc.register_table(&next);
+            prev.borrow_mut()
+                .set_str("next", Value::table(next.clone()));
+            prev = next;
+        }
+        (vec![Value::table(root.clone())], root)
+    }
+
+    /// The classic barrier bug: marking has blackened the root, then the
+    /// program stores a brand new table into it and drops its own reference.
+    /// With the barrier the table is marked by the end; without it the
+    /// collector would never see it (only the reference counts save it).
+    fn mutate_during_marking(with_barrier: bool) -> (GcTracker, Rc<RefCell<VmTable>>, bool) {
+        let mut gc = GcTracker::new();
+        let globals = crate::vm::hash::new_map();
+        let (stack, root) = build_chain(&mut gc, 50);
+        gc.begin_cycle();
+        gc.mark_root_values(&stack, &globals);
+        assert!(!gc.propagate_n(1), "one slot of work cannot finish a chain");
+        assert_eq!(color_of(&gc, &root), GcColor::Black);
+
+        let fresh = Rc::new(RefCell::new(VmTable::new()));
+        gc.register_table(&fresh);
+        fresh.borrow_mut().set_str("payload", Value::small_int(7));
+        if with_barrier {
+            gc.write_barrier(&Value::table(root.clone()), &Value::table(fresh.clone()));
+        }
+        root.borrow_mut()
+            .set_str("fresh", Value::table(fresh.clone()));
+
+        gc.finish_mark(|gc| gc.mark_root_values(&stack, &globals));
+        let clean = gc.verify_tricolor().is_ok();
+        (gc, fresh, clean)
+    }
+
+    #[test]
+    fn test_gc_barrier_keeps_new_object_stored_in_black_table() {
+        let (gc, fresh, clean) = mutate_during_marking(true);
+        assert!(clean, "a black table points at a white one");
+        assert_eq!(color_of(&gc, &fresh), GcColor::Black);
+    }
+
+    #[test]
+    fn test_gc_missing_barrier_is_detected() {
+        // Control: the checks above do fail when the barrier is skipped.
+        let (gc, fresh, clean) = mutate_during_marking(false);
+        assert!(!clean);
+        assert_eq!(color_of(&gc, &fresh), GcColor::White);
+    }
+
+    #[test]
+    fn test_gc_mutating_old_objects_while_marking_in_slices() {
+        // Stress: between every slice of marking, point an old (probably
+        // black) table at a new one and cut the old reference away. No new
+        // table may be lost, and no black table may end up pointing at a
+        // white one.
+        let mut gc = GcTracker::new();
+        let globals = crate::vm::hash::new_map();
+        let (stack, root) = build_chain(&mut gc, 200);
+        let mut olds: Vec<Rc<RefCell<VmTable>>> = Vec::new();
+        {
+            let mut cur = root.clone();
+            loop {
+                olds.push(cur.clone());
+                let next = cur.borrow().fields.get("next").cloned();
+                match next.and_then(|v| v.as_table().map(|t| t.to_rc())) {
+                    Some(n) => cur = n,
+                    None => break,
+                }
+            }
+        }
+        gc.begin_cycle();
+        gc.mark_root_values(&stack, &globals);
+        let mut news = Vec::new();
+        let mut i = 0;
+        while !gc.propagate_n(1) {
+            // Mutate for a while only: a black holder grayed on every slice
+            // would keep marking from ever finishing.
+            if i < 100 {
+                let holder = olds[i % olds.len()].clone();
+                i += 1;
+                let fresh = Rc::new(RefCell::new(VmTable::new()));
+                gc.register_table(&fresh);
+                gc.write_barrier(&Value::table(holder.clone()), &Value::table(fresh.clone()));
+                holder
+                    .borrow_mut()
+                    .set_str(&format!("n{i}"), Value::table(fresh.clone()));
+                news.push(Rc::downgrade(&fresh));
+            }
+        }
+        gc.finish_mark(|gc| gc.mark_root_values(&stack, &globals));
+        assert!(gc.verify_tricolor().is_ok());
+        while !gc.scan_slice(3) {}
+        let plan = gc.build_plan();
+        assert!(plan.plain.is_empty(), "nothing here is garbage");
+        let SweepPlan { plain, dropped, .. } = plan;
+        gc.sweep_finish(plain, dropped, Vec::new(), 0);
+        assert!(news.iter().all(|w| w.upgrade().is_some()));
+        assert_eq!(news.len(), 100);
+        drop(olds);
+    }
+
+    #[test]
+    fn test_gc_sliced_cycle_matches_full_collection() {
+        let (mut g1, s1, gl1) = build_mixed_heap();
+        let full = collect_all(&mut g1, &s1, &gl1);
+
+        let (mut g2, s2, gl2) = build_mixed_heap();
+        g2.begin_cycle();
+        g2.mark_root_values(&s2, &gl2);
+        while !g2.propagate_n(1) {}
+        g2.finish_mark(|gc| gc.mark_root_values(&s2, &gl2));
+        assert_eq!(g2.state, GCState::Scan);
+        while !g2.scan_slice(1) {}
+        let SweepPlan { plain, dropped, .. } = g2.build_plan();
+        g2.sweep_begin(plain, dropped, Vec::new(), 0);
+        assert_eq!(g2.state, GCState::Sweep);
+        while !g2.sweep_slice(1) {}
+        assert_eq!(g2.state, GCState::Pause);
+        assert_eq!(g2.last_freed, full);
+        assert_eq!(tracked(&g1), tracked(&g2));
+        assert_eq!(g1.bytes_allocated, g2.bytes_allocated);
+    }
+
+    #[test]
+    fn test_gc_abort_restarts_cleanly() {
+        let (mut gc, stack, globals) = build_mixed_heap();
+        gc.begin_cycle();
+        gc.mark_root_values(&stack, &globals);
+        assert!(!gc.propagate_n(1));
+        gc.abort_cycle();
+        assert_eq!(gc.state, GCState::Pause);
+        assert!(gc.gray_stack.is_empty());
+        let freed = collect_all(&mut gc, &stack, &globals);
+        let (mut fresh, fstack, fglobals) = build_mixed_heap();
+        assert_eq!(freed, collect_all(&mut fresh, &fstack, &fglobals));
+        assert!(freed > 0);
+    }
+
+    #[test]
+    fn test_gc_epoch_flip_whitens_everything_without_a_walk() {
+        let (mut gc, stack, globals) = build_mixed_heap();
+        collect_all(&mut gc, &stack, &globals);
+        for (_, header) in gc.tables.values() {
+            assert_eq!(header.shade(gc.epoch), GcColor::White);
+        }
     }
 
     /// Builds a tracker with: a rooted cycle, an unrooted garbage cycle,
@@ -1484,7 +2113,6 @@ mod tests {
         assert_eq!(tracked(&g1), tracked(&g2));
         assert_eq!(g1.bytes_allocated, g2.bytes_allocated);
         assert_eq!(g1.last_freed, g2.last_freed);
-        assert_eq!(g1.current_white, g2.current_white);
         assert_eq!(g1.state, g2.state);
     }
 
