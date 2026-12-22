@@ -1,0 +1,80 @@
+local crypto = require("@neyuki/crypto")
+local string = require("@neyuki/string")
+
+local app = "neyuki-test-si-" .. crypto.uuid()
+
+-- Primary acquire
+local inst = os.singleInstance(app)
+assert(inst != nil, "primary acquire should return an instance handle")
+assert(inst:isOpen() == true, "primary instance should start open")
+assert(inst:poll() == nil, "initial poll should return nil")
+
+-- Secondary signal with message
+local dup = os.singleInstance(app, "open:hello.txt")
+assert(dup == nil, "secondary call with message should return nil")
+local ev = inst:poll()
+assert(ev != nil, "poll should return queued activation")
+assert(ev.message == "open:hello.txt", "activation should carry message")
+assert(type(ev.args) == "table", "activation should include args table")
+assert(inst:poll() == nil, "queue should be empty after poll")
+
+-- Secondary signal without message
+assert(os.singleInstance(app) == nil, "secondary call without message should return nil")
+local ev2 = inst:poll()
+assert(ev2 != nil and ev2.message == nil, "activation without message should have nil message")
+assert(type(ev2.args) == "table", "activation without message should include args table")
+
+-- wait timeout returns nil
+assert(inst:wait(0.02) == nil, "wait should return nil when timed out")
+
+-- wait receives activation from another task
+local got = nil
+local done = false
+task.spawn(function()
+    got = inst:wait(5)
+    done = true
+end)
+task.spawn(function()
+    task.wait(0.02)
+    assert(os.singleInstance(app, "wake-from-task") == nil, "task signal should return nil")
+end)
+while not done do
+    task.wait(0.01)
+end
+assert(got != nil and got.message == "wake-from-task", "wait should receive activation")
+
+-- Idempotent double close
+inst:close()
+inst:close()
+assert(inst:isOpen() == false, "closed instance should report isOpen() == false")
+assert(inst:poll() == nil, "closed instance poll should return nil")
+assert(inst:wait(0.01) == nil, "closed instance wait should return nil")
+
+-- Re-acquire after close succeeds as new primary
+local inst2 = os.singleInstance(app)
+assert(inst2 != nil and inst2:isOpen() == true, "re-acquire after close should succeed")
+
+-- Queue full reports error instead of silently dropping
+for i = 1, 64 do
+    assert(os.singleInstance(app, "msg-" .. tostring(i)) == nil, "queued signal " .. tostring(i))
+end
+local okFull, errFull = pcall(os.singleInstance, app, "overflow")
+assert(not okFull, "65th queued signal should fail when queue is full")
+assert(
+    string.find(errFull, "queue is full", 1, true) != nil,
+    "expected queue-full error, got: " .. tostring(errFull)
+)
+local popped = inst2:poll()
+assert(popped != nil and popped.message == "msg-1", "poll should pop oldest activation")
+assert(os.singleInstance(app, "after-pop") == nil, "signal should succeed after popping one")
+
+inst2:close()
+assert(inst2:isOpen() == false, "second instance should close cleanly")
+
+-- Invalid arguments
+assert(not pcall(os.singleInstance, ""), "empty appName should error")
+assert(not pcall(os.singleInstance, "bad/name"), "appName with slash should error")
+assert(not pcall(os.singleInstance, app, 123), "non-string message should error")
+assert(not pcall(inst2.wait, inst2, -1), "negative wait timeout should error")
+
+print("[pass] singleInstance")
