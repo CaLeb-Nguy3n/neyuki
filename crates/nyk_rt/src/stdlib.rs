@@ -19,7 +19,7 @@ use crate::args::{set_field, table_of};
 use crate::{Func, NATIVES, NativeEntry, NykVal, Table};
 use crate::{
     bitlib, bufferlib, corolib, cryptolib, csvlib, fslib, httplib, iolib, jsonlib, mathlib, netlib,
-    oslib, strlib, tablelib, tasklib, tomllib, utf8lib, yamllib,
+    oslib, single_instance, strlib, tablelib, tasklib, tomllib, utf8lib, yamllib,
 };
 
 /// A library function: `"<lib>.<name>"` goes into that library's table.
@@ -221,6 +221,7 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     lib!("os.getenv", oslib::getenv),
     lib!("os.protect", oslib::protect),
     lib!("os.run", oslib::run),
+    lib!("os.singleInstance", oslib::single_instance),
     lib!("os.sleep", oslib::sleep),
     lib!("os.spawn", oslib::spawn),
     lib!("os.time", oslib::time),
@@ -260,6 +261,10 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     lib!("process.wait", netlib::process_wait),
     lib!("process.kill", netlib::process_kill),
     lib!("process.isRunning", netlib::process_is_running),
+    lib!("singleInstance.poll", single_instance::poll),
+    lib!("singleInstance.wait", single_instance::wait),
+    lib!("singleInstance.isOpen", single_instance::is_open),
+    lib!("singleInstance.close", single_instance::close),
     // @neyuki/crypto
     intrinsic!("__crypto_hash", cryptolib::hash),
     intrinsic!("__crypto_hmac", cryptolib::hmac),
