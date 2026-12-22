@@ -1,6 +1,7 @@
 //! Statement parsing.
 
 use super::action_helper::ActionHelper;
+use super::case_pattern::parse_pattern_test;
 use super::expr::{parse_expr, parse_header_expr};
 use super::types::{read_alias_type, read_field_type, read_type_annotation};
 use super::{BlockMark, Parser};
@@ -2023,7 +2024,13 @@ fn parse_match_inner(parser: &mut Parser, as_expr: bool) -> Result<Stmt, String>
             parser.expect_symbol(":")?;
             default_body = Some(parse_case_body(parser, close, as_expr)?);
         } else if parser.match_word("case") {
-            if parser.match_word("_") {
+            let is_default = parser.check_word("_")
+                && parser
+                    .tokens
+                    .get(parser.pos + 1)
+                    .is_some_and(|t| t.kind == "symbol" && t.value == ":");
+            if is_default {
+                parser.pos += 1;
                 defaults.push(Span::new(case_start, parser.current_loc()));
                 parser.expect_symbol(":")?;
                 default_body = Some(parse_case_body(parser, close, as_expr)?);
@@ -2097,12 +2104,10 @@ fn parse_match_inner(parser: &mut Parser, as_expr: bool) -> Result<Stmt, String>
 
     // A value no case fits is a bug when the cases are variants of an enum, so
     // it raises an error instead of skipping the `match`.
-    let matches_variants = match_cases
-        .iter()
-        .any(|case| matches!(case.pattern, Pattern::Variant { .. }));
+    let matches_variants = match_cases.iter().any(|case| case.pattern.has_variant());
     let has_catch_all = match_cases
         .iter()
-        .any(|case| !case.guarded && matches!(case.pattern, Pattern::Binding(_)));
+        .any(|case| !case.guarded && case.pattern.is_catch_all());
     if matches_variants && default_body.is_none() && !has_catch_all {
         let message = Expr::Binary {
             left: Box::new(Expr::string("no case matched value ")),
@@ -2177,293 +2182,8 @@ fn parse_match_inner(parser: &mut Parser, as_expr: bool) -> Result<Stmt, String>
     ))
 }
 
-fn parse_pattern_test(
-    parser: &mut Parser,
-    match_var_name: &str,
-) -> Result<(Expr, Vec<Stmt>, Pattern), String> {
-    let match_var = || Expr::Variable {
-        name: match_var_name.to_string(),
-        id: NodeId::next(),
-    };
-
-    if parser.match_keyword("true") {
-        let cond = Expr::Binary {
-            left: Box::new(match_var()),
-            op: crate::ast::op::BinOp::Eq,
-            right: Box::new(Expr::bool(true)),
-            id: NodeId::next(),
-        };
-        return Ok((cond, Vec::new(), Pattern::Literal(Literal::Bool(true))));
-    }
-    if parser.match_keyword("false") {
-        let cond = Expr::Binary {
-            left: Box::new(match_var()),
-            op: crate::ast::op::BinOp::Eq,
-            right: Box::new(Expr::bool(false)),
-            id: NodeId::next(),
-        };
-        return Ok((cond, Vec::new(), Pattern::Literal(Literal::Bool(false))));
-    }
-    if parser.match_keyword("nil") {
-        let cond = Expr::Binary {
-            left: Box::new(match_var()),
-            op: crate::ast::op::BinOp::Eq,
-            right: Box::new(Expr::nil()),
-            id: NodeId::next(),
-        };
-        return Ok((cond, Vec::new(), Pattern::Literal(Literal::Nil)));
-    }
-
-    if parser.peek().kind == "number" || parser.peek().kind == "string" {
-        let lit_expr = parse_expr(parser)?;
-        let pattern = match &lit_expr {
-            Expr::Literal { value, .. } => Pattern::Literal(value.clone()),
-            _ => Pattern::Computed,
-        };
-        let cond = Expr::Binary {
-            left: Box::new(match_var()),
-            op: crate::ast::op::BinOp::Eq,
-            right: Box::new(lit_expr),
-            id: NodeId::next(),
-        };
-        return Ok((cond, Vec::new(), pattern));
-    }
-
-    let name_start = parser.current_loc();
-    let first_name = parser.expect_name()?;
-    if parser.match_symbol(".") {
-        let second_name = parser.expect_name()?;
-        if parser.match_symbol("(") {
-            parse_variant_pattern_args(parser, match_var_name, Some(&first_name), &second_name)
-        } else {
-            let pattern = Pattern::Variant {
-                enum_name: Some(first_name.clone()),
-                variant: second_name.clone(),
-                args: None,
-            };
-            let is_table = Expr::Binary {
-                left: Box::new(Expr::Call {
-                    callee: Box::new(Expr::Variable {
-                        name: "type".to_string(),
-                        id: NodeId::next(),
-                    }),
-                    args: vec![match_var()],
-                    id: NodeId::next(),
-                }),
-                op: crate::ast::op::BinOp::Eq,
-                right: Box::new(Expr::string("table")),
-                id: NodeId::next(),
-            };
-            let check_variant = Expr::Binary {
-                left: Box::new(Expr::Member {
-                    object: Box::new(match_var()),
-                    field: "__variant".to_string(),
-                    id: NodeId::next(),
-                }),
-                op: crate::ast::op::BinOp::Eq,
-                right: Box::new(Expr::string(second_name.clone())),
-                id: NodeId::next(),
-            };
-            let check_enum = Expr::Binary {
-                left: Box::new(Expr::Member {
-                    object: Box::new(match_var()),
-                    field: "__enum".to_string(),
-                    id: NodeId::next(),
-                }),
-                op: crate::ast::op::BinOp::Eq,
-                right: Box::new(Expr::string(first_name.clone())),
-                id: NodeId::next(),
-            };
-            let table_cond = Expr::Binary {
-                left: Box::new(Expr::Binary {
-                    left: Box::new(is_table),
-                    op: crate::ast::op::BinOp::And,
-                    right: Box::new(check_variant),
-                    id: NodeId::next(),
-                }),
-                op: crate::ast::op::BinOp::And,
-                right: Box::new(check_enum),
-                id: NodeId::next(),
-            };
-            let direct_eq = Expr::Binary {
-                left: Box::new(match_var()),
-                op: crate::ast::op::BinOp::Eq,
-                right: Box::new(Expr::Member {
-                    object: Box::new(Expr::Variable {
-                        name: first_name,
-                        id: NodeId::next(),
-                    }),
-                    field: second_name,
-                    id: NodeId::next(),
-                }),
-                id: NodeId::next(),
-            };
-            let cond = Expr::Binary {
-                left: Box::new(table_cond),
-                op: crate::ast::op::BinOp::Or,
-                right: Box::new(direct_eq),
-                id: NodeId::next(),
-            };
-            Ok((cond, Vec::new(), pattern))
-        }
-    } else if parser.match_symbol("(") {
-        parse_variant_pattern_args(parser, match_var_name, None, &first_name)
-    } else {
-        let cond = Expr::bool(true);
-        let id = NodeId::next();
-        parser
-            .match_pool
-            .insert_binding(id, name_span(name_start, &first_name));
-        let binding = Stmt::Local {
-            name: first_name.clone(),
-            is_const: false,
-            is_global: false,
-            type_name: None,
-            initializer: Some(match_var()),
-            id,
-        };
-        Ok((cond, vec![binding], Pattern::Binding(first_name)))
-    }
-}
-
-fn parse_variant_pattern_args(
-    parser: &mut Parser,
-    match_var_name: &str,
-    enum_name: Option<&str>,
-    variant_name: &str,
-) -> Result<(Expr, Vec<Stmt>, Pattern), String> {
-    let match_var = || Expr::Variable {
-        name: match_var_name.to_string(),
-        id: NodeId::next(),
-    };
-
-    let is_table = Expr::Binary {
-        left: Box::new(Expr::Call {
-            callee: Box::new(Expr::Variable {
-                name: "type".to_string(),
-                id: NodeId::next(),
-            }),
-            args: vec![match_var()],
-            id: NodeId::next(),
-        }),
-        op: crate::ast::op::BinOp::Eq,
-        right: Box::new(Expr::string("table")),
-        id: NodeId::next(),
-    };
-
-    let check_variant = Expr::Binary {
-        left: Box::new(Expr::Member {
-            object: Box::new(match_var()),
-            field: "__variant".to_string(),
-            id: NodeId::next(),
-        }),
-        op: crate::ast::op::BinOp::Eq,
-        right: Box::new(Expr::string(variant_name)),
-        id: NodeId::next(),
-    };
-
-    let mut condition = Expr::Binary {
-        left: Box::new(is_table),
-        op: crate::ast::op::BinOp::And,
-        right: Box::new(check_variant),
-        id: NodeId::next(),
-    };
-
-    if let Some(ename) = enum_name {
-        let check_enum = Expr::Binary {
-            left: Box::new(Expr::Member {
-                object: Box::new(match_var()),
-                field: "__enum".to_string(),
-                id: NodeId::next(),
-            }),
-            op: crate::ast::op::BinOp::Eq,
-            right: Box::new(Expr::string(ename)),
-            id: NodeId::next(),
-        };
-        condition = Expr::Binary {
-            left: Box::new(condition),
-            op: crate::ast::op::BinOp::And,
-            right: Box::new(check_enum),
-            id: NodeId::next(),
-        };
-    }
-
-    let mut bindings = Vec::new();
-    let mut args = Vec::new();
-    let mut arg_idx = 1;
-
-    if !parser.check_symbol(")") {
-        loop {
-            if parser.match_word("_") {
-                args.push(PatternArg::Any);
-            } else if parser.peek().kind == "number"
-                || parser.peek().kind == "string"
-                || parser.check_keyword("true")
-                || parser.check_keyword("false")
-                || parser.check_keyword("nil")
-            {
-                let lit = parse_expr(parser)?;
-                args.push(match &lit {
-                    Expr::Literal { value, .. } => PatternArg::Literal(value.clone()),
-                    _ => PatternArg::Computed,
-                });
-                let field_access = Expr::Index {
-                    object: Box::new(match_var()),
-                    index: Box::new(Expr::int(arg_idx as i64)),
-                    id: NodeId::next(),
-                };
-                let check_lit = Expr::Binary {
-                    left: Box::new(field_access),
-                    op: crate::ast::op::BinOp::Eq,
-                    right: Box::new(lit),
-                    id: NodeId::next(),
-                };
-                condition = Expr::Binary {
-                    left: Box::new(condition),
-                    op: crate::ast::op::BinOp::And,
-                    right: Box::new(check_lit),
-                    id: NodeId::next(),
-                };
-            } else {
-                let name_start = parser.current_loc();
-                let var_name = parser.expect_name()?;
-                args.push(PatternArg::Any);
-                let field_access = Expr::Index {
-                    object: Box::new(match_var()),
-                    index: Box::new(Expr::int(arg_idx as i64)),
-                    id: NodeId::next(),
-                };
-                let id = NodeId::next();
-                parser
-                    .match_pool
-                    .insert_binding(id, name_span(name_start, &var_name));
-                bindings.push(Stmt::Local {
-                    name: var_name,
-                    is_const: false,
-                    is_global: false,
-                    type_name: None,
-                    initializer: Some(field_access),
-                    id,
-                });
-            }
-            arg_idx += 1;
-            if !parser.match_symbol(",") {
-                break;
-            }
-        }
-    }
-    parser.expect_symbol(")")?;
-
-    let pattern = Pattern::Variant {
-        enum_name: enum_name.map(str::to_string),
-        variant: variant_name.to_string(),
-        args: Some(args),
-    };
-    Ok((condition, bindings, pattern))
-}
-
 /// The span of `name`, which starts at `start`.
-fn name_span(start: SourceLocation, name: &str) -> Span {
+pub(super) fn name_span(start: SourceLocation, name: &str) -> Span {
     let end = SourceLocation::new(start.line, start.column + name.chars().count() as u32);
     Span::new(start, end)
 }

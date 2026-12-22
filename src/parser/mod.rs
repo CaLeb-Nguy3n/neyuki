@@ -1,6 +1,7 @@
 //! The parser.
 
 pub mod action_helper;
+mod case_pattern;
 pub mod error;
 pub mod expr;
 pub mod readline;

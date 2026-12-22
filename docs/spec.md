@@ -140,13 +140,24 @@ MatchCase       ::= "case" Pattern [ "if" Expr ] ":" StatementList
 MatchDefault    ::= "default" ":" StatementList
                   | "case" "_" ":" StatementList
 
-Pattern         ::= LiteralPattern
+Pattern         ::= PrimaryPattern { "|" PrimaryPattern }
+                    (* an or-pattern: every alternative binds the same names *)
+PrimaryPattern  ::= LiteralPattern
+                  | RangePattern
                   | VariablePattern
                   | VariantPattern
+                  | StructPattern
                   | WildcardPattern
 LiteralPattern  ::= Literal
+                    (* the operand is parsed above ".." and "|", so "1 + 1" is one value *)
+RangePattern    ::= [ "-" ] NUMBER ".." [ "-" ] NUMBER
+                    (* inclusive on both ends, like "for i = a, b"; the start is not
+                       greater than the end *)
 VariablePattern ::= IDENTIFIER
-VariantPattern  ::= IDENTIFIER "." IDENTIFIER [ "(" [ PatternList ] ")" ]
+VariantPattern  ::= [ IDENTIFIER "." ] IDENTIFIER [ "(" [ PatternList ] ")" ]
+StructPattern   ::= IDENTIFIER { "." IDENTIFIER } "{" [ FieldPatterns ] "}"
+FieldPatterns   ::= FieldPattern { "," FieldPattern } [ "," ] [ ".." ]
+FieldPattern    ::= IDENTIFIER [ "=" Pattern ]
 WildcardPattern ::= "_"
 PatternList     ::= Pattern { "," Pattern }
 

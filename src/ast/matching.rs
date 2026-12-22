@@ -88,7 +88,8 @@ pub enum PatternArg {
     /// `_` or a name: any value.
     Any,
     Literal(Literal),
-    /// A computed value such as `1 + n`, known only when the program runs.
+    /// A computed value such as `1 + n`, or any other pattern that fits only
+    /// some values (a range, an or-pattern, a nested variant).
     Computed,
 }
 
@@ -96,7 +97,23 @@ pub enum PatternArg {
 pub enum Pattern {
     /// A name, which binds any value.
     Binding(String),
+    /// `_` inside another pattern: any value, bound to nothing.
+    Any,
     Literal(Literal),
+    /// `lo..hi`: every number from `lo` to `hi`, both included. Both are `Int`
+    /// or `Float` literals with `lo <= hi`.
+    Range {
+        lo: Literal,
+        hi: Literal,
+    },
+    /// `A | B | C`: a value that fits any alternative. At least two.
+    Or(Vec<Pattern>),
+    /// `Point { x, y = py }`: an instance of that struct whose named fields
+    /// fit their patterns. Fields the pattern doesn't name are not looked at.
+    Struct {
+        name: String,
+        fields: Vec<(String, Pattern)>,
+    },
     /// A computed value such as `1 + n`, known only when the program runs.
     Computed,
     Variant {
@@ -107,6 +124,47 @@ pub enum Pattern {
         /// a value equal to that field.
         args: Option<Vec<PatternArg>>,
     },
+}
+
+impl Pattern {
+    /// Whether the pattern fits every value: a name or `_`, or an or-pattern
+    /// with one of those as an alternative.
+    pub fn is_catch_all(&self) -> bool {
+        match self {
+            Pattern::Binding(_) | Pattern::Any => true,
+            Pattern::Or(alts) => alts.iter().any(Pattern::is_catch_all),
+            _ => false,
+        }
+    }
+
+    /// Whether the pattern, or an alternative of it, names an enum variant.
+    pub fn has_variant(&self) -> bool {
+        match self {
+            Pattern::Variant { .. } => true,
+            Pattern::Or(alts) => alts.iter().any(Pattern::has_variant),
+            _ => false,
+        }
+    }
+
+    /// The alternatives of an or-pattern, or the pattern itself.
+    pub fn alternatives(&self) -> &[Pattern] {
+        match self {
+            Pattern::Or(alts) => alts,
+            _ => std::slice::from_ref(self),
+        }
+    }
+}
+
+/// Orders two number literals (`Int` or `Float`) by value.
+pub fn compare_numbers(a: &Literal, b: &Literal) -> Option<std::cmp::Ordering> {
+    use num_traits::ToPrimitive;
+    match (a, b) {
+        (Literal::Int(a), Literal::Int(b)) => Some(a.cmp(b)),
+        (Literal::Int(a), Literal::Float(b)) => a.to_f64()?.partial_cmp(b),
+        (Literal::Float(a), Literal::Int(b)) => a.partial_cmp(&b.to_f64()?),
+        (Literal::Float(a), Literal::Float(b)) => a.partial_cmp(b),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

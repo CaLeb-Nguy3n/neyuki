@@ -65,7 +65,7 @@ pub(super) fn methods_of(statements: &[Stmt], name: &str) -> Vec<String> {
 }
 
 /// The fields of `decl` as a message for a diagnostic's help line.
-fn declared_fields(decl: &StructDecl) -> String {
+pub(super) fn declared_fields(decl: &StructDecl) -> String {
     if decl.fields.is_empty() {
         return format!("struct '{}' declares no fields", decl.name);
     }

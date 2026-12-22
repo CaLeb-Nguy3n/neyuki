@@ -1336,6 +1336,14 @@ mod tests {
     }
 
     #[test]
+    fn test_or_range_and_struct_patterns_keep_their_form() {
+        let src = "struct P { x, y }\nmatch v {\n    case 1 | 2:\n        print(1)\n    case -3..-1:\n        print(2)\n    case P { x, y = 1..2 | 5, .. }:\n        print(x)\n    default:\n        print(0)\n}\n";
+        for style in [BlockStyle::Braces, BlockStyle::ThenEnd] {
+            assert_eq!(format_source_styled(src, style).unwrap(), src);
+        }
+    }
+
+    #[test]
     fn test_block_style_mixed_nesting() {
         let src = "local function f(xs) {\n    for i, x in xs do\n        if x then\n            print(x)\n        end\n    end\n}\n";
         let plain = format_source_styled(src, BlockStyle::ThenEnd).unwrap();

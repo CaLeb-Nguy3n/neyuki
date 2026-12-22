@@ -7,16 +7,18 @@
 //! be something else entirely, and a `match` on numbers or strings is never
 //! asked for one.
 
+use std::cmp::Ordering;
 use std::rc::Rc;
 
 use crate::ast::literal::Literal;
 use crate::ast::matching::{
-    EnumDecl, EnumVariant, MatchCase, MatchDecl, Pattern, PatternArg as Arg,
+    EnumDecl, EnumVariant, MatchCase, MatchDecl, Pattern, PatternArg as Arg, compare_numbers,
 };
 use crate::ast::stmt::Stmt;
 use crate::diagnostics::diagnostic::Diagnostic;
 use crate::diagnostics::error_code::ErrorCode;
 use crate::sema::analyzer::SemanticAnalyzer;
+use crate::sema::structs::declared_fields;
 
 /// How many missing variants a message names before it only counts the rest.
 const MAX_LISTED: usize = 4;
@@ -24,6 +26,7 @@ const MAX_LISTED: usize = 4;
 impl<'a> SemanticAnalyzer<'a> {
     #[inline(never)]
     pub(super) fn check_match(&mut self, stmt: &Stmt, decl: &MatchDecl) {
+        self.check_struct_patterns(decl);
         if !self.allows_rule(stmt, "unreachable") {
             self.check_case_reachability(decl);
         }
@@ -31,7 +34,69 @@ impl<'a> SemanticAnalyzer<'a> {
         // not silence; `default` is the way out. Only the boolean warning can
         // be allowed.
         let allowed = self.allows_rule(stmt, "non_exhaustive");
-        self.check_exhaustiveness(decl, allowed);
+        // An or-pattern handles what each of its alternatives does, so the
+        // coverage check reads one case per alternative.
+        let flat = MatchDecl {
+            span: decl.span,
+            cases: decl
+                .cases
+                .iter()
+                .flat_map(|case| {
+                    case.pattern.alternatives().iter().map(|alt| MatchCase {
+                        pattern: alt.clone(),
+                        guarded: case.guarded,
+                        span: case.span,
+                    })
+                })
+                .collect(),
+            defaults: decl.defaults.clone(),
+        };
+        self.check_exhaustiveness(&flat, allowed);
+    }
+
+    /// Reports a struct pattern that names a field its struct doesn't have.
+    fn check_struct_patterns(&mut self, decl: &MatchDecl) {
+        for case in &decl.cases {
+            let mut unknown = Vec::new();
+            self.unknown_struct_fields(&case.pattern, &mut unknown);
+            for (struct_decl, field) in unknown {
+                let diag = Diagnostic::error(format!(
+                    "struct '{}' has no field '{}'",
+                    struct_decl.name, field
+                ))
+                .with_code(ErrorCode::E0003)
+                .with_label(
+                    self.diagnostic_span(case.span),
+                    format!("'{}' is not a field of '{}'", field, struct_decl.name),
+                )
+                .with_help(declared_fields(&struct_decl));
+                self.diagnostics.push(diag);
+            }
+        }
+    }
+
+    fn unknown_struct_fields(
+        &self,
+        pattern: &Pattern,
+        out: &mut Vec<(Rc<crate::ast::matching::StructDecl>, String)>,
+    ) {
+        match pattern {
+            Pattern::Or(alts) => alts
+                .iter()
+                .for_each(|alt| self.unknown_struct_fields(alt, out)),
+            Pattern::Struct { name, fields } => {
+                let known = self.struct_named(name);
+                for (field, sub) in fields {
+                    if let Some(decl) = &known
+                        && decl.field(field).is_none()
+                    {
+                        out.push((decl.clone(), field.clone()));
+                    }
+                    self.unknown_struct_fields(sub, out);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn check_case_reachability(&mut self, decl: &MatchDecl) {
@@ -47,7 +112,7 @@ impl<'a> SemanticAnalyzer<'a> {
                         self.diagnostic_span(prev.span),
                         "already matches every such value",
                     )
-            } else if let Some((name, variant)) = self.unknown_variant(&case.pattern) {
+            } else if let Some((name, variant)) = self.unknown_variant_of_case(&case.pattern) {
                 Diagnostic::warning("unreachable case").with_label(
                     span,
                     format!("enum '{}' has no variant '{}'", name, variant),
@@ -216,11 +281,53 @@ impl<'a> SemanticAnalyzer<'a> {
         (!known).then_some((name.as_str(), variant.as_str()))
     }
 
+    /// Like `unknown_variant`, for a case that can only run through
+    /// alternatives that all name such a variant.
+    fn unknown_variant_of_case<'p>(&self, pattern: &'p Pattern) -> Option<(&'p str, &'p str)> {
+        let alts = pattern.alternatives();
+        let first = self.unknown_variant(alts.first()?)?;
+        alts.iter()
+            .all(|alt| self.unknown_variant(alt).is_some())
+            .then_some(first)
+    }
+
     /// Whether every value that matches `later` also matches `earlier`.
     fn covers(&self, earlier: &Pattern, later: &Pattern) -> bool {
+        if let Pattern::Or(alts) = later {
+            return alts.iter().all(|alt| self.covers(earlier, alt));
+        }
+        if let Pattern::Or(alts) = earlier {
+            return alts.iter().any(|alt| self.covers(alt, later));
+        }
         match (earlier, later) {
-            (Pattern::Binding(_), _) => true,
+            (Pattern::Binding(_) | Pattern::Any, _) => true,
             (Pattern::Literal(a), Pattern::Literal(b)) => a == b,
+            (Pattern::Range { lo, hi }, Pattern::Literal(n)) => in_range(n, lo, hi),
+            (Pattern::Literal(n), Pattern::Range { lo, hi }) => {
+                lo == hi && compare_numbers(lo, n) == Some(Ordering::Equal)
+            }
+            (
+                Pattern::Range { lo, hi },
+                Pattern::Range {
+                    lo: inner_lo,
+                    hi: inner_hi,
+                },
+            ) => in_range(inner_lo, lo, hi) && in_range(inner_hi, lo, hi),
+            (
+                Pattern::Struct { name, fields },
+                Pattern::Struct {
+                    name: later_name,
+                    fields: later_fields,
+                },
+            ) => {
+                name == later_name
+                    && fields.iter().all(|(field, sub)| {
+                        match later_fields.iter().find(|(f, _)| f == field) {
+                            Some((_, later_sub)) => self.covers(sub, later_sub),
+                            None => sub.is_catch_all(),
+                        }
+                    })
+            }
             (
                 Pattern::Variant {
                     enum_name: enum_a,
@@ -259,7 +366,18 @@ impl<'a> SemanticAnalyzer<'a> {
 }
 
 fn is_catch_all(case: &MatchCase) -> bool {
-    !case.guarded && matches!(case.pattern, Pattern::Binding(_))
+    !case.guarded && case.pattern.is_catch_all()
+}
+
+/// Whether the number `n` lies between `lo` and `hi`, both included.
+fn in_range(n: &Literal, lo: &Literal, hi: &Literal) -> bool {
+    matches!(
+        compare_numbers(lo, n),
+        Some(Ordering::Less | Ordering::Equal)
+    ) && matches!(
+        compare_numbers(n, hi),
+        Some(Ordering::Less | Ordering::Equal)
+    )
 }
 
 /// The warning for a case that `prev` leaves nothing for.
@@ -629,6 +747,68 @@ mod tests {
             !lint_source(&covered)
                 .iter()
                 .any(|d| d.code == Some(ErrorCode::E0008))
+        );
+    }
+
+    const POINT: &str = "struct P { x, y }\n";
+
+    fn unreachable_in(before: &str, cases: &str) -> Vec<u32> {
+        lint_match(ErrorCode::W0004, before, cases)
+            .iter()
+            .map(|d| d.primary_label.as_ref().unwrap().span.start.line - 3)
+            .collect()
+    }
+
+    #[test]
+    fn or_patterns_cover_each_alternative() {
+        let all = "case Shape.Circle(_) | Shape.Rect(_, _):\ncase Shape.Empty:";
+        assert_eq!(missing(all), None);
+        let some = "case Shape.Circle(_) | Shape.Empty:";
+        assert_eq!(
+            missing(some).as_deref(),
+            Some("non-exhaustive match: 'Shape.Rect(w, h)' not covered")
+        );
+        assert_eq!(
+            missing("case Shape.Empty:\ncase Shape.Circle(r) | Shape.Rect(r, _): print(r)"),
+            None
+        );
+    }
+
+    #[test]
+    fn or_patterns_and_ranges_are_checked_for_reachability() {
+        assert_eq!(unreachable("case 1 | 2:\ncase 2:\ndefault:"), [2]);
+        assert_eq!(unreachable("case 1 | 2:\ncase 2 | 1:\ndefault:"), [2]);
+        assert!(unreachable("case 1 | 2:\ncase 1 | 3:\ndefault:").is_empty());
+        assert_eq!(unreachable("case _ | 1:\ncase 2:"), [2]);
+        assert_eq!(
+            unreachable("case 1..5:\ncase 3:\ncase 1..2:\ncase 4..6:\ndefault:"),
+            [2, 3]
+        );
+        assert_eq!(unreachable("case 1 | 4..6:\ncase 5:\ndefault:"), [2]);
+        assert!(unreachable("case 1..5:\ncase 5.5:\ncase 0..9:\ndefault:").is_empty());
+        assert!(unreachable("case 1..5 if f():\ncase 3:\ndefault:").is_empty());
+    }
+
+    #[test]
+    fn struct_patterns_are_checked_for_reachability() {
+        let cases = "case P { x }: print(x)\ncase P { x = 1 }:\ncase P { x = 1, y }:\ndefault:";
+        assert_eq!(unreachable_in(POINT, cases), [2, 3]);
+        let narrow = "case P { x = 1 }:\ncase P { x }: print(x)\ndefault:";
+        assert!(unreachable_in(POINT, narrow).is_empty());
+        assert!(unreachable_in(POINT, "case P { x }: print(x)\ncase 1:\ndefault:").is_empty());
+    }
+
+    #[test]
+    fn struct_patterns_name_declared_fields() {
+        let diags = lint_match(
+            ErrorCode::E0003,
+            POINT,
+            "case P { x, z }: print(x)\ndefault:",
+        );
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].message, "struct 'P' has no field 'z'");
+        assert!(
+            lint_match(ErrorCode::E0003, POINT, "case P { x, y = 1 | 2 }: print(x)").is_empty()
         );
     }
 }

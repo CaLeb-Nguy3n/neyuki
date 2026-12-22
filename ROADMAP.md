@@ -20,6 +20,7 @@ This document outlines the architectural milestones and engineering trajectory f
   - [x] Runtime representation of enum instances with variant tags and constructor functions.
 - [x] Pattern matching (`match` construct):
   - [x] Pattern grammar: literal matching, variant destructuring, wildcard `_`, variable binding.
+  - [x] Or-patterns (`1 | 2`), inclusive number ranges (`1..9`) and struct patterns (`Point { x, y = py }`), including nested ones, in the lowering, the coverage and reachability checks and both backends.
   - [x] Exhaustiveness and reachability analysis in semantic checker.
   - [x] Lowering to conditional branch cascades.
 - [x] Records (`struct`):

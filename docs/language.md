@@ -317,7 +317,26 @@ print(area(Shape.Rect(2, 3))) --> 6
 
 - a number, string, `true`, `false` or `nil`, which fits an equal value;
 - `Shape.Circle(r)`, which fits that variant and binds its fields by position. A field may also be `_` (ignored) or a literal it has to equal. `Shape.Circle` alone ignores the fields, and `Circle(r)` fits a `Circle` of any enum;
-- a name, which fits **any** value and binds it. `case limit:` does not compare with an existing variable `limit`; `case n if n == limit:` does.
+- a name, which fits **any** value and binds it. `case limit:` does not compare with an existing variable `limit`; `case n if n == limit:` does;
+- `_`, which fits any value and binds nothing. It is only a pattern of its own inside another pattern or an or-pattern; `case _:` alone is the `default`;
+- `1 | 2 | 3`, an **or-pattern**: it fits a value that fits any alternative, and each alternative can be any pattern. Every alternative has to bind the same names, which is a syntax error otherwise: `case Shape.Circle(r) | Shape.Square(r):` is fine, `case Shape.Circle(r) | Shape.Empty:` is not. The name takes its value from the first alternative that fits;
+- `1..9`, a **range pattern**: it fits a number from the first to the last, **both included**, like `for i = 1, 9`. Both ends are number literals, which may be negative (`-5..-1`) or floats (`0..0.5`), and the start must not be greater than the end. It never fits a value that is not a number, so `"5"` is not in `1..9`. (`..` outside a pattern is still string concatenation; `case 1..3:` used to compare with `"13"`, and a computed value is written `case 1 + 2:`.) Ranges are for numbers only; there are no string or character ranges;
+- `Point { x, y }`, a **struct pattern**: it fits an instance of that struct (`Point.is(value)` is true) and binds the fields it names, `x` to `value.x`. `Point { x = px }` binds the field to another name, and the part after `=` can be any pattern: `Point { x = 0, y }`, `Point { x = 1..9 | 20 }`, `Box { inner = Point { x } }`. Fields the pattern doesn't name are not looked at, so `Point { x }` fits a point with any `y`; a trailing `..` (`Point { x, .. }`) says so and changes nothing. `geometry.Point { x }` names a struct from a module. A plain table is never an instance of a struct, even with the same fields;
+- a pattern in a variant field: `Option.Some(1 | 2)`, `Shape.Rect(1..9, h)`, `Wrapper.Of(Point { x })`.
+
+```lua
+local function describe(v)
+    return match v {
+        case 0: "zero"
+        case 1 | 2 | 3: "few"
+        case 4..99: "some"
+        case -9..-1: "negative"
+        case Point { x = 0, y = 0 }: "origin"
+        case Point { x, y }: `({x}, {y})`
+        default: "other"
+    }
+end
+```
 
 `if` after a pattern adds a condition. `default:` (or `case _:`) runs when no case fits, wherever it is written. Without one, a value that fits no case skips the whole `match`, unless a case is a variant pattern: then the `match` raises the error `no case matched value X`, so an enum value nobody handles is never ignored silently. A `match` of only numbers, strings, booleans or `nil` still skips.
 
@@ -333,11 +352,13 @@ error[E0008]: non-exhaustive match: 'Shape.Empty' not covered
 
 Add the missing cases, or a `default:` for everything else. `@allow(non_exhaustive)` does not silence this error; `default` is the way out. When the match is meant to ignore the other variants, say so with `default:` and an empty body.
 
-A case with an `if`, or with a literal for a field, covers only some values, so its variant still needs another case (`true` and `false` for the same field cover it together). The enum has to be declared in the same file, above the `match`; one that comes from another module, or that a local of the same name hides, is not checked at compile time. A `match` whose cases are only booleans is checked too, but a missing `true` or `false` is only a warning, `W0009`, which `@allow(non_exhaustive)` turns off. Numbers and strings have no end, so a `match` on them is never reported.
+An or-pattern covers what each of its alternatives covers, so `case Shape.Circle(_) | Shape.Rect(_, _):` handles both variants. A case with an `if`, or with a literal, range or other pattern for a field, covers only some values, so its variant still needs another case (`true` and `false` for the same field cover it together). The enum has to be declared in the same file, above the `match`; one that comes from another module, or that a local of the same name hides, is not checked at compile time. A `match` whose cases are only booleans is checked too, but a missing `true` or `false` is only a warning, `W0009`, which `@allow(non_exhaustive)` turns off. Numbers and strings have no end, so a `match` on them is never reported.
+
+A struct pattern that names a field its struct doesn't declare (`case Point { z }:`) is an error, `E0003`, when the struct is declared in the same file above the `match`. Number and struct patterns never make a `match` exhaustive on their own, so they need a `default` only if the value could be an enum variant that goes unhandled.
 
 What the checker cannot see is caught when the program runs: a `match` with a variant pattern and no `default` raises `no case matched value X` (with the line of the `match`) for a value that fits none of its cases. This covers enums from other modules too. A `match` of only literals and names skips instead, as before.
 
-A case that can never run is reported as `W0004`: an earlier case without `if` already fits everything it would, its enum has no such variant (`Shape.Sqare(s)`), or it is a `default` that a later one replaces. A `default` after every variant is not reported, because the value may be something other than that enum. `@allow(unreachable)` before the `match` turns that check off for it.
+A case that can never run is reported as `W0004`: an earlier case without `if` already fits everything it would (`case 1 | 2:` before `case 2:`, `case 1..9:` before `case 3..4:`, `case Point { x }:` before `case Point { x = 0 }:`; an or-pattern that has a name or `_` among its alternatives fits everything), its enum has no such variant (`Shape.Sqare(s)`), or it is a `default` that a later one replaces. A `default` after every variant is not reported, because the value may be something other than that enum. `@allow(unreachable)` before the `match` turns that check off for it.
 
 ## `if` and `match` as expressions
 

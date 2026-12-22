@@ -1,0 +1,20 @@
+1\tsmall
+3\tsmall
+4\tother
+10\tteens
+20\tteens
+21\tother
+15.5\tteens
+-3\tnegative
+0\tother
+a\tletter
+13\tother
+nil\tnil
+true\tother
+2.5\tother
+2\t5\t-1\t-1
+thin 9\tsquare\ttiny\tother\tother
+origin\taxis 4\tnear 9\tnear 2\tx 6\tnone\tnone
+crate 3\tother\tempty\tno crate
+7\t8\t-1
+two
