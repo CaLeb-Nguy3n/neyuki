@@ -28,6 +28,7 @@ pub struct Parsed {
     pub lines: Rc<HashMap<NodeId, u32>>,
     pub spans: crate::ast::span::SpanPool,
     pub attributes: crate::ast::attr::AttributePool,
+    pub matches: crate::ast::matching::MatchPool,
 }
 
 /// Result of parsing with error recovery: keeps partial valid AST statements,
@@ -126,12 +127,13 @@ impl Options {
 pub fn parse(source: &str) -> Result<Parsed, String> {
     // The parser reports bad input as `Err`; the guard only keeps a parser
     // bug from taking the host down with it.
-    let (mut stmts, pool, attributes) =
+    let (mut stmts, pool, attributes, matches) =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut parser = Parser::new(source);
             let (stmts, spans) = parser.parse_program()?;
             let attributes = parser.take_attribute_pool();
-            Ok::<_, String>((stmts, spans, attributes))
+            let matches = parser.take_match_pool();
+            Ok::<_, String>((stmts, spans, attributes, matches))
         }))
         .map_err(map_panic_payload)??;
 
@@ -141,6 +143,7 @@ pub fn parse(source: &str) -> Result<Parsed, String> {
         lines: Rc::new(pool.start_lines()),
         spans: pool,
         attributes,
+        matches,
     })
 }
 
@@ -229,6 +232,7 @@ pub fn compile_program(source: &str, chunk: &str, options: Options) -> Result<Pr
             chunk,
             Some(&parsed.spans),
             Some(&parsed.attributes),
+            Some(&parsed.matches),
         )?;
     }
     let mut proto = lower(&parsed.stmts, Some(parsed.lines), options)?;
@@ -244,6 +248,7 @@ fn parse_or_render_syntax_errors(source: &str, chunk: &str) -> Result<Parsed, St
             lines: recovered.lines,
             spans: recovered.spans,
             attributes: recovered.attributes,
+            matches: recovered.matches,
         });
     }
     let diags: Vec<_> = recovered
@@ -269,16 +274,27 @@ fn check(
     chunk: &str,
     spans: Option<&crate::ast::span::SpanPool>,
     attributes: Option<&crate::ast::attr::AttributePool>,
+    matches: Option<&crate::ast::matching::MatchPool>,
 ) -> Result<(), String> {
-    let diags = match (spans, attributes) {
-        (Some(spans), Some(attrs)) => crate::sema::analyze_with_spans_and_attrs(
+    let diags = match (spans, attributes, matches) {
+        // The match checks only warn, which a run drops; `matches` is for
+        // what `enum` and `struct` declared.
+        (Some(spans), Some(attrs), Some(matches)) => crate::sema::analyze_for_lint(
+            statements,
+            source,
+            spans,
+            attrs,
+            matches,
+            is_strict(source, chunk),
+        ),
+        (Some(spans), Some(attrs), None) => crate::sema::analyze_with_spans_and_attrs(
             statements,
             source,
             spans,
             attrs,
             is_strict(source, chunk),
         ),
-        (Some(spans), None) => crate::sema::analyze_with_spans(statements, source, spans),
+        (Some(spans), None, _) => crate::sema::analyze_with_spans(statements, source, spans),
         _ => crate::sema::analyze(statements, source),
     };
     let errors: Vec<_> = diags
@@ -297,7 +313,7 @@ fn check(
 
 /// Checks and compiles statements (without line information).
 pub fn try_compile_to_proto(statements: &[Stmt]) -> Result<Proto, String> {
-    check(statements, "", "<anon>", None, None)?;
+    check(statements, "", "<anon>", None, None, None)?;
     lower(statements, None, Options::RUN)
 }
 
@@ -396,6 +412,7 @@ pub fn compile_source_to_mir(
             chunk,
             Some(&parsed.spans),
             Some(&parsed.attributes),
+            Some(&parsed.matches),
         )?;
     }
     let stmts = if options.opt_level == OptLevel::O1 {

@@ -1,0 +1,186 @@
+-- `struct` declarations: fields with types, defaults and optional fields,
+-- sealed instances, methods and metamethods.
+
+struct Vector {
+    x: number,
+    y: number = 0,
+    label: string?,
+}
+
+function Vector:length(): number
+    return math.sqrt(self.x ^ 2 + self.y ^ 2)
+end
+
+function Vector:__add(o: Vector)
+    return Vector { x = self.x + o.x, y = self.y + o.y }
+end
+
+function Vector:__eq(o: Vector)
+    return self.x == o.x and self.y == o.y
+end
+
+-- Construction by name
+local v = Vector { x = 3 }
+assert(v.x == 3, "a field is set by name")
+assert(v.y == 0, "a field with a default takes it")
+assert(v.label == nil, "an optional field defaults to nil")
+local named = Vector { x = 1, y = 2, label = "a" }
+assert(named.y == 2 and named.label == "a", "all fields can be given")
+
+-- Positional construction, in declaration order
+local w = Vector.new(3, 4)
+assert(w.x == 3 and w.y == 4 and w.label == nil, "new takes the fields in order")
+local labelled = Vector.new(1, 2, "p")
+assert(labelled.label == "p", "new takes optional fields last")
+local defaulted = Vector.new(5)
+assert(defaulted.y == 0, "new leaves out the fields with defaults")
+assert(Vector.new(5, nil).y == 0, "a nil argument takes the default")
+
+-- A call with a table in parentheses is the same call
+local paren = Vector({ x = 7 })
+assert(paren.x == 7, "Name(table) builds like Name { }")
+
+-- A missing required field is an error that names it
+local ok, err = try(Vector.new)
+assert(not ok, "a missing field is an error")
+assert(err:find("missing field 'x'", 1, true), err)
+local empty = {}
+ok, err = try(function() return Vector(empty) end)
+assert(not ok and err:find("missing field 'x'", 1, true), err)
+ok, err = try(function() return Vector() end)
+assert(not ok and err:find("missing field 'x'", 1, true), err)
+
+-- An unknown field in a table that is not a literal is an error at runtime
+local extra = { x = 1, z = 2 }
+ok, err = try(function() return Vector(extra) end)
+assert(not ok, "an unknown field is an error")
+assert(err:find("unknown field 'z'", 1, true), err)
+local positional = { 1, 2 }
+ok, err = try(function() return Vector(positional) end)
+assert(not ok and err:find("unknown field", 1, true), err)
+
+-- Declared fields can be reassigned, even one that is nil
+v.x = 10
+assert(v.x == 10, "a field can be set")
+v.label = "named"
+assert(v.label == "named", "an optional field can be set later")
+v.label = nil
+assert(v.label == nil, "and cleared")
+v.label = "again"
+assert(v.label == "again", "and set once more")
+
+-- Instances are sealed: other fields cannot be written
+ok, err = try(function() v["z"] = 1 end)
+assert(not ok, "writing an undeclared field is an error")
+assert(err:find("no field 'z'", 1, true), err)
+ok, err = try(function() v["length"] = 1 end)
+assert(not ok, "a method name is not a field either")
+assert(v["z"] == nil, "reading an undeclared field gives nil")
+
+-- Methods and metamethods are found through the struct table
+assert(w:length() == 5, "a method sees the fields")
+local sum = w + Vector.new(1, 1)
+assert(sum.x == 4 and sum.y == 5, "a metamethod builds a new instance")
+assert(Vector.new(1, 2) == Vector.new(1, 2), "__eq compares fields")
+assert(Vector.new(1, 2) != Vector.new(1, 3), "__eq tells instances apart")
+
+-- Instances know their struct
+assert(getmetatable(v) == Vector, "the struct is the metatable")
+assert(Vector.is(v), "is recognizes an instance")
+assert(Vector.is(sum), "including one built by a method")
+assert(not Vector.is({ x = 1 }), "a plain table is not an instance")
+assert(not Vector.is(nil) and not Vector.is(5) and not Vector.is("x"), "nor is a value")
+
+-- tostring
+assert(tostring(Vector.new(3)) == "Vector { x = 3, y = 0 }", tostring(Vector.new(3)))
+assert(tostring(named) == 'Vector { x = 1, y = 2, label = "a" }', tostring(named))
+
+struct Empty {}
+assert(tostring(Empty {}) == "Empty {}", "a struct may have no fields")
+assert(Empty.is(Empty.new()), "and still has instances")
+
+-- A custom __tostring replaces the default
+struct Named {
+    name: string,
+}
+function Named:__tostring()
+    return "<" .. self.name .. ">"
+end
+assert(tostring(Named { name = "n" }) == "<n>", "__tostring can be defined")
+
+-- Defaults are evaluated for every instance
+local counter = 0
+local function next_id()
+    counter += 1
+    return counter
+end
+struct Item {
+    id: number = next_id(),
+    tags: {string} = {},
+}
+local first, second = Item {}, Item {}
+assert(first.id == 1 and second.id == 2, "a default is evaluated per instance")
+assert(first.tags != second.tags, "so each instance has its own table")
+
+-- Structs hold structs
+struct Line {
+    from: Vector,
+    to: Vector,
+}
+local line = Line { from = Vector.new(0, 0), to = Vector.new(3, 4) }
+assert(line.to:length() == 5, "a field can be a struct")
+assert(tostring(line) == "Line { from = Vector { x = 0, y = 0 }, to = Vector { x = 3, y = 4 } }", tostring(line))
+
+-- A type annotation names the struct
+local function norm(p: Vector): number
+    return p:length()
+end
+assert(norm(Vector { x = 6, y = 8 }) == 10, "a struct is a type")
+local typed: Vector = Vector { x = 1 }
+assert(typed.x == 1, "a variable can be annotated with it")
+
+-- `struct` stays an ordinary name elsewhere
+local struct = 1
+struct = struct + 1
+assert(struct == 2, "struct is not a reserved word")
+local function build(struct)
+    return struct
+end
+assert(build(5) == 5, "nor as a parameter")
+
+-- A struct can be declared in a block and shadows an outer one
+do
+    struct Vector {
+        only: boolean = true,
+    }
+    local inner = Vector {}
+    assert(inner.only == true and inner["x"] == nil, "an inner struct shadows the outer one")
+    assert(not Vector.is(v), "and its instances are its own")
+end
+assert(Vector.is(v), "the outer struct is unchanged")
+
+-- Brace blocks still read `{` as the start of the body
+if v.x == 10 {
+    assert(true)
+}
+local count = 0
+for i = 1, 3 {
+    count += i
+}
+assert(count == 6, "a numeric for with a brace body")
+local flag = true
+while flag {
+    flag = false
+}
+assert(not flag, "a while with a brace body")
+
+-- A call with a table works on any function
+local function keys(t)
+    local n = 0
+    for _ in pairs(t) do n += 1 end
+    return n
+end
+assert(keys { a = 1, b = 2 } == 2, "f { } calls f with a table")
+assert(keys({ 1, 2, 3 }) == 3, "f({ }) still works")
+
+print("[pass] structs")

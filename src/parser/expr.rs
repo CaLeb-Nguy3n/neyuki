@@ -13,6 +13,25 @@ pub fn parse_expr(parser: &mut Parser) -> Result<Expr, String> {
     parse_precedence(parser, 0)
 }
 
+/// Parses an expression with `f { ... }` calls allowed again, for the inside
+/// of brackets, parentheses and tables, which can't be mistaken for the `{`
+/// of a block body.
+fn parse_enclosed_expr(parser: &mut Parser) -> Result<Expr, String> {
+    let saved = std::mem::replace(&mut parser.no_table_call, false);
+    let res = parse_expr(parser);
+    parser.no_table_call = saved;
+    res
+}
+
+/// Parses the expression of a block header (`if cond {`, `while cond {`),
+/// where a `{` after it opens the body rather than passing a table.
+pub fn parse_header_expr(parser: &mut Parser) -> Result<Expr, String> {
+    let saved = std::mem::replace(&mut parser.no_table_call, true);
+    let res = parse_expr(parser);
+    parser.no_table_call = saved;
+    res
+}
+
 pub fn parse_precedence(parser: &mut Parser, min_prec: u8) -> Result<Expr, String> {
     let saved_depth = parser.depth;
     let res = parse_precedence_chain(parser, min_prec);
@@ -116,7 +135,7 @@ pub fn parse_prefix_inner(parser: &mut Parser) -> Result<Expr, String> {
 
     if parser.check_symbol("(") {
         parser.expect_symbol("(")?;
-        let inner = parse_expr(parser)?;
+        let inner = parse_enclosed_expr(parser)?;
         parser.expect_symbol(")")?;
         // Parentheses cut a call or `...` down to its first value.
         let expr = if matches!(
@@ -340,8 +359,18 @@ pub fn parse_postfix(parser: &mut Parser, mut expr: Expr) -> Result<Expr, String
             };
             parser.record_span(node.node_id(), start);
             expr = node;
+        } else if parser.check_symbol("{") && !parser.no_table_call {
+            // `f { x = 1 }` calls `f` with that table.
+            let table = parse_table(parser)?;
+            let node = Expr::Call {
+                id: NodeId::next(),
+                callee: Box::new(expr),
+                args: vec![table],
+            };
+            parser.record_span(node.node_id(), start);
+            expr = node;
         } else if parser.match_symbol("[") {
-            let field = parse_expr(parser)?;
+            let field = parse_enclosed_expr(parser)?;
             parser.expect_symbol("]")?;
             let node = Expr::Index {
                 id: NodeId::next(),
@@ -358,6 +387,13 @@ pub fn parse_postfix(parser: &mut Parser, mut expr: Expr) -> Result<Expr, String
 }
 
 pub fn parse_table(parser: &mut Parser) -> Result<Expr, String> {
+    let saved = std::mem::replace(&mut parser.no_table_call, false);
+    let res = parse_table_entries(parser);
+    parser.no_table_call = saved;
+    res
+}
+
+fn parse_table_entries(parser: &mut Parser) -> Result<Expr, String> {
     let start = parser.current_loc();
     parser.expect_symbol("{")?;
     let mut entries = Vec::new();
@@ -431,7 +467,7 @@ pub fn parse_call_args(parser: &mut Parser) -> Result<Vec<Expr>, String> {
     let mut args = Vec::new();
     if !parser.check_symbol(")") {
         loop {
-            args.push(parse_expr(parser)?);
+            args.push(parse_enclosed_expr(parser)?);
             if !parser.match_symbol(",") {
                 break;
             }

@@ -201,6 +201,8 @@ impl<'a> SemanticAnalyzer<'a> {
             }
         }
 
+        self.declare_structs(statements);
+
         // Pre-pass: hoist function declarations in current scope for mutual recursion & forward references
         for stmt in statements {
             if let Stmt::Function {
@@ -300,6 +302,16 @@ impl<'a> SemanticAnalyzer<'a> {
                 // A name bound by a `match` pattern knows where it is written,
                 // and its guard no longer reads it (see `PatternBinding`).
                 let binding = self.matches.and_then(|m| m.get_binding(stmt.node_id()));
+                if let Some(decl) = self.matches.and_then(|m| m.get_struct(stmt.node_id())) {
+                    self.analyze_struct_decl(
+                        decl,
+                        initializer.as_ref(),
+                        allow_unused,
+                        allow_shadow,
+                        deprecated,
+                    );
+                    return;
+                }
                 let span = match binding {
                     Some(binding) => self.diagnostic_span(binding.span),
                     None => self.find_ident_span(name),
@@ -399,8 +411,9 @@ impl<'a> SemanticAnalyzer<'a> {
                 let prev_ret = self.current_return_type.clone();
                 self.current_return_type = ret_ty;
 
-                for param in params {
-                    self.define_param(param);
+                for (index, param) in params.iter().enumerate() {
+                    let self_ty = self.method_self_type(name.as_deref(), params, index);
+                    self.define_param(param, self_ty);
                 }
 
                 self.analyze_block(body);
@@ -478,12 +491,18 @@ impl<'a> SemanticAnalyzer<'a> {
     }
 
     /// Declares a parameter in the current (function) scope.
-    fn define_param(&mut self, param: &Param) {
+    /// Declares a parameter. `fallback` is its type when it has no
+    /// annotation (the struct a method's `self` belongs to).
+    fn define_param(&mut self, param: &Param, fallback: Option<NeyukiType>) {
         let span = self.find_ident_span(&param.name);
         if let Some(t) = param.type_name.as_deref() {
             self.check_type_names(t);
         }
-        let decl_ty = param.type_name.as_deref().map(|t| self.parse_ty(t));
+        let decl_ty = param
+            .type_name
+            .as_deref()
+            .map(|t| self.parse_ty(t))
+            .or(fallback);
         let mut sym = Symbol::new(
             param.name.clone(),
             SymbolKind::Parameter,
@@ -567,6 +586,7 @@ impl<'a> SemanticAnalyzer<'a> {
             }
             AssignTarget::Member { object, field } => {
                 self.analyze_expr(object);
+                self.check_field_write(object, field, Some(value));
                 let span = self.find_ident_span(field);
                 self.check_field_access(object, field, span);
             }
@@ -617,6 +637,7 @@ impl<'a> SemanticAnalyzer<'a> {
                     self.analyze_expr(a);
                 }
                 self.check_call_site(callee, args);
+                self.check_struct_construction(callee, args);
             }
             Expr::MethodCall { object, args, .. } => {
                 self.analyze_expr(object);
@@ -626,6 +647,7 @@ impl<'a> SemanticAnalyzer<'a> {
             }
             Expr::Member { object, field, .. } => {
                 self.analyze_expr(object);
+                self.check_field_read(expr, object, field);
                 if self.strict {
                     let span = self.find_expr_span(expr);
                     self.check_field_access(object, field, span);
@@ -656,7 +678,7 @@ impl<'a> SemanticAnalyzer<'a> {
                 let prev_ret = self.current_return_type.take();
                 self.scope_mgr.enter_scope(ScopeKind::Function);
                 for param in params {
-                    self.define_param(param);
+                    self.define_param(param, None);
                 }
                 self.analyze_block(body);
                 self.check_unused_symbols();
@@ -854,6 +876,7 @@ impl<'a> SemanticAnalyzer<'a> {
             }
             AssignTarget::Member { object, field } => {
                 self.analyze_expr(object);
+                self.check_field_write(object, field, None);
                 let span = self.find_ident_span(field);
                 self.check_field_access(object, field, span);
             }

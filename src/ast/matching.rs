@@ -27,6 +27,58 @@ impl EnumDecl {
     }
 }
 
+/// One field of a `struct` declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructField {
+    pub name: String,
+    /// The annotation as written, `None` for an untyped field.
+    pub ty: Option<String>,
+    /// Whether the field may be left out: its type is `T?`, so it defaults
+    /// to `nil`.
+    pub optional: bool,
+    /// Whether the declaration gives a default value (`y: number = 0`).
+    pub has_default: bool,
+    /// Where the field name is written.
+    pub span: Span,
+}
+
+impl StructField {
+    /// Whether a construction must give the field a value.
+    pub fn is_required(&self) -> bool {
+        !self.optional && !self.has_default
+    }
+}
+
+/// A `struct Name { ... }` declaration: a fixed set of fields, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructDecl {
+    pub name: String,
+    pub exported: bool,
+    pub fields: Vec<StructField>,
+    /// Where the struct name is written.
+    pub name_span: Span,
+}
+
+impl StructDecl {
+    pub fn field(&self, name: &str) -> Option<&StructField> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// The fields as a record type, `{ x: number, label: string? }`, for
+    /// tooling that wants a struct's shape as plain type text.
+    pub fn record_type(&self) -> String {
+        if self.fields.is_empty() {
+            return "{}".to_string();
+        }
+        let fields: Vec<String> = self
+            .fields
+            .iter()
+            .map(|f| format!("{}: {}", f.name, f.ty.as_deref().unwrap_or("any")))
+            .collect();
+        format!("{{ {} }}", fields.join(", "))
+    }
+}
+
 /// An argument of a variant pattern.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PatternArg {
@@ -86,6 +138,7 @@ pub struct PatternBinding {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MatchPool {
     enums: HashMap<NodeId, Rc<EnumDecl>>,
+    structs: HashMap<NodeId, Rc<StructDecl>>,
     matches: HashMap<NodeId, MatchDecl>,
     bindings: HashMap<NodeId, PatternBinding>,
 }
@@ -93,6 +146,10 @@ pub struct MatchPool {
 impl MatchPool {
     pub fn insert_enum(&mut self, id: NodeId, decl: EnumDecl) {
         self.enums.insert(id, Rc::new(decl));
+    }
+
+    pub fn insert_struct(&mut self, id: NodeId, decl: StructDecl) {
+        self.structs.insert(id, Rc::new(decl));
     }
 
     pub fn insert_match(&mut self, id: NodeId, decl: MatchDecl) {
@@ -115,6 +172,15 @@ impl MatchPool {
 
     pub fn get_enum(&self, id: NodeId) -> Option<&Rc<EnumDecl>> {
         self.enums.get(&id)
+    }
+
+    pub fn get_struct(&self, id: NodeId) -> Option<&Rc<StructDecl>> {
+        self.structs.get(&id)
+    }
+
+    /// Every struct declaration with the id of the statement it was lowered to.
+    pub fn structs(&self) -> impl Iterator<Item = (NodeId, &Rc<StructDecl>)> {
+        self.structs.iter().map(|(id, decl)| (*id, decl))
     }
 
     pub fn get_match(&self, id: NodeId) -> Option<&MatchDecl> {

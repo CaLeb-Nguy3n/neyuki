@@ -533,6 +533,31 @@ pub fn bindings_at(text: &str, offset: usize, src: &dyn MemberSource) -> HashMap
         }
     }
 
+    // `local v = Point { ... }`, `Point(...)` and `Point.new(...)`: a value of
+    // the struct `Point`, which is one of the types the document declares.
+    let local_types = src.local_types();
+    if !local_types.is_empty() {
+        for k in 0..tokens.len() {
+            if !is_declaration_keyword(tokens.text(k))
+                || !tokens.is_name(k + 1)
+                || tokens.text(k + 2) != "="
+                || !tokens.is_name(k + 3)
+                || result.contains_key(tokens.text(k + 1))
+            {
+                continue;
+            }
+            let builds = matches!(tokens.text(k + 4), "{" | "(")
+                || (tokens.text(k + 4) == "." && tokens.text(k + 5) == "new");
+            let ty = tokens.text(k + 3);
+            if builds && local_types.iter().any(|entry| entry.name == ty) {
+                result.insert(
+                    tokens.text(k + 1).to_string(),
+                    Binding::Type(ty.to_string()),
+                );
+            }
+        }
+    }
+
     // `local name = "text"`
     for k in 0..tokens.len() {
         if is_declaration_keyword(tokens.text(k))

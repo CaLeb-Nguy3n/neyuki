@@ -1,8 +1,8 @@
 //! Statement parsing.
 
 use super::action_helper::ActionHelper;
-use super::expr::parse_expr;
-use super::types::{read_alias_type, read_type_annotation};
+use super::expr::{parse_expr, parse_header_expr};
+use super::types::{read_alias_type, read_field_type, read_type_annotation};
 use super::{BlockMark, Parser};
 use crate::ast::*;
 
@@ -29,7 +29,11 @@ pub fn parse_statement(parser: &mut Parser) -> Result<Stmt, String> {
         ));
     }
     parser.enter()?;
+    // A block body inside a header (`if f(function() ... end) {`) is a fresh
+    // context: `f { ... }` calls again.
+    let table_calls_off = std::mem::replace(&mut parser.no_table_call, false);
     let stmt = parse_statement_inner(parser);
+    parser.no_table_call = table_calls_off;
     parser.depth -= 1;
     let stmt = stmt?;
     parser.record_span(stmt.node_id(), start);
@@ -319,6 +323,10 @@ pub fn parse_statement_inner(parser: &mut Parser) -> Result<Stmt, String> {
     if let Some((exported, at)) = type_decl_start(parser) {
         parser.top_level_stmt = top_level;
         return parse_type_alias(parser, exported, at);
+    }
+    if let Some((exported, at)) = struct_decl_start(parser) {
+        parser.top_level_stmt = top_level;
+        return parse_struct(parser, exported, at);
     }
     if is_enum_statement(parser) {
         return parse_enum(parser);
@@ -829,7 +837,7 @@ pub fn parse_do(parser: &mut Parser) -> Result<Stmt, String> {
 
 pub fn parse_if(parser: &mut Parser) -> Result<Stmt, String> {
     parser.expect_keyword("if")?;
-    let condition = parse_expr(parser)?;
+    let condition = parse_header_expr(parser)?;
     if parser.check_symbol("{") {
         return parse_brace_if_rest(parser, condition);
     }
@@ -904,7 +912,7 @@ fn parse_brace_if_rest(parser: &mut Parser, condition: Expr) -> Result<Stmt, Str
     while parser.check_keyword("elseif") {
         joints.push(parser.pos);
         parser.pos += 1;
-        let next_condition = parse_expr(parser)?;
+        let next_condition = parse_header_expr(parser)?;
         opens.push(parser.pos);
         let next_branch = parse_brace_block(parser)?;
         closes.push(parser.pos - 1);
@@ -956,9 +964,9 @@ pub fn parse_for(parser: &mut Parser) -> Result<Stmt, String> {
 #[inline(never)]
 fn parse_numeric_for(parser: &mut Parser, var: String, start: Expr) -> Result<Stmt, String> {
     parser.expect_symbol(",")?;
-    let end = parse_expr(parser)?;
+    let end = parse_header_expr(parser)?;
     let step = if parser.match_symbol(",") {
-        Some(parse_expr(parser)?)
+        Some(parse_header_expr(parser)?)
     } else {
         None
     };
@@ -986,7 +994,7 @@ fn parse_generic_for(parser: &mut Parser, first_name: String) -> Result<Stmt, St
         vars.push(parser.expect_name()?);
     }
     parser.expect_keyword("in")?;
-    let source = parse_expr(parser)?;
+    let source = parse_header_expr(parser)?;
     let body = parse_body(parser, Some("do"))?;
     Ok(Stmt::For {
         id: NodeId::next(),
@@ -998,7 +1006,7 @@ fn parse_generic_for(parser: &mut Parser, first_name: String) -> Result<Stmt, St
 
 pub fn parse_while(parser: &mut Parser) -> Result<Stmt, String> {
     parser.expect_keyword("while")?;
-    let condition = parse_expr(parser)?;
+    let condition = parse_header_expr(parser)?;
     let body = parse_body(parser, Some("do"))?;
     Ok(Stmt::While {
         id: NodeId::next(),
@@ -1179,6 +1187,267 @@ pub fn match_compound_assignment(parser: &mut Parser) -> Option<String> {
     let op = token.value[..token.value.len() - 1].to_string();
     parser.pos += 1;
     Some(op)
+}
+
+/// Where a `struct Name {` or `export struct Name {` declaration starts:
+/// whether it is exported and how many tokens come before `struct`. Like
+/// `type`, `struct` and `export` stay ordinary names everywhere else
+/// (`local struct = 1`), since a name followed by another name and `{` is
+/// never an expression.
+fn struct_decl_start(parser: &Parser) -> Option<(bool, usize)> {
+    let tok = |i: usize| parser.tokens.get(parser.pos + i);
+    let is_word = |t: Option<&crate::lexer::Token>, w: &str| {
+        t.is_some_and(|t| (t.kind == "keyword" || t.kind == "name") && t.value == w)
+    };
+    let (exported, at) = if is_word(tok(0), "export") && is_word(tok(1), "struct") {
+        (true, 1)
+    } else if is_word(tok(0), "struct") {
+        (false, 0)
+    } else {
+        return None;
+    };
+    let named = tok(at + 1).is_some_and(|t| t.kind == "name");
+    let opens = tok(at + 2).is_some_and(|t| t.kind == "symbol" && t.value == "{");
+    (named && opens).then_some((exported, at))
+}
+
+/// Whether a field's type admits `nil`, so a construction may leave it out.
+fn type_admits_nil(ty: &str) -> bool {
+    match TypeExpr::parse(ty) {
+        TypeExpr::Optional(_) | TypeExpr::Nil => true,
+        TypeExpr::Union(variants) => variants
+            .iter()
+            .any(|v| matches!(v, TypeExpr::Nil | TypeExpr::Optional(_))),
+        _ => false,
+    }
+}
+
+/// `struct Name { field: type = default, ... }`, lowered to a table that is
+/// also the metatable of its instances (see `lower_struct`).
+fn parse_struct(parser: &mut Parser, exported: bool, at: usize) -> Result<Stmt, String> {
+    let line = parser.peek().line;
+    if exported && !parser.top_level_stmt {
+        return Err(format!(
+            "[line {}] 'export struct' is only allowed at the top level of a file",
+            line
+        ));
+    }
+    parser.pos += at;
+    parser.expect_word("struct")?;
+    let name_tok = parser.advance_token();
+    let token_span = |tok: &crate::lexer::Token| {
+        Span::new(
+            SourceLocation::new(tok.line as u32, tok.col as u32),
+            SourceLocation::new(
+                tok.line as u32,
+                (tok.col + tok.value.chars().count()) as u32,
+            ),
+        )
+    };
+    let name_span = token_span(&name_tok);
+    parser.expect_symbol("{")?;
+
+    let mut fields: Vec<StructField> = Vec::new();
+    let mut defaults: Vec<Expr> = Vec::new();
+    loop {
+        while parser.match_symbol(",") || parser.match_symbol(";") {}
+        if parser.check_symbol("}") || parser.is_eof() {
+            break;
+        }
+        let field_tok = parser.peek().clone();
+        let field_name = parser.expect_name()?;
+        if matches!(field_name.as_str(), "new" | "is") || field_name.starts_with("__") {
+            return Err(format!(
+                "[line {}] struct '{}' cannot have a field called '{}': the name is reserved",
+                field_tok.line, name_tok.value, field_name
+            ));
+        }
+        if fields.iter().any(|f| f.name == field_name) {
+            return Err(format!(
+                "[line {}] struct '{}' declares the field '{}' twice",
+                field_tok.line, name_tok.value, field_name
+            ));
+        }
+        let ty = if parser.match_symbol(":") {
+            let ty = read_field_type(parser);
+            if ty.is_empty() {
+                return Err(format!(
+                    "[line {}] expected a type for the field '{}'",
+                    field_tok.line, field_name
+                ));
+            }
+            Some(ty)
+        } else {
+            None
+        };
+        let has_default = parser.match_symbol("=");
+        if has_default {
+            defaults.push(parse_expr(parser)?);
+        }
+        fields.push(StructField {
+            name: field_name,
+            optional: ty.as_deref().is_some_and(type_admits_nil),
+            ty,
+            has_default,
+            span: token_span(&field_tok),
+        });
+        if !(parser.check_symbol("}") || parser.check_symbol(",") || parser.check_symbol(";"))
+            && parser.peek().line == parser.tokens[parser.pos.saturating_sub(1)].line
+        {
+            return Err(format!(
+                "[line {}] expected ',' or '}}' after the field '{}', got {:?}",
+                parser.peek().line,
+                fields.last().map_or("", |f| f.name.as_str()),
+                parser.peek().value
+            ));
+        }
+    }
+    parser.expect_symbol_or_recover("}")?;
+
+    let initializer = lower_struct(&name_tok.value, &fields, defaults)?;
+    let id = NodeId::next();
+    parser.match_pool.insert_struct(
+        id,
+        StructDecl {
+            name: name_tok.value.clone(),
+            exported,
+            fields,
+            name_span,
+        },
+    );
+    Ok(Stmt::Local {
+        name: name_tok.value,
+        is_const: true,
+        is_global: false,
+        type_name: None,
+        initializer: Some(initializer),
+        id,
+    })
+}
+
+/// Builds the table a struct declaration stands for, from source text parsed
+/// like any other code, so both backends compile it as the plain Neyuki it
+/// is. The result is a call of a function that gets one thunk per default
+/// value, so each default is evaluated where the struct is declared, every
+/// time an instance is built:
+///
+/// - the struct table `S` is the metatable of its instances: `__index` finds
+///   methods and metamethods there, and `__newindex` refuses fields that were
+///   not declared (a declared field that is set is found by the table itself,
+///   a declared one that is `nil` takes the `rawset` path);
+/// - `S.new(...)` takes the fields in declaration order, `S { ... }` (a call
+///   of the table through its own metatable's `__call`) takes them by name,
+///   and both go through one function that fills in the defaults and
+///   rejects a missing required field;
+/// - `S.is(v)` tells whether `v` is an instance, and `__tostring` prints
+///   `Name { x = 1, y = 2 }`.
+fn lower_struct(name: &str, fields: &[StructField], defaults: Vec<Expr>) -> Result<Expr, String> {
+    let mut thunk_params = Vec::new();
+    let mut known = Vec::new();
+    let mut params = Vec::new();
+    let mut checks = String::new();
+    let mut entries = Vec::new();
+    let mut by_name = Vec::new();
+    let mut show = String::new();
+    let mut next_default = 0;
+    for (index, field) in fields.iter().enumerate() {
+        let arg = format!("_a{index}");
+        let key = format!("{:?}", field.name);
+        known.push(format!("[{key}] = true"));
+        params.push(arg.clone());
+        entries.push(format!("[{key}] = {arg}"));
+        by_name.push(format!("_t[{key}]"));
+        if field.has_default {
+            let thunk = format!("_d{next_default}");
+            next_default += 1;
+            checks.push_str(&format!(
+                "        if {arg} == nil then\n            {arg} = {thunk}()\n        end\n"
+            ));
+            thunk_params.push(thunk);
+        } else if !field.optional {
+            checks.push_str(&format!(
+                "        if {arg} == nil then\n            error(\"missing field '{}' of struct {name}\")\n        end\n",
+                field.name
+            ));
+        }
+        show.push_str(&format!(
+            "        local _x{index} = _v[{key}]\n        if _x{index} ~= nil then\n            if type(_x{index}) == 'string' then\n                _x{index} = '\"' .. _x{index} .. '\"'\n            else\n                _x{index} = tostring(_x{index})\n            end\n            if _p ~= '' then\n                _p = _p .. ', '\n            end\n            _p = _p .. {key} .. ' = ' .. _x{index}\n        end\n",
+        ));
+    }
+    let source = format!(
+        "local _s = function({thunk_params})
+    local _S = {{}}
+    _S.__index = _S
+    _S.__name = \"{name}\"
+    local _K = {{ {known} }}
+    _S.__newindex = function(_t, _k, _v)
+        if _K[_k] == nil then
+            error(\"struct {name} has no field '\" .. tostring(_k) .. \"'\")
+        end
+        rawset(_t, _k, _v)
+    end
+    local function _build({params})
+{checks}        return setmetatable({{ {entries} }}, _S)
+    end
+    _S.new = _build
+    _S.is = function(_v)
+        return getmetatable(_v) == _S
+    end
+    _S.__tostring = function(_v)
+        local _p = ''
+{show}        if _p == '' then
+            return \"{name} {{}}\"
+        end
+        return \"{name} {{ \" .. _p .. \" }}\"
+    end
+    setmetatable(_S, {{
+        __call = function(_c, _t)
+            if _t == nil then
+                _t = {{}}
+            end
+            for _k, _w in pairs(_t) do
+                if _K[_k] == nil then
+                    error(\"unknown field '\" .. tostring(_k) .. \"' for struct {name}\")
+                end
+            end
+            return _build({by_name})
+        end,
+    }})
+    return _S
+end
+",
+        thunk_params = thunk_params.join(", "),
+        known = known.join(", "),
+        params = params.join(", "),
+        entries = entries.join(", "),
+        by_name = by_name.join(", "),
+    );
+    let (mut stmts, _) = Parser::new(&source)
+        .parse_program()
+        .map_err(|err| format!("internal error lowering struct '{name}': {err}"))?;
+    let Some(Stmt::Local {
+        initializer: Some(function @ Expr::Function { .. }),
+        ..
+    }) = stmts.pop()
+    else {
+        return Err(format!("internal error lowering struct '{name}'"));
+    };
+    let thunks = defaults
+        .into_iter()
+        .map(|value| Expr::Function {
+            params: Vec::new(),
+            body: vec![Stmt::Return {
+                values: vec![value],
+                id: NodeId::next(),
+            }],
+            id: NodeId::next(),
+        })
+        .collect();
+    Ok(Expr::Call {
+        callee: Box::new(function),
+        args: thunks,
+        id: NodeId::next(),
+    })
 }
 
 pub fn parse_enum(parser: &mut Parser) -> Result<Stmt, String> {
@@ -1539,7 +1808,7 @@ fn parse_case_body(parser: &mut Parser, close: &str, as_expr: bool) -> Result<Ve
 fn parse_match_inner(parser: &mut Parser, as_expr: bool) -> Result<Stmt, String> {
     let match_start = parser.current_loc();
     parser.expect_word("match")?;
-    let target_expr = parse_expr(parser)?;
+    let target_expr = parse_header_expr(parser)?;
     let match_span = Span::new(match_start, parser.current_loc());
     let mut match_cases = Vec::new();
     let mut defaults = Vec::new();

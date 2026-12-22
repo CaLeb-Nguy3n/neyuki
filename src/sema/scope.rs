@@ -1,5 +1,8 @@
 //! The scope stack.
 
+use std::rc::Rc;
+
+use crate::ast::matching::StructDecl;
 use crate::ast::ty::TypeExpr;
 use crate::diagnostics::span::Span;
 use crate::sema::symbol::Symbol;
@@ -13,10 +16,21 @@ pub enum ScopeKind {
     Loop,
 }
 
-/// A `type Name = ...` declared in a scope.
+/// What the checker knows about a struct beyond its declaration.
+#[derive(Clone, Debug)]
+pub struct StructInfo {
+    pub decl: Rc<StructDecl>,
+    /// The methods written for the struct in the block that declares it.
+    pub methods: Vec<String>,
+}
+
+/// A `type Name = ...` or `struct Name { ... }` declared in a scope.
 pub struct TypeAlias {
     pub ty: TypeExpr,
     pub span: Span,
+    /// Set for a struct, which is a type of its own rather than a name for
+    /// another type.
+    pub structure: Option<StructInfo>,
 }
 
 pub struct Scope {

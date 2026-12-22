@@ -22,6 +22,11 @@ This document outlines the architectural milestones and engineering trajectory f
   - [x] Pattern grammar: literal matching, variant destructuring, wildcard `_`, variable binding.
   - [x] Exhaustiveness and reachability analysis in semantic checker.
   - [x] Lowering to conditional branch cascades.
+- [x] Records (`struct`):
+  - [x] `struct Name { field: type = default, ... }` with named (`Name { x = 1 }`) and positional (`Name.new(1)`) construction, required, optional and defaulted fields, sealed instances, `Name.is(v)` and a default `__tostring`.
+  - [x] The struct name is a type: the checker rejects unknown fields on values statically known to be a struct, and values of the wrong type for a field (`src/sema/structs.rs`, written against the declared field list so a strict record type can share it).
+  - [x] Lowered by the parser to a table that is the metatable of its instances, so the VM and native builds need nothing new.
+  - [ ] Native field layout: a declared, sealed field set is what lets the LLVM backend keep fields in fixed slots of the table instead of hashing the key on every `v.x`, with a field read compiled to a load at a known offset. Instances already carry no fields beyond the declared ones, so the layout can be chosen where `struct` is lowered (`lower_struct` in `src/parser/stmt.rs`) without changing the language.
 
 ---
 

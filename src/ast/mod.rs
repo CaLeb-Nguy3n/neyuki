@@ -24,6 +24,7 @@ pub use fold::{AstFolder, walk_fold_expr, walk_fold_stmt};
 pub use literal::Literal;
 pub use matching::{
     EnumDecl, EnumVariant, MatchCase, MatchDecl, MatchPool, Pattern, PatternArg, PatternBinding,
+    StructDecl, StructField,
 };
 pub use module::Module;
 pub use node_id::{NodeId, NodeIdGenerator};

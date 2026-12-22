@@ -6,6 +6,12 @@ local fs = require("@neyuki/fs")
 
 local root = os.args()[1] ?? "."
 
+struct File {
+    path: string,
+    size: number,
+    modified: number,
+}
+
 local function human(bytes: number): string
     local units = { "B", "KB", "MB", "GB", "TB" }
     local size, unit = bytes, 1
@@ -16,12 +22,12 @@ local function human(bytes: number): string
     return string.format(unit == 1 and "%d %s" or "%.1f %s", size, units[unit])
 end
 
-local files = {}
+local files: {File} = {}
 local total = 0
 for _, path in fs.walk(root) do
     local info = fs.info(fs.join(root, path))
     if info != nil then
-        files[#files + 1] = { path = path, size = info.size, modified = info.modified }
+        files[#files + 1] = File { path = path, size = info.size, modified = info.modified }
         total += info.size
     end
 end

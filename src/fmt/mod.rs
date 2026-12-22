@@ -86,6 +86,25 @@ fn has_word_after(s: &str, pos: usize, word: &str) -> bool {
     }
 }
 
+/// Whether `line` starts a `struct Name {` declaration, whose `{` opens the
+/// list of fields and not a block body.
+fn is_struct_header(line: &str) -> bool {
+    let rest = line
+        .strip_prefix("export")
+        .map_or(line, |rest| rest.trim_start());
+    let Some(rest) = rest.strip_prefix("struct") else {
+        return false;
+    };
+    if !rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let rest = rest.trim_start();
+    let name_length = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    name_length > 0 && rest[name_length..].trim_start().starts_with('{')
+}
+
 /// Byte offsets of the `{`s on a line (stripped of strings and comments)
 /// that open a block body rather than a table.
 fn block_braces(stripped: &str) -> Vec<usize> {
@@ -282,7 +301,11 @@ pub fn format_source(source: &str) -> Result<String, String> {
         let stripped = strip_strings_and_comments(trimmed);
         // Brace blocks (`if x {`) take the place of `then`/`do`/`end`, so the
         // keyword-driven blocks below stand aside for them.
-        let block_braces = block_braces(&stripped);
+        let block_braces = if is_struct_header(trimmed) {
+            Vec::new()
+        } else {
+            block_braces(&stripped)
+        };
         let has_block_brace = !block_braces.is_empty();
         let opens_brace_block = block_braces
             .last()
@@ -954,6 +977,21 @@ mod tests {
         let input = "for i = 1, 3 {\nprint(i)\n}\nwhile x {\nx = false\n}\ndo {\nlocal y = 1\n}\nrepeat {\nn = n + 1\n} until n > 3\nenum Color {\nRed,\nGreen,\n}\nmatch c {\ncase 1:\nprint(\"one\")\ndefault:\nprint(\"other\")\n}\nlocal t = options ?? {\na = 1,\n}\n";
         let expected = "for i = 1, 3 {\n    print(i)\n}\nwhile x {\n    x = false\n}\ndo {\n    local y = 1\n}\nrepeat {\n    n = n + 1\n} until n > 3\nenum Color {\n    Red,\n    Green,\n}\nmatch c {\n    case 1:\n        print(\"one\")\n    default:\n        print(\"other\")\n}\nlocal t = options ?? {\n    a = 1,\n}\n";
         assert_eq!(format_source(input).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_format_source_indents_struct_fields_and_table_calls() {
+        let input = "struct Vector {\nx: number,\ny: number = 0,\nlabel: string?,\n}\nexport struct P { a: number }\nfunction Vector:length()\nreturn 1\nend\nlocal v = Vector {\nx = 1,\n}\nlocal w = Vector { x = 1 }\nif w.x == 1 {\nprint(w)\n}\n";
+        let expected = "struct Vector {\n    x: number,\n    y: number = 0,\n    label: string?,\n}\nexport struct P { a: number }\nfunction Vector:length()\n    return 1\nend\nlocal v = Vector {\n    x = 1,\n}\nlocal w = Vector { x = 1 }\nif w.x == 1 {\n    print(w)\n}\n";
+        let formatted = format_source(input).unwrap();
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), expected);
+        assert!(is_struct_header("struct Vector {"));
+        assert!(is_struct_header("export struct Vector { x: number }"));
+        assert!(!is_struct_header("struct = {"));
+        assert!(!is_struct_header("struct.x = 1"));
+        assert!(!is_struct_header("exports = 1"));
+        assert!(!is_struct_header("if struct {"));
     }
 
     #[test]

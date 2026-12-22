@@ -24,6 +24,8 @@ local Literal = LiteralM.Literal
 local AttributeArg = Attr.AttributeArg
 local BinOp = Op.BinOp
 local parse_expr = ExprP.parse_precedence
+local parse_header_expr = ExprP.parse_header_expr
+local TyM = require("ast/ty")
 local read_type_annotation = Types.read_type_annotation
 
 local StmtP = {}
@@ -253,6 +255,196 @@ local function parse_type_alias(parser, exported: boolean, at: int)
         parser:fail(`[line {name_tok.line}] expected a type after '=' in the declaration of '{name_tok.value}'`)
     end
     return Stmt.TypeAlias(name_tok.value, exported, ty, name_span, NodeId.next())
+end
+
+-- Structs -------------------------------------------------------------------
+
+-- Where a `struct Name {` or `export struct Name {` declaration starts:
+-- whether it is exported and how many tokens come before `struct`, or nil.
+-- Like `type`, `struct` and `export` stay ordinary names everywhere else
+-- (`local struct = 1`).
+local function struct_decl_start(parser): (boolean?, int?)
+    local function tok(i: int)
+        return parser.tokens[parser.pos + i]
+    end
+    local exported, at = false, 0
+    if is_word_token(tok(0), "export") and is_word_token(tok(1), "struct") then
+        exported, at = true, 1
+    elseif not is_word_token(tok(0), "struct") then
+        return nil, nil
+    end
+    local name = tok(at + 1)
+    if name != nil and name.kind == "name" and is_symbol_token(tok(at + 2), "{") then
+        return exported, at
+    end
+    return nil, nil
+end
+
+-- Whether a field's type admits `nil`, so a construction may leave it out.
+local function type_admits_nil(ty: string): boolean
+    local parsed = TyM.parse(ty)
+    local variant = parsed.__variant
+    if variant == "Optional" or variant == "Nil" then
+        return true
+    end
+    if variant == "Union" then
+        for _, member in ipairs(parsed.types) do
+            if member.__variant == "Nil" or member.__variant == "Optional" then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- The table a struct declaration stands for, from source text parsed like
+-- any other code: a call of a function that gets one thunk per default
+-- value. This is `lower_struct` in `src/parser/stmt.rs`, which says what
+-- the table holds.
+local function lower_struct(parser, name: string, fields: {any}, defaults: {any})
+    local thunk_params, known, params, entries, by_name = {}, {}, {}, {}, {}
+    local checks, show = {}, {}
+    local next_default = 0
+    for i, field in ipairs(fields) do
+        local index = tostring(i - 1)
+        local arg = "_a" .. index
+        local key = "\"" .. field.name .. "\""
+        table.insert(known, "[" .. key .. "] = true")
+        table.insert(params, arg)
+        table.insert(entries, "[" .. key .. "] = " .. arg)
+        table.insert(by_name, "_t[" .. key .. "]")
+        if field.has_default then
+            local thunk = "_d" .. tostring(next_default)
+            next_default += 1
+            table.insert(checks, "        if " .. arg .. " == nil then\n            " .. arg .. " = " .. thunk .. "()\n        end\n")
+            table.insert(thunk_params, thunk)
+        elseif not field.optional then
+            table.insert(checks, "        if " .. arg .. " == nil then\n            error(\"missing field '" .. field.name .. "' of struct " .. name .. "\")\n        end\n")
+        end
+        local x = "_x" .. index
+        table.insert(show, "        local " .. x .. " = _v[" .. key .. "]\n"
+            .. "        if " .. x .. " ~= nil then\n"
+            .. "            if type(" .. x .. ") == 'string' then\n"
+            .. "                " .. x .. " = '\"' .. " .. x .. " .. '\"'\n"
+            .. "            else\n"
+            .. "                " .. x .. " = tostring(" .. x .. ")\n"
+            .. "            end\n"
+            .. "            if _p ~= '' then\n"
+            .. "                _p = _p .. ', '\n"
+            .. "            end\n"
+            .. "            _p = _p .. " .. key .. " .. ' = ' .. " .. x .. "\n"
+            .. "        end\n")
+    end
+    local source = "local _s = function(" .. table.concat(thunk_params, ", ") .. ")\n"
+        .. "    local _S = {}\n"
+        .. "    _S.__index = _S\n"
+        .. "    _S.__name = \"" .. name .. "\"\n"
+        .. "    local _K = { " .. table.concat(known, ", ") .. " }\n"
+        .. "    _S.__newindex = function(_t, _k, _v)\n"
+        .. "        if _K[_k] == nil then\n"
+        .. "            error(\"struct " .. name .. " has no field '\" .. tostring(_k) .. \"'\")\n"
+        .. "        end\n"
+        .. "        rawset(_t, _k, _v)\n"
+        .. "    end\n"
+        .. "    local function _build(" .. table.concat(params, ", ") .. ")\n"
+        .. table.concat(checks)
+        .. "        return setmetatable({ " .. table.concat(entries, ", ") .. " }, _S)\n"
+        .. "    end\n"
+        .. "    _S.new = _build\n"
+        .. "    _S.is = function(_v)\n"
+        .. "        return getmetatable(_v) == _S\n"
+        .. "    end\n"
+        .. "    _S.__tostring = function(_v)\n"
+        .. "        local _p = ''\n"
+        .. table.concat(show)
+        .. "        if _p == '' then\n"
+        .. "            return \"" .. name .. " {}\"\n"
+        .. "        end\n"
+        .. "        return \"" .. name .. " { \" .. _p .. \" }\"\n"
+        .. "    end\n"
+        .. "    setmetatable(_S, {\n"
+        .. "        __call = function(_c, _t)\n"
+        .. "            if _t == nil then\n"
+        .. "                _t = {}\n"
+        .. "            end\n"
+        .. "            for _k, _w in pairs(_t) do\n"
+        .. "                if _K[_k] == nil then\n"
+        .. "                    error(\"unknown field '\" .. tostring(_k) .. \"' for struct " .. name .. "\")\n"
+        .. "                end\n"
+        .. "            end\n"
+        .. "            return _build(" .. table.concat(by_name, ", ") .. ")\n"
+        .. "        end,\n"
+        .. "    })\n"
+        .. "    return _S\n"
+        .. "end\n"
+    local stmts, err = parser:spawn(source):parse_program()
+    if stmts == nil then
+        parser:fail(`internal error lowering struct '{name}': {err}`)
+    end
+    local last = stmts[#stmts]
+    if last == nil or last.__variant != "Local" or last.initializer == nil
+        or last.initializer.__variant != "Function" then
+        parser:fail(`internal error lowering struct '{name}'`)
+    end
+    local thunks = {}
+    for _, value in ipairs(defaults) do
+        table.insert(thunks, Expr.Function({}, { Stmt.Return({ value }, NodeId.next()) }, NodeId.next()))
+    end
+    return Expr.Call(last.initializer, thunks, NodeId.next())
+end
+
+-- `struct Name { field: type = default, ... }`, lowered to a table that is
+-- also the metatable of its instances (see `lower_struct`).
+local function parse_struct(parser, exported: boolean, at: int)
+    local line = parser:peek().line
+    if exported and not parser.top_level_stmt then
+        parser:fail(`[line {line}] 'export struct' is only allowed at the top level of a file`)
+    end
+    parser.pos += at
+    parser:expect_word("struct")
+    local name_tok = parser:advance_token()
+    parser:expect_symbol("{")
+
+    local fields, defaults = {}, {}
+    while true do
+        while parser:match_symbol(",") or parser:match_symbol(";") do end
+        if parser:check_symbol("}") or parser:is_eof() then break end
+        local field_tok = parser:peek()
+        local field_name = parser:expect_name()
+        if field_name == "new" or field_name == "is" or field_name:sub(1, 2) == "__" then
+            parser:fail(`[line {field_tok.line}] struct '{name_tok.value}' cannot have a field called '{field_name}': the name is reserved`)
+        end
+        for _, f in ipairs(fields) do
+            if f.name == field_name then
+                parser:fail(`[line {field_tok.line}] struct '{name_tok.value}' declares the field '{field_name}' twice`)
+            end
+        end
+        local ty = nil
+        if parser:match_symbol(":") then
+            ty = read_type_annotation(parser)
+            if ty == "" then
+                parser:fail(`[line {field_tok.line}] expected a type for the field '{field_name}'`)
+            end
+        end
+        local has_default = parser:match_symbol("=")
+        if has_default then
+            table.insert(defaults, parse_expr(parser))
+        end
+        table.insert(fields, {
+            name = field_name,
+            optional = ty != nil and type_admits_nil(ty),
+            has_default = has_default,
+        })
+        if not (parser:check_symbol("}") or parser:check_symbol(",") or parser:check_symbol(";"))
+            and parser:peek().line == parser.tokens[parser.pos - 1].line then
+            parser:fail("[line " .. tostring(parser:peek().line) .. "] expected ',' or '}' after the field '"
+                .. field_name .. "', got " .. LiteralM.debug_str(parser:peek().value))
+        end
+    end
+    parser:expect_symbol_or_recover("}")
+
+    local initializer = lower_struct(parser, name_tok.value, fields, defaults)
+    return Stmt.Local(name_tok.value, true, false, nil, initializer, NodeId.next())
 end
 
 -- Statements --------------------------------------------------------------
@@ -547,7 +739,7 @@ local BRACE_END = { "}" }
 
 local function parse_if(parser)
     parser:expect_keyword("if")
-    local condition = parse_expr(parser)
+    local condition = parse_header_expr(parser)
     local else_if_branches = {}
     local else_branch = nil
 
@@ -557,7 +749,7 @@ local function parse_if(parser)
         local then_block = parse_block_until_any(parser, BRACE_END)
         parser:expect_symbol_or_recover("}")
         while parser:match_keyword("elseif") do
-            local next_condition = parse_expr(parser)
+            local next_condition = parse_header_expr(parser)
             parser:expect_symbol("{")
             local next_branch = parse_block_until_any(parser, BRACE_END)
             parser:expect_symbol_or_recover("}")
@@ -596,10 +788,10 @@ StmtP.parse_if = parse_if
 
 local function parse_numeric_for(parser, var: string, start)
     parser:expect_symbol(",")
-    local finish = parse_expr(parser)
+    local finish = parse_header_expr(parser)
     local step = nil
     if parser:match_symbol(",") then
-        step = parse_expr(parser)
+        step = parse_header_expr(parser)
     end
     local close = parser:open_block("do")
     local body = parse_block_until_any(parser, { close })
@@ -616,7 +808,7 @@ local function parse_generic_for(parser, first_name: string)
         table.insert(vars, parser:expect_name())
     end
     parser:expect_keyword("in")
-    local source = parse_expr(parser)
+    local source = parse_header_expr(parser)
     local close = parser:open_block("do")
     local body = parse_block_until_any(parser, { close })
     parser:close_block(close)
@@ -637,7 +829,7 @@ StmtP.parse_for = parse_for
 
 local function parse_while(parser)
     parser:expect_keyword("while")
-    local condition = parse_expr(parser)
+    local condition = parse_header_expr(parser)
     local close = parser:open_block("do")
     local body = parse_block_until_any(parser, { close })
     parser:close_block(close)
@@ -1203,7 +1395,7 @@ end
 local function parse_match(parser, as_expr: boolean?)
     local match_start = parser:current_loc()
     parser:expect_word("match")
-    local target_expr = parse_expr(parser)
+    local target_expr = parse_header_expr(parser)
 
     local match_var_id = NodeId.next()
     local match_var_name = `__match_val_{match_var_id}`
@@ -1295,14 +1487,23 @@ parse_statement = function(parser)
     end
     parser:enter()
 
+    -- A block body inside a header (`if f(function() ... end) {`) is a
+    -- fresh context: `f { ... }` calls again.
+    local table_calls_off = parser.no_table_call
+    parser.no_table_call = false
+
     -- Only the statement the program loop just started is top level.
     local top_level = parser.top_level_stmt
     parser.top_level_stmt = false
     local exported, at = type_decl_start(parser)
+    local struct_exported, struct_at = struct_decl_start(parser)
     local stmt = nil
     if exported != nil then
         parser.top_level_stmt = top_level
         stmt = parse_type_alias(parser, exported, at)
+    elseif struct_exported != nil then
+        parser.top_level_stmt = top_level
+        stmt = parse_struct(parser, struct_exported, struct_at)
     elseif is_enum_statement(parser) then
         stmt = parse_enum(parser)
     elseif is_match_statement(parser) then
@@ -1333,6 +1534,7 @@ parse_statement = function(parser)
         stmt = parse_expr_or_assign(parser)
     end
 
+    parser.no_table_call = table_calls_off
     parser.depth -= 1
     parser:record_span(stmt.id, start)
     if #attrs > 0 then

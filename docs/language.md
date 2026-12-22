@@ -197,6 +197,8 @@ point.x = nil           -- remove a field
 
 Arrays start at 1 and `#t` is the length of the array part. Entries may be separated by `,` or `;`, and a trailing separator is allowed.
 
+A function can be called with a table literal without parentheses: `f { x = 1 }` is `f({ x = 1 })`, and `f { 1, 2 }.n` is `f({ 1, 2 }).n`.
+
 ## Operators
 
 | Kind | Operators |
@@ -265,7 +267,7 @@ match shape {
 }
 ```
 
-A braced `if` uses braces for every branch, and `else if` works like `elseif` there. A `{` right after a condition, loop header, parameter list, return type, `do`, `repeat` or `else` always opens a block, never a table, so `if opts ?? {} { ... }` reads as expected.
+A braced `if` uses braces for every branch, and `else if` works like `elseif` there. A `{` right after a condition, loop header, parameter list, return type, `do`, `repeat` or `else` always opens a block, never a table, so `if opts ?? {} { ... }` reads as expected. Everywhere else `f { ... }` calls `f` with that table (see [Methods and objects](#methods-and-objects)), and inside parentheses, brackets and tables that holds in a header too: `if check(Vector { x = 1 }) { ... }`.
 
 `neyuki fmt` writes every block in one style. The default is `then`/`do` ... `end`; a `neyuki.toml` can ask for braces, and the nearest one above the file being formatted is used:
 
@@ -391,7 +393,60 @@ local function first(...) return (...) end
 
 ## Methods and objects
 
-`object:method(args)` calls `object.method(object, args)`, and `function T:method()` defines a function whose first parameter is `self`. With metatables this gives classes:
+`object:method(args)` calls `object.method(object, args)`, and `function T:method()` defines a function whose first parameter is `self`. A `struct` declares a type with a fixed set of fields, and methods are added to it the same way:
+
+```lua
+struct Vector {
+    x: number,
+    y: number = 0,          -- a default
+    label: string?,         -- optional, nil unless given
+}
+
+function Vector:length(): number
+    return math.sqrt(self.x ^ 2 + self.y ^ 2)
+end
+
+function Vector:__add(o: Vector)
+    return Vector { x = self.x + o.x, y = self.y + o.y }
+end
+
+function Vector:__tostring()
+    return `({self.x}, {self.y})`
+end
+
+local v = Vector { x = 3 }              -- by name
+local w = Vector.new(3, 4)              -- by position, in declaration order
+print(tostring(v + w), (v + w):length()) --> (6, 4)	7.211102550927978
+```
+
+`struct Name { ... }` declares a local called `Name`, like `enum` does. Fields are separated by `,` or `;` (or a line break), and a trailing separator is allowed. Each is `name`, `name: type` or either one followed by `= default`.
+
+**Construction.** `Name { field = value, ... }` is a call of `Name` with one table (`f { ... }` is `f({ ... })` for any function, except right after a condition or loop header, where `{` opens the block), and `Name.new(a, b, ...)` takes the values in the order the fields were declared.
+
+- A field that has a default takes it when the value is missing or `nil`. The default is an expression, evaluated again for every instance, so `tags: {string} = {}` gives each instance its own table.
+- A field whose type is `T?` (or a union with `nil`) is optional: it is `nil` unless given.
+- Every other field is required. Leaving it out raises an error that names it, `missing field 'x' of struct Vector`.
+- A name that is not a field raises `unknown field 'z' for struct Vector`. The checker reports it when the table is written in the call (`Vector { x = 1, z = 2 }`) and the program is not run; a table built elsewhere (`Vector(t)`) is checked when the program runs. Values are not converted: the types of the fields are checked by the compiler (`Vector { x = "a" }` is rejected), not when the program runs.
+
+**Instances are sealed.** Declared fields can be read and reassigned (`v.x = 5`, `v.label = nil`), but writing a name that was not declared raises `struct Vector has no field 'z'`. Reading one gives `nil`, as for any table, unless a method of that name exists. Methods and metamethods are looked up on the struct, so `function Vector:__add()`, `__eq`, `__lt`, `__call`, `__len` and the rest work as they do with a metatable. A struct has no field called `new`, `is` or one that starts with `__`, because those names belong to the struct itself.
+
+**Type checks.** `getmetatable(v) == Vector`, and `Vector.is(v)` is `true` for an instance of `Vector` (and `false` for anything else, a plain table with the same fields included). `tostring(v)` is `Vector { x = 3, y = 0 }`, with the fields in declaration order and unset optional fields left out, unless you define `__tostring`.
+
+**In annotations.** The name of a struct is a type: `local p: Vector`, `function f(v: Vector): Vector`. A value whose type is a struct has exactly the declared fields, plus the methods written for the struct in the same block, so the checker rejects `v.z` and `v.z = 1` when `v` is known to be a `Vector` (declared with `: Vector`, a parameter, `self` in a method, or the result of `Vector { ... }` or `Vector.new(...)`), and a value of the wrong type for a field. Values with no known type are not checked. Two structs are different types even when their fields match.
+
+```lua
+local function norm(v: Vector): number
+    return v.z        -- error: struct 'Vector' has no field 'z'
+end
+```
+
+A struct is scoped like any local: one declared in a block hides an outer struct of the same name, and its type does too. `export struct Name { ... }` is allowed at the top level of a file and marks the struct as a type of the module for tooling, like `export type`; the module still has to return the struct (`return { Vector = Vector }`) for others to use it. `struct` is a keyword only at the start of `struct <Name> {`; `local struct = 1` and `struct(x)` mean what they always did.
+
+A struct is a table underneath, so it works the same on the VM and in native builds. The declaration is lowered to a table that is also the metatable of its instances, with `__index` set to itself, a `__newindex` that refuses undeclared fields, `__tostring`, `new`, `is` and a `__call` that reads the table passed to it. A declared layout is also what a future native backend can use to keep fields in slots instead of hashed keys; nothing relies on it yet.
+
+### Metatables
+
+Under a `struct` is the mechanism that makes it work, and it is available directly. With metatables a plain table gives classes:
 
 ```lua
 local Vector = {}

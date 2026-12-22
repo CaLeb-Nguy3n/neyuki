@@ -93,6 +93,11 @@ pub struct Parser {
     /// returned (`local { a, b } = t` is a hidden local plus one local per
     /// name). The block loops take them right after that statement.
     pub(crate) pending: Vec<Stmt>,
+    /// Set while a header such as `if cond {` is being read, where a `{`
+    /// after an expression opens the body instead of passing a table:
+    /// `f { ... }` calls `f` with a table everywhere else. Brackets,
+    /// parentheses, table constructors and function bodies clear it.
+    pub(crate) no_table_call: bool,
 }
 
 /// Parses `source` and returns its tokens with the position of every block's
@@ -125,6 +130,7 @@ impl Parser {
             top_level_stmt: false,
             block_marks: Vec::new(),
             pending: Vec::new(),
+            no_table_call: false,
         }
     }
 
@@ -150,6 +156,7 @@ impl Parser {
                 top_level_stmt: false,
                 block_marks: Vec::new(),
                 pending: Vec::new(),
+                no_table_call: false,
             },
             comments,
         )
@@ -1300,5 +1307,170 @@ end";
                 "{stmt:?}"
             );
         }
+    }
+
+    #[test]
+    fn struct_declaration_lowers_to_a_local_and_records_its_fields() {
+        let src = "struct P {\n    x: number,\n    y: number = 0,\n    label: string?,\n    tags: {string} | nil\n}";
+        let mut parser = Parser::new(src);
+        let (program, _) = parser.parse_program().expect("struct parses");
+        let pool = parser.take_match_pool();
+        assert_eq!(program.len(), 1);
+        let Stmt::Local {
+            name,
+            is_const: true,
+            initializer: Some(Expr::Call { args, .. }),
+            id,
+            ..
+        } = &program[0]
+        else {
+            panic!(
+                "expected a const local holding a call, got {:?}",
+                program[0]
+            );
+        };
+        assert_eq!(name, "P");
+        // One thunk, for the one field that has a default.
+        assert_eq!(args.len(), 1);
+        let decl = pool.get_struct(*id).expect("the declaration is recorded");
+        assert!(!decl.exported);
+        let fields: Vec<(&str, bool, bool)> = decl
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.is_required(), f.has_default))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("x", true, false),
+                ("y", false, true),
+                ("label", false, false),
+                ("tags", false, false),
+            ]
+        );
+        assert_eq!(decl.fields[0].ty.as_deref(), Some("number"));
+        assert_eq!(decl.fields[0].span.start.line, 2);
+        assert_eq!(decl.name_span.start.line, 1);
+    }
+
+    #[test]
+    fn export_struct_is_exported_and_only_allowed_at_the_top_level() {
+        let mut parser = Parser::new("export struct P { x: number }");
+        let (program, _) = parser.parse_program().expect("export struct parses");
+        let pool = parser.take_match_pool();
+        assert!(
+            pool.get_struct(program[0].node_id())
+                .expect("recorded")
+                .exported
+        );
+        let err = Parser::new("do\n  export struct P { x: number }\nend")
+            .parse_program()
+            .unwrap_err();
+        assert!(err.contains("only allowed at the top level"), "{err}");
+    }
+
+    #[test]
+    fn struct_declarations_reject_bad_fields() {
+        for (src, message) in [
+            (
+                "struct P { x: number, x: string }",
+                "declares the field 'x' twice",
+            ),
+            ("struct P { new: number }", "reserved"),
+            ("struct P { is: number }", "reserved"),
+            ("struct P { __index: number }", "reserved"),
+            ("struct P { x: number y: number }", "expected ',' or '}'"),
+            ("struct P { x: }", "expected a type"),
+        ] {
+            let err = Parser::new(src).parse_program().unwrap_err();
+            assert!(err.contains(message), "{src}: {err}");
+        }
+    }
+
+    #[test]
+    fn struct_fields_may_be_called_like_keywords() {
+        let src =
+            "struct Range {\n    start: number,\n    end: number,\n    type: string = \"r\",\n}";
+        let mut parser = Parser::new(src);
+        let (program, _) = parser.parse_program().expect("keyword fields parse");
+        let pool = parser.take_match_pool();
+        let decl = pool.get_struct(program[0].node_id()).expect("recorded");
+        let names: Vec<&str> = decl.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["start", "end", "type"]);
+    }
+
+    #[test]
+    fn struct_stays_an_ordinary_name_elsewhere() {
+        for src in [
+            "local struct = 1\nstruct = struct + 1\nreturn struct",
+            "local function f(struct) return struct end",
+            "local t = { struct = 1 }\nreturn t.struct",
+            "struct(1)",
+            "struct.x = 1",
+            "struct = {}",
+        ] {
+            let mut parser = Parser::new(src);
+            parser
+                .parse_program()
+                .unwrap_or_else(|e| panic!("{src}: {e}"));
+            assert!(parser.take_match_pool().structs().next().is_none(), "{src}");
+        }
+    }
+
+    #[test]
+    fn a_table_after_an_expression_is_a_call_except_in_block_headers() {
+        // `f { ... }` calls `f` with the table.
+        let mut parser = Parser::new("local v = Vector { x = 1 }\nbuild { 1, 2 }.n = 3");
+        let (program, _) = parser.parse_program().expect("table calls parse");
+        let Stmt::Local {
+            initializer: Some(Expr::Call { callee, args, .. }),
+            ..
+        } = &program[0]
+        else {
+            panic!("expected a call, got {:?}", program[0]);
+        };
+        assert!(matches!(callee.as_ref(), Expr::Variable { name, .. } if name == "Vector"));
+        assert!(matches!(args.as_slice(), [Expr::Table { .. }]));
+
+        // In a header the `{` opens the body, whatever came before it.
+        for src in [
+            "if ready { run() }",
+            "if a.b { run() } elseif c { run() } else { run() }",
+            "while f(x) { run() }",
+            "for i = 1, n { run() }",
+            "for k, v in pairs(t) { run() }",
+            "for k, v in items { run() }",
+            "match value { case 1: run() }",
+            "repeat { run() } until done",
+        ] {
+            let mut parser = Parser::new(src);
+            let (program, _) = parser
+                .parse_program()
+                .unwrap_or_else(|e| panic!("{src}: {e}"));
+            assert_eq!(program.len(), 1, "{src}");
+        }
+
+        // Inside parentheses, brackets and tables a table call is allowed
+        // again, even in a header.
+        let mut parser = Parser::new("if check(Vector { x = 1 }) { run() }");
+        let (program, _) = parser.parse_program().expect("nested table call parses");
+        let Stmt::If { data, .. } = &program[0] else {
+            panic!("expected an if");
+        };
+        let Expr::Call { args, .. } = &data.condition else {
+            panic!("expected a call condition");
+        };
+        assert!(matches!(&args[0], Expr::Call { .. }));
+        assert!(
+            Parser::new("if t[f { 1 }] { run() }")
+                .parse_program()
+                .is_ok()
+        );
+        // A function body inside a header is a fresh context.
+        assert!(
+            Parser::new("if run(function() return f { 1 } end) { run() }")
+                .parse_program()
+                .is_ok()
+        );
     }
 }

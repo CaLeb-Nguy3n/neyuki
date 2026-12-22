@@ -60,7 +60,8 @@ impl NeyukiType {
                 "array" | "list" => NeyukiType::Array(Box::new(NeyukiType::Any)),
                 "buf" | "buffer" => NeyukiType::Buffer,
                 "thread" | "coroutine" => NeyukiType::Thread,
-                other => NeyukiType::Custom(other.to_string()),
+                // Named types keep their case: `Point` and `point` differ.
+                _ => NeyukiType::Custom(name.clone()),
             },
             TypeExpr::Optional(inner) => NeyukiType::Optional(Box::new(Self::from_ast_type(inner))),
             TypeExpr::Array(inner) => NeyukiType::Array(Box::new(Self::from_ast_type(inner))),

@@ -2937,6 +2937,49 @@ error(\"uncaught after all that\")
 }
 
 #[test]
+fn structs_match_the_vm() {
+    check_extern_case(
+        "structs",
+        "\
+struct Point {
+    x: number,
+    y: number = 0,
+    label: string?,
+}
+function Point:len2() return self.x * self.x + self.y * self.y end
+function Point:__add(o) return Point { x = self.x + o.x, y = self.y + o.y } end
+local p = Point { x = 3 }
+local q = Point.new(1, 2, \"q\")
+print(p, q, p + q, p:len2(), Point.is(p), Point.is({}), getmetatable(q) == Point)
+p.x = 10
+p.label = \"set\"
+print(p.x, p.label, p)
+p.label = nil
+p.label = \"again\"
+print(p.label)
+
+-- the errors name the field
+local function says(f, text)
+    local ok, err = pcall(f)
+    print(ok, string.find(err, text, 1, true) ~= nil)
+end
+says(function() p[\"z\"] = 1 end, \"no field 'z'\")
+says(Point.new, \"missing field 'x'\")
+local extra = { x = 1, z = 2 }
+says(function() return Point(extra) end, \"unknown field 'z'\")
+
+-- a default is evaluated for every instance
+local n = 0
+struct Item {
+    id: number = (function() n += 1; return n end)(),
+}
+print(Item {}.id, Item.new().id, Item { id = 9 }.id, n)
+",
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
 fn metatables_match_the_vm() {
     check_extern_case(
         "metatables",

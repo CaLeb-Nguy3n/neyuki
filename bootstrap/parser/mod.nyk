@@ -59,6 +59,11 @@ export type Parser = {
     -- Statements a declaration expanded into after the one `parse_statement`
     -- returned; the block loops take them right after it.
     pending: {any},
+    -- Set while a header such as `if cond {` is being read, where a `{`
+    -- after an expression opens the body instead of passing a table:
+    -- `f { ... }` calls `f` with a table everywhere else. Brackets,
+    -- parentheses, table constructors and function bodies clear it.
+    no_table_call: boolean,
 }
 
 local ParserMethods = {}
@@ -86,6 +91,7 @@ local function make(tokens: {any}, lex_error: string?): Parser
         case_colon_pos = nil,
         top_level_stmt = false,
         pending = {},
+        no_table_call = false,
     }, ParserMethods)
 end
 

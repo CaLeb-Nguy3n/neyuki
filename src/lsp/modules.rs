@@ -68,12 +68,14 @@ pub struct Member {
     pub children: Vec<Member>,
 }
 
-/// A `type` or `export type` declaration.
+/// A `type` or `export type` declaration, or a `struct`, whose type is the
+/// record of its fields.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeDecl {
     pub name: String,
     pub ty: String,
     pub exported: bool,
+    pub is_struct: bool,
     pub doc: String,
     pub pos: Pos,
 }
@@ -123,6 +125,7 @@ struct Extractor<'a> {
     text: &'a str,
     starts: Vec<usize>,
     spans: &'a SpanPool,
+    matches: &'a crate::ast::matching::MatchPool,
 }
 
 /// The shape of the module `text`, or `None` when it does not parse. `stem`
@@ -133,6 +136,7 @@ pub fn extract(text: &str, stem: &str) -> Option<Shape> {
         text,
         starts: line_starts(text),
         spans: &parsed.spans,
+        matches: &parsed.matches,
     };
     Some(extractor.shape(&parsed.stmts, stem))
 }
@@ -306,6 +310,19 @@ impl Extractor<'_> {
         stmts
             .iter()
             .filter_map(|stmt| match stmt {
+                Stmt::Local { name, id, .. } => {
+                    let decl = self.matches.get_struct(*id)?;
+                    let at = &decl.name_span.start;
+                    let offset = self.offset(at.line, at.column)?;
+                    Some(TypeDecl {
+                        name: name.clone(),
+                        ty: decl.record_type(),
+                        exported: decl.exported,
+                        is_struct: true,
+                        doc: self.docs_above(offset),
+                        pos: self.pos(offset, name.len()),
+                    })
+                }
                 Stmt::TypeAlias {
                     name,
                     exported,
@@ -318,6 +335,7 @@ impl Extractor<'_> {
                         name: name.clone(),
                         ty: ty.clone(),
                         exported: *exported,
+                        is_struct: false,
                         doc: self.docs_above(offset),
                         pos: self.pos(offset, name.len()),
                     })
@@ -776,12 +794,21 @@ fn type_entry(decl: &TypeDecl, full_name: String) -> Entry {
         owner: None,
         params: Vec::new(),
         returns: decl.ty.clone(),
-        signature: format!(
-            "{}type {} = {}",
-            if decl.exported { "export " } else { "" },
-            decl.name,
-            decl.ty
-        ),
+        signature: if decl.is_struct {
+            format!(
+                "{}struct {} {}",
+                if decl.exported { "export " } else { "" },
+                decl.name,
+                decl.ty
+            )
+        } else {
+            format!(
+                "{}type {} = {}",
+                if decl.exported { "export " } else { "" },
+                decl.name,
+                decl.ty
+            )
+        },
         doc: decl.doc.clone(),
         page: String::new(),
     }

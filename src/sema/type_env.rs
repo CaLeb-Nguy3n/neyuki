@@ -42,6 +42,10 @@ impl<'a> SemanticAnalyzer<'a> {
                 let Some(alias) = self.scope_mgr.lookup_type(name) else {
                     return ty.clone();
                 };
+                // A struct is its own type, not a name for another one.
+                if alias.structure.is_some() {
+                    return ty.clone();
+                }
                 if active.contains(name) || *budget == 0 {
                     return TypeExpr::Any;
                 }
@@ -121,6 +125,7 @@ impl<'a> SemanticAnalyzer<'a> {
         let alias = TypeAlias {
             ty: TypeExpr::parse(ty),
             span,
+            structure: None,
         };
         if let Err(orig_span) = self.scope_mgr.define_type(name, alias) {
             let diag = Diagnostic::error(format!("duplicate type '{}' in the same scope", name))

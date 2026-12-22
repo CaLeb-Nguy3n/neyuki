@@ -52,6 +52,8 @@ Type declarations are erased at compile time, so they do not change what a modul
 
 The bundled `@neyuki/log` module exports `Logger`, `LoggerOptions`, `SinkOptions` and `LogRecord` this way (`log.Logger`, ...), and `@neyuki/yaml` its option types.
 
+`export struct Name { ... }` does the same for a struct, with the fields as the type, and tooling lists its fields for `module.Name`. Unlike a type, a struct is a value, so the module returns it like any table: `return { Name = Name }`.
+
 ---
 
 ## 2. Module Resolution (`require`)

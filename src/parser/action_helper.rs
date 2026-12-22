@@ -162,7 +162,10 @@ impl ActionHelper {
         } else if token.kind == "symbol" {
             matches!(token.value.as_str(), ";" | "@")
         } else if token.kind == "name" {
-            matches!(token.value.as_str(), "enum" | "match" | "type" | "export")
+            matches!(
+                token.value.as_str(),
+                "enum" | "match" | "struct" | "type" | "export"
+            )
         } else {
             token.kind == "eof"
         }

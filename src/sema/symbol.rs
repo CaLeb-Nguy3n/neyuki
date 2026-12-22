@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use crate::ast::matching::EnumDecl;
+use crate::ast::matching::{EnumDecl, StructDecl};
 use crate::diagnostics::span::Span;
 use crate::sema::types::NeyukiType;
 
@@ -35,6 +35,8 @@ pub struct Symbol {
     pub deprecated: Option<String>,
     /// The variants, when an `enum` statement declared this name.
     pub enum_decl: Option<Rc<EnumDecl>>,
+    /// The fields, when a `struct` statement declared this name.
+    pub struct_decl: Option<Rc<StructDecl>>,
 }
 
 impl Symbol {
@@ -62,6 +64,7 @@ impl Symbol {
             allow_unused: false,
             deprecated: None,
             enum_decl: None,
+            struct_decl: None,
         }
     }
 }

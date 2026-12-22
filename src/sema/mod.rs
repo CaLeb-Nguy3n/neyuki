@@ -8,6 +8,7 @@ pub mod generics;
 pub mod infer;
 pub mod scope;
 pub mod strict;
+pub mod structs;
 pub mod symbol;
 pub mod type_env;
 pub mod types;

@@ -54,6 +54,7 @@ Statement       ::= BindingStmt
                   | RepeatStmt
                   | MatchStmt
                   | EnumStmt
+                  | StructStmt
                   | ReturnStmt
                   | BreakStmt
                   | ContinueStmt
@@ -143,6 +144,13 @@ VariantPattern  ::= IDENTIFIER "." IDENTIFIER [ "(" [ PatternList ] ")" ]
 WildcardPattern ::= "_"
 PatternList     ::= Pattern { "," Pattern }
 
+StructStmt      ::= [ "export" ] "struct" IDENTIFIER "{" [ StructFields ] "}"
+                    (* contextual: only when "struct" (or "export" "struct") is followed by
+                       IDENTIFIER and "{". "export" is only allowed at the top level. A struct
+                       lowers to a local table; see language.md, "Methods and objects". *)
+StructFields    ::= StructField { ( "," | ";" ) StructField } [ "," | ";" ]
+StructField     ::= IDENTIFIER [ ":" Type ] [ "=" Expr ]
+
 EnumStmt        ::= "enum" IDENTIFIER
                     ( EnumVariants "end" | "{" EnumVariants "}" )
 EnumVariants    ::= EnumVariant { "," EnumVariant } [ "," ]
@@ -180,7 +188,7 @@ Precedence hierarchy from lowest to highest:
 | 11 | `*`, `/`, `//`, `%` | Left | Multiplication, division, int division, modulo |
 | 12 | `not`, `#`, `-`, `~` | Right (prefix) | Logical NOT, length, unary negation, bitwise NOT |
 | 13 | `^` | Right | Exponentiation |
-| 14 | Postfix calls, indexing | Left | `()`, `[]`, `.`, `:` |
+| 14 | Postfix calls, indexing | Left | `()`, `[]`, `.`, `:`, and `{ ... }` (a call with one table, except right after a condition or loop header) |
 
 ---
 

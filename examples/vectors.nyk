@@ -1,0 +1,30 @@
+-- A struct with a default, a method and operators.
+
+struct Vector {
+    x: number,
+    y: number = 0,
+}
+
+function Vector:length(): number
+    return math.sqrt(self.x ^ 2 + self.y ^ 2)
+end
+
+function Vector:__add(other: Vector): Vector
+    return Vector { x = self.x + other.x, y = self.y + other.y }
+end
+
+function Vector:__tostring()
+    return `({self.x}, {self.y})`
+end
+
+local a = Vector { x = 3, y = 4 }
+local b = Vector.new(1)
+print(a, b, a + b)
+print(`|a| = {a:length()}`)
+
+a.x = 6
+print(a)
+
+-- Only the declared fields can be written.
+local ok, err = try(function() a["z"] = 1 end)
+print(ok, err)

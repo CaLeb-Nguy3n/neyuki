@@ -1459,6 +1459,7 @@ fn make_completion_item(label: &str, detail: &str, kind: usize) -> Json {
 fn collect_symbols_from_stmts(
     stmts: &[crate::ast::Stmt],
     spans: &crate::ast::span::SpanPool,
+    matches: &crate::ast::matching::MatchPool,
     out: &mut Vec<FoundSymbol>,
 ) {
     for stmt in stmts {
@@ -1488,12 +1489,12 @@ fn collect_symbols_from_stmts(
                     line_1_based: line_1,
                     col_1_based: col_1,
                 });
-                collect_symbols_from_stmts(body, spans, out);
+                collect_symbols_from_stmts(body, spans, matches, out);
             }
             crate::ast::Stmt::Function {
                 name: None, body, ..
             } => {
-                collect_symbols_from_stmts(body, spans, out);
+                collect_symbols_from_stmts(body, spans, matches, out);
             }
             crate::ast::Stmt::Local {
                 name,
@@ -1509,6 +1510,18 @@ fn collect_symbols_from_stmts(
                     continue;
                 }
                 let (line_1, col_1) = (s.start.line, s.start.column);
+                // A `struct` shows its fields, and its initializer is
+                // generated code with nothing in it to list.
+                if let Some(decl) = matches.get_struct(*id) {
+                    out.push(FoundSymbol {
+                        name: name.clone(),
+                        detail: struct_detail(decl),
+                        kind: 23, // Struct
+                        line_1_based: decl.name_span.start.line,
+                        col_1_based: decl.name_span.start.column,
+                    });
+                    continue;
+                }
                 let ty = type_name.as_deref().unwrap_or("any");
                 out.push(FoundSymbol {
                     name: name.clone(),
@@ -1518,7 +1531,7 @@ fn collect_symbols_from_stmts(
                     col_1_based: col_1,
                 });
                 if let Some(init) = initializer {
-                    collect_symbols_from_expr(init, spans, out);
+                    collect_symbols_from_expr(init, spans, matches, out);
                 }
             }
             crate::ast::Stmt::LocalMany {
@@ -1543,39 +1556,39 @@ fn collect_symbols_from_stmts(
                     });
                 }
                 for init in initializers {
-                    collect_symbols_from_expr(init, spans, out);
+                    collect_symbols_from_expr(init, spans, matches, out);
                 }
             }
             crate::ast::Stmt::If { data, .. } => {
-                collect_symbols_from_stmts(&data.then_branch, spans, out);
+                collect_symbols_from_stmts(&data.then_branch, spans, matches, out);
                 for (_, branch) in &data.else_if_branches {
-                    collect_symbols_from_stmts(branch, spans, out);
+                    collect_symbols_from_stmts(branch, spans, matches, out);
                 }
                 if let Some(ref else_branch) = data.else_branch {
-                    collect_symbols_from_stmts(else_branch, spans, out);
+                    collect_symbols_from_stmts(else_branch, spans, matches, out);
                 }
             }
             crate::ast::Stmt::For { body, .. } => {
-                collect_symbols_from_stmts(body, spans, out);
+                collect_symbols_from_stmts(body, spans, matches, out);
             }
             crate::ast::Stmt::NumericFor { data, .. } => {
-                collect_symbols_from_stmts(&data.body, spans, out);
+                collect_symbols_from_stmts(&data.body, spans, matches, out);
             }
             crate::ast::Stmt::While { body, .. } => {
-                collect_symbols_from_stmts(body, spans, out);
+                collect_symbols_from_stmts(body, spans, matches, out);
             }
             crate::ast::Stmt::Repeat { body, .. } => {
-                collect_symbols_from_stmts(body, spans, out);
+                collect_symbols_from_stmts(body, spans, matches, out);
             }
             crate::ast::Stmt::Expr { expr, .. } => {
-                collect_symbols_from_expr(expr, spans, out);
+                collect_symbols_from_expr(expr, spans, matches, out);
             }
             crate::ast::Stmt::Assign { value, .. } => {
-                collect_symbols_from_expr(value, spans, out);
+                collect_symbols_from_expr(value, spans, matches, out);
             }
             crate::ast::Stmt::AssignMany { values, .. } => {
                 for v in values {
-                    collect_symbols_from_expr(v, spans, out);
+                    collect_symbols_from_expr(v, spans, matches, out);
                 }
             }
             crate::ast::Stmt::TypeAlias {
@@ -1606,10 +1619,36 @@ fn collect_symbols_from_stmts(
 fn collect_symbols_from_expr(
     expr: &crate::ast::Expr,
     spans: &crate::ast::span::SpanPool,
+    matches: &crate::ast::matching::MatchPool,
     out: &mut Vec<FoundSymbol>,
 ) {
     if let crate::ast::Expr::Function { body, .. } = expr {
-        collect_symbols_from_stmts(body, spans, out);
+        collect_symbols_from_stmts(body, spans, matches, out);
+    }
+}
+
+/// `struct Point { x: number, y: number = ..., label: string? }`.
+fn struct_detail(decl: &crate::ast::matching::StructDecl) -> String {
+    let fields: Vec<String> = decl
+        .fields
+        .iter()
+        .map(|field| {
+            let mut text = field.name.clone();
+            if let Some(ty) = &field.ty {
+                text.push_str(": ");
+                text.push_str(ty);
+            }
+            if field.has_default {
+                text.push_str(" = ...");
+            }
+            text
+        })
+        .collect();
+    let export = if decl.exported { "export " } else { "" };
+    if fields.is_empty() {
+        format!("{export}struct {} {{}}", decl.name)
+    } else {
+        format!("{export}struct {} {{ {} }}", decl.name, fields.join(", "))
     }
 }
 
@@ -1617,7 +1656,7 @@ fn extract_document_symbols(content: &str) -> Vec<FoundSymbol> {
     let mut symbols = Vec::new();
     let parsed = crate::compiler::parse_with_recovery(content);
     if !parsed.stmts.is_empty() {
-        collect_symbols_from_stmts(&parsed.stmts, &parsed.spans, &mut symbols);
+        collect_symbols_from_stmts(&parsed.stmts, &parsed.spans, &parsed.matches, &mut symbols);
     }
     symbols
 }
@@ -2708,6 +2747,57 @@ end
         let text = "--!importall\nlocal r: log.LogRecord = nil\nr.";
         let resp = query_in(&dir, text, "textDocument/completion");
         assert!(resp.contains("\"label\":\"level\""), "{resp}");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn test_lsp_structs_show_their_fields_complete_them_and_go_to_the_declaration() {
+        let dir = scratch("struct_fields");
+        let head = "struct Vector {\n    x: number,\n    y: number = 0,\n    label: string?,\n}\nlocal v = Vector { x = 1 }\nlocal a: Vector = v\n";
+        let mut server = LspServer::new();
+        let uri = open_file(
+            &mut server,
+            &dir.join("main.nyk"),
+            &format!("{head}local n = v\n"),
+        );
+
+        // Hovering the name lists the fields.
+        let resp = request_in(&mut server, &uri, "textDocument/hover", 5, 12);
+        assert!(resp.contains("struct Vector"), "{resp}");
+        assert!(resp.contains("x: number"), "{resp}");
+        assert!(resp.contains("label: string?"), "{resp}");
+
+        // Go to definition from a use of the name.
+        let resp = request_in(&mut server, &uri, "textDocument/definition", 5, 12);
+        assert!(resp.contains("\"line\":0"), "{resp}");
+
+        // After `v.`, for a value built from the struct and for one annotated
+        // with it. The text does not parse while it is typed, so the last
+        // good one supplies the struct.
+        for receiver in ["v", "a"] {
+            let typing = format!("{head}{receiver}.");
+            change_file(&mut server, &uri, &typing);
+            let (line, character) = end_position(&typing);
+            let resp = request_in(
+                &mut server,
+                &uri,
+                "textDocument/completion",
+                line,
+                character,
+            );
+            for field in ["x", "y", "label"] {
+                assert!(
+                    resp.contains(&format!("\"label\":\"{field}\"")),
+                    "{receiver}.{field}: {resp}"
+                );
+            }
+            assert!(resp.contains("\"detail\":\"label: string?\""), "{resp}");
+            change_file(&mut server, &uri, &format!("{head}local n = v\n"));
+        }
+
+        // The document outline lists the struct.
+        let resp = request_in(&mut server, &uri, "textDocument/documentSymbol", 0, 0);
+        assert!(resp.contains("\"name\":\"Vector\""), "{resp}");
         cleanup(&dir);
     }
 

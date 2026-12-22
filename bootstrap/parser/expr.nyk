@@ -71,6 +71,18 @@ end
 ExprP.parse_precedence = parse_precedence
 ExprP.parse_expr = parse_precedence
 
+-- Parses the expression of a block header (`if cond {`, `while cond {`),
+-- where a `{` after it opens the body rather than passing a table. The
+-- other places that clear the flag do it inline, to save a call frame per
+-- nested level.
+function ExprP.parse_header_expr(parser)
+    local saved = parser.no_table_call
+    parser.no_table_call = true
+    local expr = parse_precedence(parser)
+    parser.no_table_call = saved
+    return expr
+end
+
 local function parse_interp_parts(parser, value: string): {any}
     -- The tokenizer encodes the parts as `L<len>:<text>` and `E<len>:<source>`.
     local malformed = "syntax error: malformed interpolated string"
@@ -148,7 +160,10 @@ local function parse_prefix_inner(parser)
 
     if parser:check_symbol("(") then
         parser:expect_symbol("(")
+        local saved_table_call = parser.no_table_call
+        parser.no_table_call = false
         local inner = parse_precedence(parser)
+        parser.no_table_call = saved_table_call
         parser:expect_symbol(")")
         -- Parentheses cut a call or `...` down to its first value.
         local expr = inner
@@ -264,8 +279,16 @@ parse_postfix = function(parser, expr)
             local args = parse_call_args(parser)
             expr = Expr.MethodCall(expr, method, args, NodeId.next())
             parser:record_span(expr.id, start)
+        elseif parser:check_symbol("{") and not parser.no_table_call then
+            -- `f { x = 1 }` calls `f` with that table.
+            local arg = parse_table(parser)
+            expr = Expr.Call(expr, { arg }, NodeId.next())
+            parser:record_span(expr.id, start)
         elseif parser:match_symbol("[") then
+            local saved_table_call = parser.no_table_call
+            parser.no_table_call = false
             local index = parse_precedence(parser)
+            parser.no_table_call = saved_table_call
             parser:expect_symbol("]")
             expr = Expr.Index(expr, index, NodeId.next())
             parser:record_span(expr.id, start)
@@ -280,6 +303,8 @@ ExprP.parse_postfix = parse_postfix
 
 parse_table = function(parser)
     local start = parser:current_loc()
+    local saved_table_call = parser.no_table_call
+    parser.no_table_call = false
     parser:expect_symbol("{")
     local entries = {}
     if not parser:check_symbol("}") then
@@ -320,6 +345,7 @@ parse_table = function(parser)
         end
     end
     parser:expect_symbol("}")
+    parser.no_table_call = saved_table_call
     local expr = Expr.Table(entries, NodeId.next())
     parser:record_span(expr.id, start)
     return expr
@@ -329,12 +355,15 @@ ExprP.parse_table = parse_table
 
 parse_call_args = function(parser): {any}
     local args = {}
+    local saved_table_call = parser.no_table_call
+    parser.no_table_call = false
     if not parser:check_symbol(")") then
         while true do
             table.insert(args, parse_precedence(parser))
             if not parser:match_symbol(",") then break end
         end
     end
+    parser.no_table_call = saved_table_call
     parser:expect_symbol(")")
     return args
 end

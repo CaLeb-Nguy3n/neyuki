@@ -65,10 +65,14 @@ impl<'a> SemanticAnalyzer<'a> {
                 }
             }
             Expr::Member { object, field, .. } => {
-                if let NeyukiType::Record(fields) = self.infer_expr_with_env(object, env)
+                let object_ty = self.infer_expr_with_env(object, env);
+                if let NeyukiType::Record(fields) = &object_ty
                     && let Some((_, field_ty)) = fields.iter().find(|(k, _)| k == field)
                 {
                     return field_ty.clone();
+                }
+                if let Some(field_ty) = self.struct_field_type(&object_ty, field) {
+                    return field_ty;
                 }
                 NeyukiType::Any
             }
@@ -78,6 +82,11 @@ impl<'a> SemanticAnalyzer<'a> {
                 _ => NeyukiType::Any,
             },
             Expr::Call { callee, args, .. } => {
+                if !matches!(callee.as_ref(), Expr::Variable { name, .. } if env.contains_key(name))
+                    && let Some(instance) = self.constructed_struct_type(callee)
+                {
+                    return instance;
+                }
                 let callee_ty = self.infer_expr_with_env(callee, env);
                 let arg_tys: Vec<NeyukiType> = args
                     .iter()
