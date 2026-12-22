@@ -725,6 +725,14 @@ fn definitely_returns(stmts: &[Stmt]) -> bool {
     for stmt in stmts {
         match stmt {
             Stmt::Return { .. } => return true,
+            // A call to `error` never gives control back, which is how a
+            // `match` expression ends when no case matched.
+            Stmt::Expr {
+                expr: Expr::Call { callee, .. },
+                ..
+            } if matches!(callee.as_ref(), Expr::Variable { name, .. } if name == "error") => {
+                return true;
+            }
             Stmt::If { data, .. } => {
                 let all_branches = definitely_returns(&data.then_branch)
                     && data

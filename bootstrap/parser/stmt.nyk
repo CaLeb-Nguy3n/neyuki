@@ -1030,8 +1030,147 @@ end
 
 StmtP.push_stmt = push_stmt
 
--- The statements of one clause, up to the next clause or `close`.
-local function parse_clause_body(parser, close: string, into: {any}): {any}
+-- `expr` cut down to its first value, as an `if` or `match` expression
+-- yields exactly one.
+local function single_value(expr)
+    local v = expr.__variant
+    if v == "Call" or v == "MethodCall" or v == "Vararg" then
+        return Expr.Paren(expr, NodeId.next())
+    end
+    return expr
+end
+
+-- A body that is one expression, returned as a single value.
+local function return_one(value)
+    local single = single_value(value)
+    return Stmt.Return({ single }, NodeId.next())
+end
+
+-- Whether statements use the `...` of the function around them. Like
+-- `mentions`, this goes through every table in the tree, and it does not
+-- look into functions, which have a `...` of their own.
+local function uses_vararg(body: {any}): boolean
+    local pending = { body }
+    while #pending > 0 do
+        local node = table.remove(pending)
+        local v = node.__variant
+        if v == "Vararg" then return true end
+        if v != "Function" then
+            for key, value in pairs(node) do
+                if type(value) == "table" and (v == nil or type(key) == "string") then
+                    table.insert(pending, value)
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- `(function() body end)()`, which is how `if` and `match` expressions run
+-- statements where an expression is wanted. When the body reads `...`, the
+-- function takes the enclosing function's `...` as its own.
+local function call_on_the_spot(parser, body: {any}, start)
+    local params = {}
+    local args = {}
+    if uses_vararg(body) then
+        params = { ExprM.param("...", nil, true) }
+        args = { Expr.Vararg(NodeId.next()) }
+    end
+    local func = Expr.Function(params, body, NodeId.next())
+    parser:record_span(func.id, start)
+    local call = Expr.Call(func, args, NodeId.next())
+    parser:record_span(call.id, start)
+    return call
+end
+
+-- "true" or "false" for a literal condition, which picks its branch up
+-- front, and nil for any other.
+local function constant_condition(expr): string?
+    if expr.__variant != "Literal" then return nil end
+    local lit = expr.value
+    if lit.__variant == "Bool" then
+        if lit.value then return "true" end
+        return "false"
+    end
+    if lit.__variant == "Nil" then return "false" end
+    return nil
+end
+
+-- `if a then b elseif c then d else e`, which reaches as far right as an
+-- expression can. Each branch is one expression and only the branch taken
+-- is evaluated. It is lowered to an `if` statement in a function that is
+-- called on the spot, unless a literal condition picks the branch.
+function StmtP.parse_if_expr(parser, start)
+    local line = parser:peek().line
+    parser:expect_keyword("if")
+    local arms = {}
+    while true do
+        local condition = parse_expr(parser)
+        parser:expect_keyword("then")
+        local value = parse_expr(parser)
+        table.insert(arms, { condition = condition, value = value })
+        if not parser:match_keyword("elseif") then break end
+    end
+    if not parser:match_keyword("else") then
+        parser:fail(`[line {line}] an if-expression needs an 'else' branch (expected 'else', found {LiteralM.debug_str(parser:peek().value)})`)
+    end
+    local otherwise = parse_expr(parser)
+
+    -- A literal condition decides its branch now, dropping the ones after it.
+    local kept = {}
+    for _, arm in ipairs(arms) do
+        local known = constant_condition(arm.condition)
+        if known == "true" then
+            otherwise = arm.value
+            break
+        elseif known == nil then
+            table.insert(kept, arm)
+        end
+    end
+    if #kept == 0 then
+        return single_value(otherwise)
+    end
+
+    local first = table.remove(kept, 1)
+    local else_ifs = {}
+    for _, arm in ipairs(kept) do
+        table.insert(else_ifs, { condition = arm.condition, body = { return_one(arm.value) } })
+    end
+    local then_body = { return_one(first.value) }
+    local else_body = { return_one(otherwise) }
+    local stmt = StmtM.if_stmt(first.condition, then_body, else_ifs, else_body, NodeId.next())
+    return call_on_the_spot(parser, { stmt }, start)
+end
+
+-- Whether the `match` at the cursor starts a match expression, as in
+-- `local area = match shape { ... }`, rather than naming a variable.
+function StmtP.is_match_expression(parser): boolean
+    if not parser:check_word("match") then return false end
+    local next_tok = parser.tokens[parser.pos + 1]
+    if next_tok == nil or next_tok.line != parser:peek().line then return false end
+    local kind = next_tok.kind
+    if kind == "name" or kind == "number" or kind == "string" or kind == "interp" then
+        return true
+    end
+    if kind == "keyword" then
+        local v = next_tok.value
+        return v == "true" or v == "false" or v == "nil" or v == "not" or v == "function"
+    end
+    if kind == "symbol" then
+        return next_tok.value == "(" and is_match_statement(parser)
+    end
+    return false
+end
+
+-- The statements of one clause, up to the next clause or `close`. A `match`
+-- expression's clause is one expression, which may end in a `,`.
+local function parse_clause_body(parser, close: string, into: {any}, as_expr: boolean?): {any}
+    if as_expr then
+        local value = parse_expr(parser)
+        parser:match_symbol(",")
+        table.insert(into, return_one(value))
+        return into
+    end
     while not parser:check_word("case") and not parser:check_word("default")
         and not parser:at_block_end(close) and not parser:is_eof() do
         push_stmt(parser, parse_statement(parser), into)
@@ -1058,7 +1197,7 @@ end
 
 -- `match` lowers to a `do` block holding the value in a local and an
 -- `if` chain over the cases.
-local function parse_match(parser)
+local function parse_match(parser, as_expr: boolean?)
     parser:expect_word("match")
     local target_expr = parse_expr(parser)
 
@@ -1073,17 +1212,17 @@ local function parse_match(parser)
     while not parser:at_block_end(close) and not parser:is_eof() do
         if parser:match_word("default") then
             parser:expect_symbol(":")
-            default_body = parse_clause_body(parser, close, {})
+            default_body = parse_clause_body(parser, close, {}, as_expr)
         elseif parser:match_word("case") then
             if parser:match_word("_") then
                 parser:expect_symbol(":")
-                default_body = parse_clause_body(parser, close, {})
+                default_body = parse_clause_body(parser, close, {}, as_expr)
             else
                 parser.case_colon_pos = find_case_colon(parser)
                 local ok, condition, bindings = parser:try(parse_case_head, parser, match_var_name)
                 parser.case_colon_pos = nil
                 if not ok then parser:fail(condition) end
-                table.insert(cases, { condition = condition, body = parse_clause_body(parser, close, bindings) })
+                table.insert(cases, { condition = condition, body = parse_clause_body(parser, close, bindings, as_expr) })
             end
         else
             parser:fail(`[line {parser:peek().line}] expected 'case', 'default', or '{close}' in match statement`)
@@ -1109,6 +1248,23 @@ local function parse_match(parser)
 end
 
 StmtP.parse_match = parse_match
+
+-- `match value { case pattern: expression ... }` as an expression. Like the
+-- statement it is lowered to an `if` chain, whose bodies return their
+-- expression from a function that is called on the spot. A call reaching the
+-- end of that function matched no case.
+function StmtP.parse_match_expr(parser)
+    local start = parser:current_loc()
+    local line = parser:peek().line
+    local stmt = parse_match(parser, true)
+    local message = `no case of the match expression on line {line} matched`
+    local fail_id = NodeId.next()
+    local call_id = NodeId.next()
+    local name_id = NodeId.next()
+    local callee = Expr.Variable("error", name_id)
+    local fail = Stmt.Expr(Expr.Call(callee, { ExprM.string(message) }, call_id), fail_id)
+    return call_on_the_spot(parser, { stmt, fail }, start)
+end
 
 -- Statements and blocks -----------------------------------------------------
 

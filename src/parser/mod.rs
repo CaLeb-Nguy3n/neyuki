@@ -1251,4 +1251,54 @@ end";
         assert!(parse_error("local { a, a } = t").contains("declared twice"));
         assert!(parse_error("local { a as b, b } = t").contains("declared twice"));
     }
+
+    #[test]
+    fn parses_if_and_match_expressions() {
+        let src = "local a = if x then 1 elseif y then 2 else 3\n\
+                   local b = match v { case 1: \"one\", default: \"?\" }\n\
+                   local c = f(if x then 1 else 2, match v { default: 0 })\n\
+                   local d = `{if x then 1 else 2}`\n\
+                   local match = 1\nreturn match + 1";
+        let (stmts, _) = Parser::new(src).parse_program().expect("expressions parse");
+        assert_eq!(stmts.len(), 6);
+        for stmt in &stmts[..2] {
+            let Stmt::Local {
+                initializer: Some(Expr::Call { callee, .. }),
+                ..
+            } = stmt
+            else {
+                panic!("expected a call on the spot, got {stmt:?}");
+            };
+            assert!(matches!(**callee, Expr::Function { .. }));
+        }
+    }
+
+    #[test]
+    fn if_expression_needs_else() {
+        let err = Parser::new("local a = if x then 1")
+            .parse_program()
+            .expect_err("an else is required");
+        assert!(err.contains("else"), "{err}");
+    }
+
+    #[test]
+    fn if_expression_with_literal_condition_folds() {
+        let (stmts, _) = Parser::new(
+            "local a = if true then 1 else 2\nlocal b = if nil then 1 elseif false then 2 else 3",
+        )
+        .parse_program()
+        .expect("parses");
+        for stmt in &stmts {
+            assert!(
+                matches!(
+                    stmt,
+                    Stmt::Local {
+                        initializer: Some(Expr::Literal { .. }),
+                        ..
+                    }
+                ),
+                "{stmt:?}"
+            );
+        }
+    }
 }

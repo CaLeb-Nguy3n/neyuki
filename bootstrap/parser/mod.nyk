@@ -414,6 +414,19 @@ function ParserMethods:parse_param_list(): {any}
     return StmtP.parse_param_list(self)
 end
 
+-- For `parser/expr`, which cannot require `parser/stmt`.
+function ParserMethods:parse_if_expr(start)
+    return StmtP.parse_if_expr(self, start)
+end
+
+function ParserMethods:is_match_expression(): boolean
+    return StmtP.is_match_expression(self)
+end
+
+function ParserMethods:parse_match_expr()
+    return StmtP.parse_match_expr(self)
+end
+
 -- A new parser over `source`, for the expressions in interpolated strings.
 function ParserMethods:spawn(source: string): Parser
     return P.new(source)

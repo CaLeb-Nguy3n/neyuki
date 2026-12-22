@@ -92,7 +92,14 @@ local function parse_interp_parts(parser, value: string): {any}
             if text:trim() == "" then
                 parser:fail("syntax error: empty expression in interpolated string")
             end
-            local statements, err = parser:spawn(text):parse_program()
+            -- `if` and `match` start statements, so an expression that begins
+            -- with one is parsed in parentheses.
+            local first_word = text:match("^%s*([%w_]*)")
+            local source = text
+            if first_word == "if" or first_word == "match" then
+                source = `({text})`
+            end
+            local statements, err = parser:spawn(source):parse_program()
             if statements == nil then parser:fail(err) end
             if #statements != 1 then
                 parser:fail(`syntax error: string interpolation must contain exactly one expression: {debug_str(text)}`)
@@ -129,6 +136,14 @@ local function parse_prefix_inner(parser)
         local expr = Expr.Function(params, body, NodeId.next())
         parser:record_span(expr.id, start)
         return expr
+    end
+
+    if parser:check_keyword("if") then
+        return parser:parse_if_expr(start)
+    end
+
+    if parser:is_match_expression() then
+        return parser:parse_match_expr()
     end
 
     if parser:check_symbol("(") then

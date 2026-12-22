@@ -275,6 +275,26 @@ A case that can never run is reported as `W0004`: an earlier case without `if` a
 
 `@allow(non_exhaustive)` or `@allow(unreachable)` before the `match` turns the check off for it.
 
+## `if` and `match` as expressions
+
+`if` and `match` also work where a value is wanted:
+
+```lua
+local label = if score >= 90 then "A" elseif score >= 80 then "B" else "C"
+
+local area = match shape {
+    case Shape.Circle(r): math.pi * r ^ 2
+    case Shape.Rect(w, h): w * h
+    default: 0
+}
+```
+
+An `if` expression has one expression in each branch and no `end`. The `else` is required, because the expression has to produce a value. Only the branch that is taken runs. Unlike `cond and a or b`, a branch may be `false` or `nil`: `if ok then false else true` gives `false`. The expression reaches as far to the right as it can, so `if a then 1 else 2 + 3` is `2 + 3` in the else branch; use parentheses to stop it. A call in a branch gives its first value only. At the start of a statement `if` is still the statement.
+
+A `match` expression takes the same patterns and guards as the statement, and each case has one expression, which ends at the next line or at a `,`. Both `match x { ... }` and `match x ... end` work. A value that fits no case and has no `default` is a runtime error (`no case of the match expression on line N matched`) instead of `nil`. `neyuki lint` reports the same unreachable and non-exhaustive cases as for the statement. A name `match` that is followed by something other than a subject (`match = 1`, `match(x)`) is still an ordinary name.
+
+The type of either is the union of the types of its branches. They are lowered to an `if` statement in a function that is called on the spot, so `return`, `break` and `continue` cannot be used inside them, and a literal condition (`if true then a else b`) is folded to its branch.
+
 ## Functions
 
 ```lua

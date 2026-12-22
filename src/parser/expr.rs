@@ -2,7 +2,10 @@
 
 use super::Parser;
 use super::action_helper::ActionHelper;
-use super::stmt::{parse_body, parse_param_list};
+use super::stmt::{
+    call_on_the_spot, is_match_expression, parse_body, parse_match_expr, parse_param_list,
+    return_one, single_value,
+};
 use super::types::read_type_annotation;
 use crate::ast::*;
 
@@ -101,6 +104,14 @@ pub fn parse_prefix_inner(parser: &mut Parser) -> Result<Expr, String> {
         };
         parser.record_span(expr.node_id(), start);
         return Ok(expr);
+    }
+
+    if parser.check_keyword("if") {
+        return parse_if_expr(parser, start);
+    }
+
+    if is_match_expression(parser) {
+        return parse_match_expr(parser);
     }
 
     if parser.check_symbol("(") {
@@ -217,6 +228,78 @@ pub fn parse_prefix_inner(parser: &mut Parser) -> Result<Expr, String> {
             token.line, token.value
         )),
     }
+}
+
+/// Whether `expr` is a literal that is always false (`Some(false)`) or true
+/// (`Some(true)`) as a condition, so the branch it picks is known up front.
+fn constant_condition(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::Literal {
+            value: Literal::Bool(b),
+            ..
+        } => Some(*b),
+        Expr::Literal {
+            value: Literal::Nil,
+            ..
+        } => Some(false),
+        _ => None,
+    }
+}
+
+/// Parses `if a then b elseif c then d else e`, which reaches as far right
+/// as an expression can. Each branch is one expression and only the branch
+/// taken is evaluated. It is lowered to an `if` statement in a function that
+/// is called on the spot, unless a literal condition picks the branch.
+fn parse_if_expr(parser: &mut Parser, start: SourceLocation) -> Result<Expr, String> {
+    let line = parser.peek().line;
+    parser.expect_keyword("if")?;
+    let mut arms: Vec<(Expr, Expr)> = Vec::new();
+    loop {
+        let condition = parse_expr(parser)?;
+        parser.expect_keyword("then")?;
+        let value = parse_expr(parser)?;
+        arms.push((condition, value));
+        if !parser.match_keyword("elseif") {
+            break;
+        }
+    }
+    if !parser.match_keyword("else") {
+        return Err(format!(
+            "[line {line}] an if-expression needs an 'else' branch (expected 'else', found {:?})",
+            parser.peek().value
+        ));
+    }
+    let mut otherwise = parse_expr(parser)?;
+
+    // A literal condition decides its branch now, dropping the ones after it.
+    let mut kept: Vec<(Expr, Expr)> = Vec::new();
+    for (condition, value) in arms {
+        match constant_condition(&condition) {
+            Some(true) => {
+                otherwise = value;
+                break;
+            }
+            Some(false) => {}
+            None => kept.push((condition, value)),
+        }
+    }
+    if kept.is_empty() {
+        return Ok(single_value(otherwise));
+    }
+
+    let mut branches = kept.into_iter();
+    let (first_condition, first_value) = branches.next().expect("kept is not empty");
+    let else_ifs = branches
+        .map(|(condition, value)| (condition, vec![return_one(value)]))
+        .collect();
+    let stmt = Stmt::if_stmt(
+        first_condition,
+        vec![return_one(first_value)],
+        else_ifs,
+        Some(vec![return_one(otherwise)]),
+        NodeId::next(),
+    );
+    Ok(call_on_the_spot(parser, vec![stmt], start))
 }
 
 pub fn parse_postfix(parser: &mut Parser, mut expr: Expr) -> Result<Expr, String> {
@@ -402,7 +485,21 @@ pub fn parse_interp_parts(value: &str) -> Result<Vec<InterpPart>, String> {
         if expression.trim().is_empty() {
             return Err("syntax error: empty expression in interpolated string".to_string());
         }
-        let mut inner_parser = Parser::new(expression);
+        // `if` and `match` start statements, so an expression that begins
+        // with one is parsed in parentheses.
+        let first_word = expression
+            .trim_start()
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        let wrapped;
+        let source = if matches!(first_word, "if" | "match") {
+            wrapped = format!("({expression})");
+            wrapped.as_str()
+        } else {
+            expression
+        };
+        let mut inner_parser = Parser::new(source);
         let (statements, _pool) = inner_parser.parse_program()?;
         if statements.len() != 1 {
             return Err(format!(

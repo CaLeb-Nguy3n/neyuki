@@ -561,4 +561,30 @@ mod tests {
         let source = "enum E { A, B }\nlocal e = E.A\n@allow(non_exhaustive, unreachable)\nmatch e {\ncase E.A:\ncase E.A:\n}";
         assert!(lint_source(source).is_empty(), "{:?}", lint_source(source));
     }
+
+    #[test]
+    fn match_expressions_are_checked_too() {
+        let source = format!(
+            "{SHAPE}local function f(v)\nreturn match v {{\ncase Shape.Circle(r): r\ncase Shape.Empty: 0\n}}\nend\nf(1)"
+        );
+        let diags = lint_source(&source);
+        let missing: Vec<_> = diags
+            .iter()
+            .filter(|d| d.code == Some(ErrorCode::W0009))
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(
+            missing,
+            ["non-exhaustive match: 'Shape.Rect(w, h)' not covered"]
+        );
+
+        let covered = format!(
+            "{SHAPE}local function f(v)\nreturn match v {{\ncase Shape.Circle(r): r\ndefault: 0\n}}\nend\nf(1)"
+        );
+        assert!(
+            !lint_source(&covered)
+                .iter()
+                .any(|d| d.code == Some(ErrorCode::W0009))
+        );
+    }
 }

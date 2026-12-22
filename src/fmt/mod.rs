@@ -30,6 +30,11 @@ enum BlockKind {
         braced: bool,
     },
     Normal,
+    /// An `if a then b` expression whose `else` is on a later line. `open`
+    /// counts the `if`s still waiting for their `else`.
+    ExprIf {
+        open: usize,
+    },
     PendingIf,
     PendingLoop,
     Paren {
@@ -104,6 +109,53 @@ fn block_braces(stripped: &str) -> Vec<usize> {
         prev = crate::parser::readline::joined_symbol(&prev, c);
     }
     found
+}
+
+/// How many `if` and `else` words a line has, where an `else` counts only
+/// when an expression follows it. A line with more `if`s than `else`s starts
+/// an `if` expression that goes on below.
+fn count_if_else(s: &str) -> (usize, usize) {
+    let (mut ifs, mut elses) = (0, 0);
+    let mut word_start: Option<usize> = None;
+    let mut check = |word: &str, end: usize| match word {
+        "if" => ifs += 1,
+        "else" if !s[end..].trim().is_empty() => elses += 1,
+        _ => {}
+    };
+    for (i, c) in s.char_indices() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            word_start.get_or_insert(i);
+        } else if let Some(start) = word_start.take() {
+            check(&s[start..i], i);
+        }
+    }
+    if let Some(start) = word_start {
+        check(&s[start..], s.len());
+    }
+    (ifs, elses)
+}
+
+/// Whether a `match` expression, as in `local x = match v`, opens a block
+/// closed by `end` on this line: the word follows `=`, `return`, `(` or `,`,
+/// and an expression follows it.
+fn opens_match_expression(stripped: &str) -> bool {
+    let mut search = 0;
+    while let Some(pos) = find_keyword_pos(&stripped[search..], "match") {
+        let at = search + pos;
+        search = at + "match".len();
+        let before = stripped[..at].trim_end();
+        let after = stripped[search..].trim_start();
+        let follows_operator = before.ends_with(['=', '(', ','])
+            || before.ends_with("return")
+            || before.ends_with(" and")
+            || before.ends_with(" or");
+        let has_subject =
+            after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '(' || c == '"');
+        if follows_operator && has_subject && !before.ends_with("==") {
+            return true;
+        }
+    }
+    false
 }
 
 fn count_unmatched(s: &str, open: char, close: char) -> usize {
@@ -240,6 +292,11 @@ pub fn format_source(source: &str) -> Result<String, String> {
             || starts_with_keyword(trimmed, "default"))
             && trimmed.ends_with(':');
 
+        // `else` and `elseif` lines of an `if` expression that began on an
+        // earlier line stay at the expression's indentation.
+        let continues_expr_if = matches!(block_stack.last(), Some(BlockKind::ExprIf { .. }))
+            && (starts_with_keyword(trimmed, "else") || starts_with_keyword(trimmed, "elseif"));
+
         let starts_with_closer = starts_with_keyword(trimmed, "end")
             || starts_with_keyword(trimmed, "until")
             || trimmed.starts_with('}')
@@ -256,6 +313,8 @@ pub fn format_source(source: &str) -> Result<String, String> {
             } else {
                 indent_level
             }
+        } else if continues_expr_if {
+            indent_level
         } else if starts_with_closer {
             match block_stack.last() {
                 Some(BlockKind::Match {
@@ -304,6 +363,15 @@ pub fn format_source(source: &str) -> Result<String, String> {
             {
                 *has_case = true;
                 indent_level += 1;
+            }
+        } else if continues_expr_if {
+            let (ifs, elses) = count_if_else(&stripped);
+            if let Some(BlockKind::ExprIf { open }) = block_stack.last_mut() {
+                *open = (*open + ifs).saturating_sub(elses);
+                if *open == 0 {
+                    block_stack.pop();
+                    indent_level = indent_level.saturating_sub(1);
+                }
             }
         } else {
             // 1. Check if this line satisfies any pending headers (then / do)
@@ -462,7 +530,22 @@ pub fn format_source(source: &str) -> Result<String, String> {
                         indent_level += 1;
                     }
                 } else {
+                    // An `if` that is not a statement is an expression, which
+                    // opens a block only when its `else` is on a later line.
+                    let (ifs, elses) = count_if_else(&stripped);
+                    let leading_if = starts_with_keyword(trimmed, "if");
+                    let in_case_line = starts_with_keyword(trimmed, "case")
+                        || starts_with_keyword(trimmed, "default");
+                    let if_is_expression = !(leading_if || in_case_line) || ifs == elses;
+                    let opens_expr_if = !leading_if
+                        && !in_case_line
+                        && ifs > elses
+                        && has_word(&stripped, "then")
+                        && !has_word(&stripped, "end")
+                        && !has_block_brace
+                        && !is_else_or_elseif;
                     let opens_normal_block = (has_word(&stripped, "if")
+                        && !if_is_expression
                         && !has_word(&stripped, "elseif")
                         && has_word(&stripped, "then")
                         && !has_word(&stripped, "end"))
@@ -496,6 +579,19 @@ pub fn format_source(source: &str) -> Result<String, String> {
                         indent_level += 1;
                     } else if opens_normal_block && !has_block_brace {
                         block_stack.push(BlockKind::Normal);
+                        indent_level += 1;
+                    } else if opens_expr_if && openers.is_empty() {
+                        block_stack.push(BlockKind::ExprIf { open: ifs - elses });
+                        indent_level += 1;
+                    } else if opens_match_expression(&stripped)
+                        && !has_word(&stripped, "end")
+                        && !has_block_brace
+                        && !starts_with_keyword(trimmed, "match")
+                    {
+                        block_stack.push(BlockKind::Match {
+                            has_case: false,
+                            braced: false,
+                        });
                         indent_level += 1;
                     }
 
@@ -1293,5 +1389,37 @@ mod tests {
         let err = run_cli(&["--block-style", "curly", "x.nyk"].map(String::from)).unwrap_err();
         assert!(err.contains("curly"), "{}", err);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_format_source_if_expressions_are_not_blocks() {
+        let src = "local x = if a then 1 else 2\nprint(x)\nlocal y = if a then 1\nelseif b then 2\nelse 3\nprint(y)\nfunction f()\nreturn if a then 1 else 2\nend\nprint(`{if a then 1 else 2}`)\n";
+        let formatted = format_source(src).unwrap();
+        let expected = "local x = if a then 1 else 2\nprint(x)\nlocal y = if a then 1\n    elseif b then 2\n    else 3\nprint(y)\nfunction f()\n    return if a then 1 else 2\nend\nprint(`{if a then 1 else 2}`)\n";
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn test_format_source_match_expressions() {
+        let src = "function area(s)\nlocal a = match s {\ncase 1: 10\ncase 2: if s then 1 else 2\ndefault: 0\n}\nlocal b = match s\ncase 1: 10\ndefault: 0\nend\nreturn a + b\nend\n";
+        let formatted = format_source(src).unwrap();
+        let expected = "function area(s)\n    local a = match s {\n        case 1: 10\n        case 2: if s then 1 else 2\n        default: 0\n    }\n    local b = match s\n        case 1: 10\n        default: 0\n    end\n    return a + b\nend\n";
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn test_block_style_leaves_if_and_match_expressions_alone() {
+        let src = "local x = if a then 1 else 2\nlocal y = match x { case 1: 10, default: 0 }\nif x then\n    print(if y then x else y)\nend\n";
+        let braced = format_source_styled(src, BlockStyle::Braces).unwrap();
+        assert_eq!(
+            braced,
+            "local x = if a then 1 else 2\nlocal y = match x { case 1: 10, default: 0 }\nif x {\n    print(if y then x else y)\n}\n"
+        );
+        assert_eq!(
+            format_source_styled(&braced, BlockStyle::ThenEnd).unwrap(),
+            src
+        );
     }
 }

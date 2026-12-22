@@ -1386,6 +1386,157 @@ fn find_case_colon(parser: &Parser) -> Option<usize> {
 }
 
 pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
+    parse_match_inner(parser, false)
+}
+
+/// Whether the `match` at the cursor starts a match expression, as in
+/// `local area = match shape { ... }`, rather than naming a variable.
+pub(super) fn is_match_expression(parser: &Parser) -> bool {
+    if !parser.check_word("match") {
+        return false;
+    }
+    let Some(next) = parser.tokens.get(parser.pos + 1) else {
+        return false;
+    };
+    if next.line != parser.peek().line {
+        return false;
+    }
+    match next.kind {
+        "name" | "number" | "string" | "interp" => true,
+        "keyword" => matches!(
+            next.value.as_str(),
+            "true" | "false" | "nil" | "not" | "function"
+        ),
+        "symbol" => next.value == "(" && is_match_statement(parser),
+        _ => false,
+    }
+}
+
+/// Parses `match value { case pattern: expression ... }` as an expression.
+///
+/// Like the statement it is lowered to an `if` chain, whose bodies return
+/// their expression from a function that is called on the spot. A call
+/// reaching the end of that function matched no case.
+pub(super) fn parse_match_expr(parser: &mut Parser) -> Result<Expr, String> {
+    let start = parser.current_loc();
+    let line = parser.peek().line;
+    let stmt = parse_match_inner(parser, true)?;
+    let message = format!("no case of the match expression on line {line} matched");
+    let fail = Stmt::Expr {
+        id: NodeId::next(),
+        expr: Expr::Call {
+            id: NodeId::next(),
+            callee: Box::new(Expr::Variable {
+                id: NodeId::next(),
+                name: "error".to_string(),
+            }),
+            args: vec![Expr::string(message)],
+        },
+    };
+    Ok(call_on_the_spot(parser, vec![stmt, fail], start))
+}
+
+/// A body that is one expression, returned as a single value.
+pub(super) fn return_one(value: Expr) -> Stmt {
+    Stmt::Return {
+        id: NodeId::next(),
+        values: vec![single_value(value)],
+    }
+}
+
+/// `expr` cut down to its first value, as an `if` or `match` expression
+/// yields exactly one.
+pub(super) fn single_value(expr: Expr) -> Expr {
+    if matches!(
+        expr,
+        Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg { .. }
+    ) {
+        Expr::Paren {
+            id: NodeId::next(),
+            expr: Box::new(expr),
+        }
+    } else {
+        expr
+    }
+}
+
+/// Finds out whether statements use `...` of the function around them.
+struct UsesVararg {
+    found: bool,
+}
+
+impl AstVisitor for UsesVararg {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if !matches!(stmt, Stmt::Function { .. }) {
+            walk_stmt(self, stmt);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Vararg { .. } => self.found = true,
+            Expr::Function { .. } => {}
+            _ => walk_expr(self, expr),
+        }
+    }
+}
+
+/// `(function() body end)()`, which is how `if` and `match` expressions run
+/// statements where an expression is wanted. When the body reads `...`, the
+/// function takes the enclosing function's `...` as its own.
+pub(super) fn call_on_the_spot(
+    parser: &mut Parser,
+    body: Vec<Stmt>,
+    start: SourceLocation,
+) -> Expr {
+    let mut probe = UsesVararg { found: false };
+    for stmt in &body {
+        probe.visit_stmt(stmt);
+    }
+    let (params, args) = if probe.found {
+        (
+            vec![Param::new("...".to_string(), None, true)],
+            vec![Expr::Vararg { id: NodeId::next() }],
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let function = Expr::Function {
+        id: NodeId::next(),
+        params,
+        body,
+    };
+    parser.record_span(function.node_id(), start);
+    let call = Expr::Call {
+        id: NodeId::next(),
+        callee: Box::new(function),
+        args,
+    };
+    parser.record_span(call.node_id(), start);
+    call
+}
+
+/// The statements of a `case` or `default`: statements up to the next case
+/// for a `match` statement, one expression for a `match` expression.
+fn parse_case_body(parser: &mut Parser, close: &str, as_expr: bool) -> Result<Vec<Stmt>, String> {
+    if as_expr {
+        let value = parse_expr(parser)?;
+        parser.match_symbol(",");
+        return Ok(vec![return_one(value)]);
+    }
+    let mut stmts = Vec::new();
+    while !parser.check_word("case")
+        && !parser.check_word("default")
+        && !at_block_end(parser, close)
+        && !parser.is_eof()
+    {
+        let stmt = parse_statement(parser)?;
+        push_stmt(parser, stmt, &mut stmts);
+    }
+    Ok(stmts)
+}
+
+fn parse_match_inner(parser: &mut Parser, as_expr: bool) -> Result<Stmt, String> {
     let match_start = parser.current_loc();
     parser.expect_word("match")?;
     let target_expr = parse_expr(parser)?;
@@ -1407,30 +1558,12 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
         if parser.match_word("default") {
             defaults.push(Span::new(case_start, parser.current_loc()));
             parser.expect_symbol(":")?;
-            let mut stmts = Vec::new();
-            while !parser.check_word("case")
-                && !parser.check_word("default")
-                && !at_block_end(parser, close)
-                && !parser.is_eof()
-            {
-                let stmt = parse_statement(parser)?;
-                push_stmt(parser, stmt, &mut stmts);
-            }
-            default_body = Some(stmts);
+            default_body = Some(parse_case_body(parser, close, as_expr)?);
         } else if parser.match_word("case") {
             if parser.match_word("_") {
                 defaults.push(Span::new(case_start, parser.current_loc()));
                 parser.expect_symbol(":")?;
-                let mut stmts = Vec::new();
-                while !parser.check_word("case")
-                    && !parser.check_word("default")
-                    && !at_block_end(parser, close)
-                    && !parser.is_eof()
-                {
-                    let stmt = parse_statement(parser)?;
-                    push_stmt(parser, stmt, &mut stmts);
-                }
-                default_body = Some(stmts);
+                default_body = Some(parse_case_body(parser, close, as_expr)?);
             } else {
                 parser.case_colon_pos = find_case_colon(parser);
                 let pattern_res = parse_pattern_test(parser, &match_var_name);
@@ -1480,15 +1613,7 @@ pub fn parse_match(parser: &mut Parser) -> Result<Stmt, String> {
                 let colon_res = parser.expect_symbol(":");
                 parser.case_colon_pos = None;
                 colon_res?;
-                let mut body = Vec::new();
-                while !parser.check_word("case")
-                    && !parser.check_word("default")
-                    && !at_block_end(parser, close)
-                    && !parser.is_eof()
-                {
-                    let stmt = parse_statement(parser)?;
-                    push_stmt(parser, stmt, &mut body);
-                }
+                let body = parse_case_body(parser, close, as_expr)?;
                 bindings.extend(body);
                 cases.push((condition, bindings));
             }

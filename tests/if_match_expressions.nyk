@@ -1,0 +1,134 @@
+-- Tests for `if` and `match` used as expressions
+
+-- Test 1: if-expression picks a branch
+local a = 5
+local x = if a > 3 then "big" else "small"
+assert(x == "big", "if-expression then branch")
+assert((if a > 9 then "big" else "small") == "small", "if-expression else branch")
+
+-- Test 2: elseif chains
+local function grade(n)
+    return if n >= 90 then "A" elseif n >= 80 then "B" elseif n >= 70 then "C" else "F"
+end
+assert(grade(95) == "A" and grade(85) == "B" and grade(75) == "C" and grade(10) == "F", "elseif chain")
+
+-- Test 3: false and nil branches work, unlike `a and b or c`
+local f = if a > 0 then false else true
+assert(f == false, "false branch value")
+local fnil = if a > 0 then nil else 1
+assert(fnil == nil, "nil branch value")
+local viaIdiom = a > 0 and false or "fallback"
+assert(viaIdiom == "fallback", "the and/or idiom loses a false branch")
+
+-- Test 4: only the branch taken is evaluated
+local calls = {}
+local function note(name, value)
+    calls[#calls + 1] = name
+    return value
+end
+local r = if note("cond", true) then note("then", 1) else note("else", 2)
+assert(r == 1 and #calls == 2 and calls[1] == "cond" and calls[2] == "then", "short-circuit then")
+calls = {}
+r = if note("c1", false) then note("t1", 1) elseif note("c2", false) then note("t2", 2) else note("e", 3)
+assert(r == 3 and table.concat(calls, ",") == "c1,c2,e", "short-circuit elseif order")
+
+-- Test 5: nesting and lowest precedence
+local n = if a > 1 then (if a > 4 then "high" else "mid") else "low"
+assert(n == "high", "nested if-expression in then")
+local m = if a > 100 then "x" else if a > 4 then "y" else "z"
+assert(m == "y", "nested if-expression in else")
+local sum = 1 + if a > 1 then 10 else 20
+assert(sum == 11, "if-expression as an operand")
+local ext = if a > 1 then 1 else 2 + 100
+assert(ext == 1, "else branch extends to the right")
+local ext2 = if a < 1 then 1 else 2 + 100
+assert(ext2 == 102, "else branch takes the whole expression")
+
+-- Test 6: arguments, table fields, returns, interpolation
+local function id(v) return v end
+assert(id(if a == 5 then "five" else "other") == "five", "if-expression as argument")
+local t = { kind = if a == 5 then "five" else "other", n = if a > 0 then 1 else 0 }
+assert(t.kind == "five" and t.n == 1, "if-expression in table fields")
+assert(`a is {if a == 5 then "five" else "other"}` == "a is five", "if-expression in interpolation")
+
+-- Test 7: a call in a branch yields one value
+local function two() return 1, 2 end
+local packed = { if a == 5 then two() else 0 }
+assert(#packed == 1, "branch call is cut to one value")
+
+-- Test 8: varargs and upvalues reach the branches
+local function first(...)
+    local args = {...}
+    return if #args > 0 then (...) else "none"
+end
+assert(first(7, 8) == 7 and first() == "none", "varargs in if-expression")
+local counter = 0
+local function bump()
+    counter = counter + 1
+    return counter
+end
+local _ = if a == 5 then bump() else 0
+assert(counter == 1, "upvalue updated in a branch")
+
+-- Test 9: match expression
+enum Shape
+    Circle(r),
+    Rect(w, h),
+    Empty,
+end
+
+local function area(shape)
+    return match shape {
+        case Shape.Circle(r): 3 * r ^ 2
+        case Shape.Rect(w, h): w * h
+        default: 0
+    }
+end
+assert(area(Shape.Circle(2)) == 12, "match expression circle")
+assert(area(Shape.Rect(3, 4)) == 12, "match expression rect")
+assert(area(Shape.Empty) == 0, "match expression default")
+
+-- Test 10: guards and commas
+local function size(v)
+    return match v { case Shape.Rect(w, h) if w == h: "square", case Shape.Rect(w, h): "rect", default: "other" }
+end
+assert(size(Shape.Rect(2, 2)) == "square", "match expression guard")
+assert(size(Shape.Rect(2, 3)) == "rect", "match expression after guard")
+assert(size(1) == "other", "match expression default after guard")
+
+-- Test 11: end form, literals, and use inside calls and interpolation
+local label = match 3
+    case 1: "one"
+    case 3: "three"
+    default: "many"
+end
+assert(label == "three", "match expression with end")
+assert(id(match 2 { case 2: "two" default: "?" }) == "two", "match expression as argument")
+assert(`got {match 1 { case 1: "uno" default: "?" }}` == "got uno", "match expression in interpolation")
+
+-- Test 12: false results and only the matching body runs
+local falsy = match 1 { case 1: false default: true }
+assert(falsy == false, "match expression can yield false")
+calls = {}
+local picked = match 2 {
+    case 1: note("one", 1)
+    case 2: note("two", 2)
+    default: note("other", 3)
+}
+assert(picked == 2 and #calls == 1 and calls[1] == "two", "only the matching body is evaluated")
+
+-- Test 13: no case matches without a default is an error
+local ok, err = pcall(function()
+    return match 5 {
+        case 1: "a"
+        case 2: "b"
+    }
+end)
+assert(ok == false, "unmatched match expression raises an error")
+assert(string.find(tostring(err), "matched", 1, true) ~= nil, "unmatched error message")
+
+-- Test 14: a variable named match still works
+local match = 3
+assert(match + 1 == 4, "match stays a valid name")
+
+print("if/match expressions ok")
