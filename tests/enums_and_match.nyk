@@ -193,14 +193,31 @@ assert(first_match(Ring.Circle(2)) == 2, "bare variant matches Ring")
 assert(first_match(Disc.Circle(1)) == 1, "bare variant matches Disc")
 assert(first_match(Disc.Gap) == Disc.Gap, "a name comes before later cases")
 
--- Test 12: a match that covers nothing for a value does nothing
-local function uncovered(v)
+-- Test 12: a value no variant case fits raises an error, while a match over
+-- literals only does nothing
+local function covered(v)
     match v {
         case Ring.Gap: return "gap"
+        case Ring.Circle(_): return "circle"
     }
     return "fell through"
 end
-assert(uncovered(Ring.Circle(1)) == "fell through", "non-exhaustive match")
+assert(covered(Ring.Gap) == "gap", "variant case")
+local ok, err = pcall(covered, 5)
+assert(not ok, "an uncovered value raises an error")
+assert(string.find(err, "no case matched value 5", 1, true), "the error names the value")
+local circle = Ring.Circle(1)
+local ok2 = pcall(covered, circle)
+assert(ok2, "a covered value does not")
+
+local function literals(v)
+    match v {
+        case 1: return "one"
+        case "a": return "a"
+    }
+    return "fell through"
+end
+assert(literals(2) == "fell through", "literals only skip the match")
 
 -- Test 13: a function inside a guard sees the names of the pattern
 enum Figure { Circle(r), Rect(w, h) }

@@ -1632,6 +1632,46 @@ fn parse_match_inner(parser: &mut Parser, as_expr: bool) -> Result<Stmt, String>
         parser.expect_keyword_or_recover("end")?;
     }
 
+    // A value no case fits is a bug when the cases are variants of an enum, so
+    // it raises an error instead of skipping the `match`.
+    let matches_variants = match_cases
+        .iter()
+        .any(|case| matches!(case.pattern, Pattern::Variant { .. }));
+    let has_catch_all = match_cases
+        .iter()
+        .any(|case| !case.guarded && matches!(case.pattern, Pattern::Binding(_)));
+    if matches_variants && default_body.is_none() && !has_catch_all {
+        let message = Expr::Binary {
+            left: Box::new(Expr::string("no case matched value ")),
+            op: crate::ast::op::BinOp::Concat,
+            right: Box::new(Expr::Call {
+                callee: Box::new(Expr::Variable {
+                    name: "tostring".to_string(),
+                    id: NodeId::next(),
+                }),
+                args: vec![Expr::Variable {
+                    name: match_var_name.clone(),
+                    id: NodeId::next(),
+                }],
+                id: NodeId::next(),
+            }),
+            id: NodeId::next(),
+        };
+        let raise = Stmt::Expr {
+            expr: Expr::Call {
+                callee: Box::new(Expr::Variable {
+                    name: "error".to_string(),
+                    id: NodeId::next(),
+                }),
+                args: vec![message],
+                id: NodeId::next(),
+            },
+            id: NodeId::next(),
+        };
+        parser.span_pool_mut().insert(raise.node_id(), match_span);
+        default_body = Some(vec![raise]);
+    }
+
     let inner_if = if cases.is_empty() {
         if let Some(def) = default_body {
             Stmt::if_stmt(Expr::bool(true), def, Vec::new(), None, NodeId::next())

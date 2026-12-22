@@ -897,34 +897,36 @@ local function parse_pattern_test(parser, match_var_name: string)
     end
 
     if parser:match_keyword("true") then
-        return equals(ExprM.bool(true)), {}
+        return equals(ExprM.bool(true)), {}, "literal"
     end
     if parser:match_keyword("false") then
-        return equals(ExprM.bool(false)), {}
+        return equals(ExprM.bool(false)), {}, "literal"
     end
     if parser:match_keyword("nil") then
-        return equals(ExprM.nil_()), {}
+        return equals(ExprM.nil_()), {}, "literal"
     end
     if parser:peek().kind == "number" or parser:peek().kind == "string" then
-        return equals(parse_expr(parser)), {}
+        return equals(parse_expr(parser)), {}, "literal"
     end
 
     local first_name = parser:expect_name()
     if parser:match_symbol(".") then
         local second_name = parser:expect_name()
         if parser:match_symbol("(") then
-            return parse_variant_pattern_args(parser, match_var, first_name, second_name)
+            local condition, bindings = parse_variant_pattern_args(parser, match_var, first_name, second_name)
+            return condition, bindings, "variant"
         end
         -- A unit variant: a tagged table, or the very value `Enum.Variant`.
         local table_cond = binary(variant_check(match_var, second_name), BinOp.And, enum_check(match_var, first_name))
         local direct_eq = equals(Expr.Member(Expr.Variable(first_name, NodeId.next()), second_name, NodeId.next()))
-        return binary(table_cond, BinOp.Or, direct_eq), {}
+        return binary(table_cond, BinOp.Or, direct_eq), {}, "variant"
     end
     if parser:match_symbol("(") then
-        return parse_variant_pattern_args(parser, match_var, nil, first_name)
+        local condition, bindings = parse_variant_pattern_args(parser, match_var, nil, first_name)
+        return condition, bindings, "variant"
     end
     local binding = Stmt.Local(first_name, false, false, nil, match_var(), NodeId.next())
-    return ExprM.bool(true), { binding }
+    return ExprM.bool(true), { binding }, "binding"
 end
 
 -- Whether statements read or assign a variable called `name`, whichever
@@ -1181,7 +1183,8 @@ end
 -- The pattern, guard and `:` of a `case`. `case_colon_pos` marks the `:`
 -- that ends it, so it is not read as a method call.
 local function parse_case_head(parser, match_var_name: string)
-    local condition, bindings = parse_pattern_test(parser, match_var_name)
+    local condition, bindings, kind = parse_pattern_test(parser, match_var_name)
+    local guarded = parser:check_word("if")
     if parser:match_word("if") then
         local guard = parse_expr(parser)
         for _, b in ipairs(bindings) do
@@ -1192,12 +1195,13 @@ local function parse_case_head(parser, match_var_name: string)
         condition = binary(condition, BinOp.And, guard)
     end
     parser:expect_symbol(":")
-    return condition, bindings
+    return condition, bindings, kind, guarded
 end
 
 -- `match` lowers to a `do` block holding the value in a local and an
 -- `if` chain over the cases.
 local function parse_match(parser, as_expr: boolean?)
+    local match_start = parser:current_loc()
     parser:expect_word("match")
     local target_expr = parse_expr(parser)
 
@@ -1206,6 +1210,7 @@ local function parse_match(parser, as_expr: boolean?)
 
     local cases = {}
     local default_body = nil
+    local has_variant, has_catch_all = false, false
     -- `match x { case ... }` closes with `}`, `match x case ... end` with `end`.
     local close = parser:open_block(nil)
 
@@ -1219,9 +1224,11 @@ local function parse_match(parser, as_expr: boolean?)
                 default_body = parse_clause_body(parser, close, {}, as_expr)
             else
                 parser.case_colon_pos = find_case_colon(parser)
-                local ok, condition, bindings = parser:try(parse_case_head, parser, match_var_name)
+                local ok, condition, bindings, kind, guarded = parser:try(parse_case_head, parser, match_var_name)
                 parser.case_colon_pos = nil
                 if not ok then parser:fail(condition) end
+                if kind == "variant" then has_variant = true end
+                if kind == "binding" and not guarded then has_catch_all = true end
                 table.insert(cases, { condition = condition, body = parse_clause_body(parser, close, bindings, as_expr) })
             end
         else
@@ -1230,6 +1237,18 @@ local function parse_match(parser, as_expr: boolean?)
     end
 
     parser:close_block(close)
+
+    -- A value no case fits raises an error when the cases are variants.
+    if has_variant and default_body == nil and not has_catch_all then
+        local message = binary(
+            ExprM.string("no case matched value "),
+            BinOp.Concat,
+            Expr.Call(Expr.Variable("tostring", NodeId.next()), { Expr.Variable(match_var_name, NodeId.next()) }, NodeId.next())
+        )
+        local raise = Stmt.Expr(Expr.Call(Expr.Variable("error", NodeId.next()), { message }, NodeId.next()), NodeId.next())
+        parser:record_span(raise.id, match_start)
+        default_body = { raise }
+    end
 
     local inner_if = nil
     if #cases == 0 then

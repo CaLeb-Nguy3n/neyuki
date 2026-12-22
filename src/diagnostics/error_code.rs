@@ -8,6 +8,7 @@ pub enum ErrorCode {
     E0003, // Type mismatch
     E0004, // Argument count / arity mismatch
     E0005, // Duplicate declaration in the same scope
+    E0008, // Non-exhaustive match over an enum
 
     // Syntax & Parsing errors (E0050 - E0099)
     E0050, // Generic syntax error
@@ -44,6 +45,7 @@ impl ErrorCode {
             ErrorCode::E0003 => "E0003",
             ErrorCode::E0004 => "E0004",
             ErrorCode::E0005 => "E0005",
+            ErrorCode::E0008 => "E0008",
             ErrorCode::E0050 => "E0050",
             ErrorCode::E0051 => "E0051",
             ErrorCode::E0052 => "E0052",
@@ -72,6 +74,7 @@ impl ErrorCode {
             ErrorCode::E0003 => "type mismatch",
             ErrorCode::E0004 => "wrong number of arguments",
             ErrorCode::E0005 => "duplicate declaration in scope",
+            ErrorCode::E0008 => "non-exhaustive match over an enum",
             ErrorCode::E0050 => "syntax error",
             ErrorCode::E0051 => "unexpected token",
             ErrorCode::E0052 => "unclosed token",
