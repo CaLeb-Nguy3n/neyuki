@@ -2,6 +2,8 @@
 
 use num_bigint::BigInt;
 
+use crate::bytecode::proto::same_float;
+
 // Virtual variable ID in IR (unbounded, not limited to 255)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct IrVar(pub u32);
@@ -16,13 +18,26 @@ impl IrLabel {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum IrConstant {
     Nil,
     Bool(bool),
     Int(BigInt),
     Float(f64),
     String(String),
+}
+
+impl PartialEq for IrConstant {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (IrConstant::Nil, IrConstant::Nil) => true,
+            (IrConstant::Bool(a), IrConstant::Bool(b)) => a == b,
+            (IrConstant::Int(a), IrConstant::Int(b)) => a == b,
+            (IrConstant::Float(a), IrConstant::Float(b)) => same_float(*a, *b),
+            (IrConstant::String(a), IrConstant::String(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

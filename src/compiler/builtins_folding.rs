@@ -1,4 +1,5 @@
 use num_bigint::BigInt;
+use num_traits::FromPrimitive;
 use std::str::FromStr;
 
 use crate::vm::Value;
@@ -109,7 +110,8 @@ fn fold_builtin_int(args: &[Expr]) -> Option<Expr> {
         return Some(Expr::int(i));
     }
     if let Some(f) = get_float(arg) {
-        return Some(Expr::int(f as i64));
+        // NaN and the infinities give 0, as at runtime.
+        return Some(Expr::int(BigInt::from_f64(f.trunc()).unwrap_or_default()));
     }
     if let Some(i) = get_str(arg).and_then(|s| BigInt::from_str(s).ok()) {
         return Some(Expr::int(i));

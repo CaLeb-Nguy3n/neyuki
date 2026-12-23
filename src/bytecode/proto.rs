@@ -8,13 +8,33 @@ use std::cell::{Cell, OnceCell};
 use std::fmt;
 use std::rc::Rc;
 
-#[derive(Clone, Debug, PartialEq)]
+/// Whether two float constants are interchangeable. `0.0 == -0.0`, but the
+/// program can tell them apart (`1 / x`, `tostring`), so one must not stand in
+/// for the other.
+pub(crate) fn same_float(a: f64, b: f64) -> bool {
+    a == b && a.is_sign_negative() == b.is_sign_negative()
+}
+
+#[derive(Clone, Debug)]
 pub enum Constant {
     Nil,
     Bool(bool),
     Int(BigInt),
     Float(f64),
     String(String),
+}
+
+impl PartialEq for Constant {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Constant::Nil, Constant::Nil) => true,
+            (Constant::Bool(a), Constant::Bool(b)) => a == b,
+            (Constant::Int(a), Constant::Int(b)) => a == b,
+            (Constant::Float(a), Constant::Float(b)) => same_float(*a, *b),
+            (Constant::String(a), Constant::String(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

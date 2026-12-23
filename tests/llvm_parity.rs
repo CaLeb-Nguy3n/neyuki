@@ -4221,6 +4221,15 @@ fn big_integers_match_the_vm() {
     );
 }
 
+#[test]
+fn number_constants_match_the_vm() {
+    check_extern_case(
+        "number_constants",
+        include_str!("number_constants.nyk"),
+        Expect::SameAsVm,
+    );
+}
+
 /// Every operator on every pair of operands around the edges of 64-bit
 /// integers and of what a float holds exactly, errors included.
 #[test]

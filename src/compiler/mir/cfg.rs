@@ -10,6 +10,7 @@ use num_bigint::BigInt;
 
 use crate::ast::Param;
 use crate::ast::op::{BinOp, UnOp};
+use crate::bytecode::proto::same_float;
 use crate::compiler::thir::BindingId;
 use crate::sema::types::NeyukiType;
 
@@ -46,13 +47,26 @@ pub struct MirUpvalue {
     pub name: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum MirConst {
     Nil,
     Bool(bool),
     Int(BigInt),
     Float(f64),
     String(String),
+}
+
+impl PartialEq for MirConst {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (MirConst::Nil, MirConst::Nil) => true,
+            (MirConst::Bool(a), MirConst::Bool(b)) => a == b,
+            (MirConst::Int(a), MirConst::Int(b)) => a == b,
+            (MirConst::Float(a), MirConst::Float(b)) => same_float(*a, *b),
+            (MirConst::String(a), MirConst::String(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

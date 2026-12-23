@@ -1109,7 +1109,7 @@ fn int_cmp_float(i: i64, f: f64) -> Option<std::cmp::Ordering> {
 
 /// Exact comparison between a `BigInt` and an `f64`, avoiding f64 overflow to inf.
 #[inline]
-fn bigint_cmp_float(b: &BigInt, f: f64) -> Option<std::cmp::Ordering> {
+pub(crate) fn bigint_cmp_float(b: &BigInt, f: f64) -> Option<std::cmp::Ordering> {
     use std::cmp::Ordering;
     if f.is_nan() {
         return None;

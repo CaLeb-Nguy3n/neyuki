@@ -98,14 +98,6 @@ function IntM.from_f64_trunc(f: float): int?
     return math.ceil(f)
 end
 
--- Rust's `f as i64`: truncates, saturates at the ends, NaN gives 0.
-function IntM.f64_as_i64(f: float): int
-    if f != f then return 0 end
-    if f >= 9223372036854775807.0 then return IntM.I64_MAX end
-    if f <= -9223372036854775808.0 then return IntM.I64_MIN end
-    return IntM.from_f64_trunc(f) ?? 0
-end
-
 -- `BigInt::to_f64`: the nearest float.
 function IntM.to_f64(n: int): float
     return n + 0.0

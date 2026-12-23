@@ -1,0 +1,65 @@
+-- Number constants the compiler folds or shares must behave like the same
+-- values at runtime. Run by the VM's test suite and, natively, by
+-- tests/llvm_parity.rs.
+
+-- 0.0 and -0.0 are equal, but one constant cannot stand in for the other.
+assert(0.0 == -0.0)
+assert(tostring(0.0) == "0" and tostring(-0.0) == "-0")
+local function zeros()
+    local a = 0.0
+    local b = -0.0
+    return 1 / a, 1 / b
+end
+local above, below = zeros()
+assert(above == math.huge and below == -math.huge)
+
+local function pick(negative)
+    local z
+    if negative then z = -0.0 else z = 0.0 end
+    return 1 / z
+end
+assert(pick(true) == -math.huge and pick(false) == math.huge)
+
+local function pick_value(negative)
+    return 1 / (if negative then -0.0 else 0.0)
+end
+assert(pick_value(true) == -math.huge and pick_value(false) == math.huge)
+
+local function flips()
+    local z, out = 0.0, {}
+    for i = 1, 4 do
+        table.insert(out, tostring(z))
+        z = if i % 2 == 1 then -0.0 else 0.0
+    end
+    return table.concat(out, " ")
+end
+assert(flips() == "0 -0 0 -0")
+
+local list = { 0.0, -0.0, 0.0 }
+assert(1 / list[1] > 0 and 1 / list[2] < 0 and 1 / list[3] > 0)
+
+-- int() of a float constant.
+local function same(v) return v end
+assert(int(1e20) == 100000000000000000000)
+assert(int(-1e20) == -100000000000000000000)
+assert(int(1e300) == int(same(1e300)))
+assert(int(9223372036854775808.0) == 9223372036854775808)
+assert(int(3.9) == 3 and int(-3.9) == -3 and int(-0.5) == 0)
+assert(int(1e308 * 10) == 0 and int(same(math.huge)) == 0)
+
+-- Integers and floats compare exactly.
+assert(9007199254740993 > 9007199254740992.0)
+assert(9007199254740993 >= 9007199254740992.0)
+assert(not (9007199254740993 <= 9007199254740992.0))
+assert(not (9007199254740993 < 9007199254740992.0))
+assert(9007199254740992.0 < 9007199254740993)
+assert(not (9007199254740992.0 >= 9007199254740993))
+assert(9007199254740993 != 9007199254740992.0)
+assert(9223372036854775807 < 9223372036854775808.0)
+assert(-9223372036854775809 < -9223372036854775808.0)
+assert(2 < 2.5 and -2 > -2.5 and 2 <= 2.0 and 2.0 >= 2)
+assert(10 ^ 400 > 1e308 and 10 ^ 400 < 1e308 * 10 and -(10 ^ 400) < -1e308)
+local nan = 0.0 * (1e308 * 10)
+assert(not (nan < 1) and not (1 <= nan) and not (nan >= 1.0) and nan != nan)
+
+print("number constants ok")

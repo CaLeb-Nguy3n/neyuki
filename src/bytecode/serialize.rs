@@ -73,7 +73,8 @@ fn write_constant(buf: &mut Vec<u8>, c: &Constant) {
         }
         Constant::Float(f) => {
             write_u8(buf, 3);
-            write_f64(buf, *f);
+            // The sign of a computed NaN depends on the CPU; the VM ignores it.
+            write_f64(buf, if f.is_nan() { f64::NAN } else { *f });
         }
         Constant::String(s) => {
             write_u8(buf, 4);

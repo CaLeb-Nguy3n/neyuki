@@ -35,11 +35,12 @@ function ProtoM.str(s: string)
     return { c = "String", v = s }
 end
 
--- `Constant`'s `PartialEq`: the same variant and an equal value, so NaN
--- never matches and 0.0 matches -0.0.
+-- `Constant`'s `PartialEq`: the same variant and an equal value. NaN never
+-- matches, and 0.0 does not match -0.0.
 local function constant_eq(a, b): boolean
     if a.c != b.c then return false end
     if a.c == "Nil" then return true end
+    if a.c == "Float" and a.v == 0 and b.v == 0 then return 1 / a.v == 1 / b.v end
     return a.v == b.v
 end
 

@@ -62,8 +62,8 @@ Mir.RV_VARARG = { k = "Vararg" }
 function Mir.const_eq(a, b): boolean
     if a.c != b.c then return false end
     if a.c == "Nil" then return true end
-    if a.c == "Float" then
-        return a.v == b.v
+    if a.c == "Float" and a.v == 0 and b.v == 0 then
+        return 1 / a.v == 1 / b.v
     end
     return a.v == b.v
 end

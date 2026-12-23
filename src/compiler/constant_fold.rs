@@ -3,6 +3,7 @@
 use num_bigint::{BigInt, Sign};
 use num_integer::Integer as _;
 use num_traits::{FromPrimitive, ToPrimitive, Zero};
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use crate::ast::NodeId;
@@ -10,6 +11,7 @@ use crate::ast::literal::Literal;
 use crate::ast::op::{BinOp, UnOp};
 use crate::ast::pattern::AssignTarget;
 use crate::parser::{Expr, InterpPart, Stmt, TableEntry};
+use crate::vm::ops::bigint_cmp_float;
 
 #[derive(Clone, Debug)]
 enum FoldVal {
@@ -160,6 +162,19 @@ fn int_fold_fits(op: BinOp, a: &BigInt, b: &BigInt) -> bool {
         _ => return true,
     };
     bits <= MAX_INT_BITS
+}
+
+/// Orders two numbers, exactly as the VM does, or two strings. The inner
+/// `None` is a NaN, which is unordered; the outer one is any other operand.
+fn fold_cmp(left: &FoldVal, right: &FoldVal) -> Option<Option<Ordering>> {
+    Some(match (left, right) {
+        (FoldVal::Int(a), FoldVal::Int(b)) => Some(a.cmp(b)),
+        (FoldVal::Float(a), FoldVal::Float(b)) => a.partial_cmp(b),
+        (FoldVal::Int(a), FoldVal::Float(b)) => bigint_cmp_float(a, *b),
+        (FoldVal::Float(a), FoldVal::Int(b)) => bigint_cmp_float(b, *a).map(Ordering::reverse),
+        (FoldVal::Str(a), FoldVal::Str(b)) => Some(a.cmp(b)),
+        _ => return None,
+    })
 }
 
 fn fold_binary_op(op: BinOp, left: FoldVal, right: FoldVal) -> Option<FoldVal> {
@@ -326,42 +341,18 @@ fn fold_binary_op(op: BinOp, left: FoldVal, right: FoldVal) -> Option<FoldVal> {
         }
         BinOp::Eq => Some(FoldVal::Bool(left == right)),
         BinOp::Ne => Some(FoldVal::Bool(left != right)),
-        BinOp::Lt => match (&left, &right) {
-            (FoldVal::Int(a), FoldVal::Int(b)) => Some(FoldVal::Bool(a < b)),
-            (FoldVal::Str(a), FoldVal::Str(b)) => Some(FoldVal::Bool(a < b)),
-            _ => {
-                let fa = left.to_f64()?;
-                let fb = right.to_f64()?;
-                Some(FoldVal::Bool(fa < fb))
-            }
-        },
-        BinOp::Le => match (&left, &right) {
-            (FoldVal::Int(a), FoldVal::Int(b)) => Some(FoldVal::Bool(a <= b)),
-            (FoldVal::Str(a), FoldVal::Str(b)) => Some(FoldVal::Bool(a <= b)),
-            _ => {
-                let fa = left.to_f64()?;
-                let fb = right.to_f64()?;
-                Some(FoldVal::Bool(fa <= fb))
-            }
-        },
-        BinOp::Gt => match (&left, &right) {
-            (FoldVal::Int(a), FoldVal::Int(b)) => Some(FoldVal::Bool(a > b)),
-            (FoldVal::Str(a), FoldVal::Str(b)) => Some(FoldVal::Bool(a > b)),
-            _ => {
-                let fa = left.to_f64()?;
-                let fb = right.to_f64()?;
-                Some(FoldVal::Bool(fa > fb))
-            }
-        },
-        BinOp::Ge => match (&left, &right) {
-            (FoldVal::Int(a), FoldVal::Int(b)) => Some(FoldVal::Bool(a >= b)),
-            (FoldVal::Str(a), FoldVal::Str(b)) => Some(FoldVal::Bool(a >= b)),
-            _ => {
-                let fa = left.to_f64()?;
-                let fb = right.to_f64()?;
-                Some(FoldVal::Bool(fa >= fb))
-            }
-        },
+        BinOp::Lt => Some(FoldVal::Bool(
+            fold_cmp(&left, &right)?.is_some_and(Ordering::is_lt),
+        )),
+        BinOp::Le => Some(FoldVal::Bool(
+            fold_cmp(&left, &right)?.is_some_and(Ordering::is_le),
+        )),
+        BinOp::Gt => Some(FoldVal::Bool(
+            fold_cmp(&left, &right)?.is_some_and(Ordering::is_gt),
+        )),
+        BinOp::Ge => Some(FoldVal::Bool(
+            fold_cmp(&left, &right)?.is_some_and(Ordering::is_ge),
+        )),
         BinOp::And | BinOp::Or | BinOp::Coalesce => None,
     }
 }

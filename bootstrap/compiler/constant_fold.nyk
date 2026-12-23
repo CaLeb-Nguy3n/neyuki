@@ -163,13 +163,10 @@ end
 
 local function compare(o: string, left, right)
     local kl, kr = left.__variant, right.__variant
-    local a, b
-    if (kl == "Int" and kr == "Int") or (kl == "String" and kr == "String") then
-        a, b = left.value, right.value
-    else
-        a, b = float_pair(left, right)
-        if a == nil then return nil end
-    end
+    local numbers = (kl == "Int" or kl == "Float") and (kr == "Int" or kr == "Float")
+    if not numbers and not (kl == "String" and kr == "String") then return nil end
+    -- An integer and a float compare exactly, without rounding the integer.
+    local a, b = left.value, right.value
     if o == "Lt" then return bool_val(a < b) end
     if o == "Le" then return bool_val(a <= b) end
     if o == "Gt" then return bool_val(a > b) end
@@ -429,7 +426,7 @@ local function fold_builtin_int(callee, args: {any}, shadowed)
     local lit = arg.value
     local k = lit.__variant
     if k == "Int" then return lit_expr(Literal.Int(lit.value)) end
-    if k == "Float" then return lit_expr(Literal.Int(IntM.f64_as_i64(lit.value))) end
+    if k == "Float" then return lit_expr(Literal.Int(IntM.from_f64_trunc(lit.value) ?? 0)) end
     if k == "String" then
         local n = parse_bigint(lit.value)
         if n != nil then return lit_expr(Literal.Int(n)) end
