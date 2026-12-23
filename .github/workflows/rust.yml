@@ -36,12 +36,16 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: x86_64-pc-windows-gnu
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Run clippy (nyk_rt)
         run: cargo clippy --manifest-path crates/nyk_rt/Cargo.toml --all-targets -- -D warnings
+      # Releases ship nyk_rt for this target, which no other job builds.
+      - name: Run clippy (nyk_rt, windows-gnu)
+        run: cargo clippy --manifest-path crates/nyk_rt/Cargo.toml --target x86_64-pc-windows-gnu -- -D warnings
 
   build:
     name: Build & test

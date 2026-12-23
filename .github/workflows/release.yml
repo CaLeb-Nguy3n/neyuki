@@ -21,15 +21,19 @@ jobs:
         include:
           # 22.04 rather than latest: the binary links the runner's glibc and
           # libssl, so an older base runs on more distros.
-          - { os: ubuntu-22.04,     target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          # `rt` is the file name of the target's nyk_rt, the library that
+          # `neyuki build --native` links with.
+          - { os: ubuntu-22.04,     target: x86_64-unknown-linux-gnu,  rt: libnyk_rt.a }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, rt: libnyk_rt.a }
           # macos-latest is Apple Silicon; the Apple SDK there also targets x86_64.
           # TODO: re-enable once GitHub's ARM64 macOS runners have capacity
           # again; jobs were queueing for ~1h. Both targets build on that runner.
-          # - { os: macos-latest,     target: aarch64-apple-darwin }
-          # - { os: macos-latest,     target: x86_64-apple-darwin }
+          # - { os: macos-latest,     target: aarch64-apple-darwin, rt: libnyk_rt.a }
+          # - { os: macos-latest,     target: x86_64-apple-darwin, rt: libnyk_rt.a }
           # MSVC ships an ARM64 cross toolchain, so both build on the x64 runner.
-          - { os: windows-latest,   target: x86_64-pc-windows-msvc }
+          - { os: windows-latest,   target: x86_64-pc-windows-msvc,    rt: nyk_rt.lib }
+          # No nyk_rt: corosensei, which its coroutines run on, does not
+          # support ARM64 Windows.
           - { os: windows-latest,   target: aarch64-pc-windows-msvc }
     steps:
       - uses: actions/checkout@v4
@@ -47,12 +51,27 @@ jobs:
         # `threaded` is a default feature now; naming it keeps the release
         # build threaded even if the default changes again.
         run: cargo build --release --features threaded --target ${{ matrix.target }}
+      - name: Build nyk_rt
+        if: matrix.rt
+        shell: bash
+        run: |
+          cargo build --release --manifest-path crates/nyk_rt/Cargo.toml --target ${{ matrix.target }}
+          mkdir rt
+          cp crates/nyk_rt/target/${{ matrix.target }}/release/${{ matrix.rt }} rt/
+          # Debug info is a fifth of the library; `-S` drops only that.
+          if [ "$RUNNER_OS" != Windows ]; then strip -S rt/${{ matrix.rt }}; fi
       - name: Package
         shell: bash
         run: |
           name=neyuki-${GITHUB_REF_NAME}-${{ matrix.target }}
           mkdir "$name"
           cp LICENSE-MIT LICENSE-APACHE README.md "$name/"
+          if [ -n "${{ matrix.rt }}" ]; then
+            cp rt/${{ matrix.rt }} "$name/"
+            # On its own too, for `neyuki target add` (src/compiler/llvm/rtlib.rs).
+            cp LICENSE-MIT LICENSE-APACHE rt/
+            tar czf "nyk_rt-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" -C rt ${{ matrix.rt }} LICENSE-MIT LICENSE-APACHE
+          fi
           if [[ "${{ matrix.target }}" == *windows* ]]; then
             cp target/${{ matrix.target }}/release/neyuki.exe "$name/"
             7z a "$name.zip" "$name"
@@ -66,10 +85,41 @@ jobs:
           path: |
             neyuki-*.tar.gz
             neyuki-*.zip
+            nyk_rt-*.tar.gz
+
+  # Only the library: `neyuki` itself is released for msvc, but MinGW is what
+  # Linux and macOS can link a Windows executable with.
+  runtime-windows-gnu:
+    name: nyk_rt x86_64-pc-windows-gnu
+    runs-on: ubuntu-22.04
+    env:
+      TARGET: x86_64-pc-windows-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Install MinGW
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+      - name: Build
+        run: cargo build --release --manifest-path crates/nyk_rt/Cargo.toml --target "$TARGET"
+      - name: Package
+        run: |
+          mkdir rt
+          cp "crates/nyk_rt/target/$TARGET/release/libnyk_rt.a" LICENSE-MIT LICENSE-APACHE rt/
+          x86_64-w64-mingw32-strip -S rt/libnyk_rt.a
+          tar czf "nyk_rt-${GITHUB_REF_NAME}-$TARGET.tar.gz" -C rt libnyk_rt.a LICENSE-MIT LICENSE-APACHE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nyk_rt-x86_64-pc-windows-gnu
+          path: nyk_rt-*.tar.gz
 
   release:
     name: Publish release
-    needs: build
+    needs: [build, runtime-windows-gnu]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -79,10 +129,11 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-      # The install scripts (install/) check downloads against this.
+      # The install scripts (install/) and `neyuki target add` check downloads
+      # against this.
       - name: Checksums
         working-directory: artifacts
-        run: sha256sum neyuki-* > SHA256SUMS
+        run: sha256sum neyuki-* nyk_rt-* > SHA256SUMS
       # Publish the draft by hand after review. Don't pre-create the release
       # in the UI: the action appends generated notes to an existing release,
       # duplicating them.

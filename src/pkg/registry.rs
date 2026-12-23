@@ -52,24 +52,28 @@ fn user_agent() -> String {
     )
 }
 
+/// The HTTP client for Neyuki's own downloads; a request may take `timeout`.
+pub(crate) fn http_agent(timeout: Duration) -> ureq::Agent {
+    // TLS through the platform library and the OS trust store, as in
+    // `@neyuki/http` (see src/vm/libs/http.rs for why).
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    ureq::config::Config::builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        .timeout_global(Some(timeout))
+        .user_agent(user_agent())
+        .build()
+        .new_agent()
+}
+
 impl Registry {
     pub fn new(token: Option<String>) -> Self {
-        // TLS through the platform library and the OS trust store, as in
-        // `@neyuki/http` (see src/vm/libs/http.rs for why).
-        let tls = ureq::tls::TlsConfig::builder()
-            .provider(ureq::tls::TlsProvider::NativeTls)
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-            .build();
-        let agent = ureq::config::Config::builder()
-            .tls_config(tls)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(120)))
-            .user_agent(user_agent())
-            .build()
-            .new_agent();
         Self {
             base: registry_url(),
-            agent,
+            agent: http_agent(Duration::from_secs(120)),
             token,
         }
     }

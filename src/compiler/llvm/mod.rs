@@ -4,6 +4,7 @@ pub mod codegen;
 pub mod emit;
 pub mod native;
 pub mod project;
+pub mod rtlib;
 pub mod runtime;
 pub mod summary;
 pub mod target;
@@ -148,6 +149,7 @@ print(y, v, bump(), va(1))";
             "compare_mm",
             "finish",
             "gc_init",
+            "abi_1",
         ] {
             assert!(declared.iter().any(|d| d == name), "{} not declared", name);
             assert!(
@@ -157,7 +159,7 @@ print(y, v, bump(), va(1))";
                 name
             );
         }
-        assert_eq!(declared.len(), 29, "{:?}", declared);
+        assert_eq!(declared.len(), 30, "{:?}", declared);
         // The small helpers stay defined, so they still inline.
         for helper in ["mk_int", "truthy", "as_f64", "add", "idiv", "eq", "lt"] {
             assert!(
@@ -171,6 +173,26 @@ print(y, v, bump(), va(1))";
                     || ll.contains(&format!("define internal double @__nyk_{}(", helper))
             );
         }
+    }
+
+    /// An incompatible `libnyk_rt` must fail to link, which only works if
+    /// the ABI version is raised with the ABI.
+    #[test]
+    fn test_abi_version_covers_the_declarations() {
+        use runtime::{ABI_SYMBOL, EXTERN_DECLS};
+        let declare = format!("declare void @{}()\n", ABI_SYMBOL);
+        assert!(EXTERN_DECLS.contains(&declare));
+        let nyk_rt =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/nyk_rt/src/lib.rs");
+        let nyk_rt = std::fs::read_to_string(nyk_rt).expect("read nyk_rt");
+        assert!(nyk_rt.contains(&format!("fn {}()", ABI_SYMBOL)));
+        assert_eq!(
+            crate::pkg::sha256_hex(EXTERN_DECLS.as_bytes()),
+            "720b622e0ac713b92da7f11acea0b6bea7c62092a247abc3eaf9c1c6d145bac7",
+            "the runtime functions changed: raise the number in {} (runtime.rs, \
+             nyk_rt's lib.rs and the tests here), then update this checksum",
+            ABI_SYMBOL
+        );
     }
 
     #[test]

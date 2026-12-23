@@ -98,6 +98,15 @@ const ERROR_MESSAGES: &[(&str, &str)] = &[
     ("@.err_for_step_zero", "numeric for step cannot be zero"),
 ];
 
+/// The function that names the version of the ABI between the generated code
+/// and `libnyk_rt`. `main` calls it, so a program does not link with the
+/// library of another version instead of misbehaving when it runs.
+///
+/// Raise the number, here and in `crates/nyk_rt/src/lib.rs`, with every change
+/// that makes the two sides incompatible: a runtime function added, removed
+/// or changed, but also another value, closure or return area layout.
+pub const ABI_SYMBOL: &str = "__nyk_abi_1";
+
 /// The runtime functions, as an external runtime must provide them (see the
 /// ABI notes above). [`BUILTIN_RUNTIME`] defines the same signatures.
 pub const EXTERN_DECLS: &str = r#"; Runtime functions, provided by libnyk_rt (crates/nyk_rt)
@@ -130,6 +139,7 @@ declare void @__nyk_arith_mm(ptr, i32, i8 zeroext, i64, i8 zeroext, i64)
 declare i32 @__nyk_compare_mm(i32, i8 zeroext, i64, i8 zeroext, i64)
 declare void @__nyk_finish()
 declare void @__nyk_gc_init(ptr)
+declare void @__nyk_abi_1()
 
 "#;
 
@@ -390,6 +400,10 @@ order:
 ; Called once the main chunk returns. Tasks exist in libnyk_rt only, so
 ; there is nothing left to run.
 define internal void @__nyk_finish() {
+  ret void
+}
+
+define internal void @__nyk_abi_1() {
   ret void
 }
 

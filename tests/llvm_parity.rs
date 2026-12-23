@@ -1967,6 +1967,50 @@ fn neyuki_on_project(name: &str, files: &[(&str, &str)], args: &[&str]) -> (Path
     (dir, out.into())
 }
 
+/// A runtime library of another ABI version must not link, and the error says
+/// what to do.
+#[test]
+fn a_runtime_with_another_abi_is_a_build_error() {
+    let Some(clang) = clang() else {
+        return;
+    };
+    let dir = scratch_dir("other-abi");
+    let script = dir.join("app.nyk");
+    std::fs::write(&script, "print(1)\n").expect("write script");
+    let source = dir.join("other.c");
+    std::fs::write(&source, "void __nyk_abi_0(void) {}\n").expect("write source");
+    let library = dir.join("other.o");
+    let compiled = Command::new(&clang)
+        .arg("-c")
+        .arg(&source)
+        .arg("-o")
+        .arg(&library)
+        .status()
+        .expect("run clang");
+    assert!(compiled.success());
+    let exe = dir.join("app");
+    let build: Run = neyuki()
+        .args(["build", "--native", "--summary", "none"])
+        .arg(&script)
+        .arg("-o")
+        .arg(&exe)
+        .arg("--rt-lib")
+        .arg(&library)
+        .env("NEYUKI_CLANG", &clang)
+        .output()
+        .expect("run neyuki build")
+        .into();
+    assert!(!build.success);
+    assert!(
+        build.stderr.contains("does not match this neyuki")
+            && build.stderr.contains("crates/nyk_rt/Cargo.toml"),
+        "{}",
+        build.stderr
+    );
+    assert!(!exe.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_missing_module_is_a_build_error() {
     // It fails before clang or the runtime library are needed. `emit-llvm`

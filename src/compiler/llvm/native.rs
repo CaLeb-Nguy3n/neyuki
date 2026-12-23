@@ -8,10 +8,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::compiler::OptLevel;
+use crate::compiler::llvm::runtime::ABI_SYMBOL;
 use crate::compiler::llvm::summary::{Node, Progress, Status, SummaryMode, format_size, render};
 use crate::compiler::llvm::{
     Asset, LlvmOptions, ModuleUnit, NativeUnit, RuntimeMode, TargetSpec, emit_llvm_program,
-    project,
+    project, rtlib,
     target::{clang_path, validate_triple},
 };
 use crate::compiler::mir::MirBody;
@@ -45,8 +46,8 @@ executable, where fs.read and fs.readBuffer find them.
 
 clang compiles the IR and links it with the runtime library libnyk_rt.a.
 That library is found with --rt-lib, else $NEYUKI_RT_LIB, else next to the
-neyuki executable; build it with
-  cargo build --release --manifest-path crates/nyk_rt/Cargo.toml
+neyuki executable, where releases have it, else where this puts it:
+  neyuki target add <triple>
 clang is $NEYUKI_CLANG, else clang on PATH.
 
   --summary <when>   print the build summary (a tree of the steps, what
@@ -303,8 +304,9 @@ fn native_libs(triple: &str, uses_tls: bool) -> Vec<String> {
 }
 
 /// Finds `libnyk_rt.a` (`nyk_rt.lib` for msvc): `--rt-lib`, else
-/// `$NEYUKI_RT_LIB`, else next to the running `neyuki` (qualified by target
-/// triple when cross-compiling).
+/// `$NEYUKI_RT_LIB`, else next to the running `neyuki` (in a directory named
+/// after the target when cross-compiling), else where `neyuki target add`
+/// puts it.
 fn find_rt_lib(
     explicit: Option<&Path>,
     triple: &str,
@@ -316,36 +318,68 @@ fn find_rt_lib(
     if let Some(path) = std::env::var_os("NEYUKI_RT_LIB") {
         return Ok(path.into());
     }
-    let name = if triple.contains("windows-msvc") {
-        "nyk_rt.lib"
-    } else {
-        "libnyk_rt.a"
-    };
-    if explicit_target {
-        let host = TargetSpec::resolve(None).triple;
-        if triple != host {
-            let target_beside_exe = std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(|dir| dir.join(triple).join(name)));
-            return match target_beside_exe {
-                Some(path) if path.is_file() => Ok(path),
-                _ => Err(format!(
-                    "cannot find the runtime library {} for target '{}' (pass --rt-lib or set NEYUKI_RT_LIB)\n\n{}",
-                    name, triple, BUILD_USAGE
-                )),
-            };
+    let name = rtlib::lib_name(triple);
+    let release_triple = rtlib::release_triple(triple);
+    let cross = explicit_target
+        && release_triple != rtlib::release_triple(&TargetSpec::resolve(None).triple);
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        if cross {
+            candidates.push(dir.join(triple).join(name));
+            candidates.push(dir.join(&release_triple).join(name));
+        } else {
+            candidates.push(dir.join(name));
         }
     }
-    let beside_exe = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(name)));
-    match beside_exe {
-        Some(path) if path.is_file() => Ok(path),
-        _ => Err(format!(
-            "cannot find the runtime library {} (pass --rt-lib or set NEYUKI_RT_LIB)\n\n{}",
-            name, BUILD_USAGE
-        )),
+    candidates.extend(rtlib::installed_path(triple));
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            format!(
+                "cannot find the runtime library {} for target '{}'\n\
+                 download it with: neyuki target add {}\n\
+                 or, for a neyuki built from a clone, build it there with:\n  \
+                 {}\n\
+                 and pass it with --rt-lib or NEYUKI_RT_LIB",
+                name,
+                triple,
+                release_triple,
+                build_rt_command(cross.then_some(release_triple.as_str()))
+            )
+        })
+}
+
+/// The command that builds the runtime library in a clone of Neyuki, for
+/// `target` when cross-compiling.
+fn build_rt_command(target: Option<&str>) -> String {
+    let mut command = "cargo build --release --manifest-path crates/nyk_rt/Cargo.toml".to_string();
+    if let Some(target) = target {
+        command.push_str(" --target ");
+        command.push_str(target);
     }
+    command
+}
+
+/// `err` of linking with `rt_lib`, explained when the cause is that the
+/// library has another ABI version (see [`ABI_SYMBOL`]).
+fn explain_link_error(err: String, rt_lib: &Path, target: Option<&str>) -> String {
+    if !err.contains(ABI_SYMBOL) {
+        return err;
+    }
+    format!(
+        "{}\n\
+         the runtime library {} does not match this neyuki\n\
+         use the one of the same release, or, for a neyuki built from a clone, build it there with:\n  \
+         {}\n\
+         and pass it with --rt-lib or NEYUKI_RT_LIB",
+        err,
+        rt_lib.display(),
+        build_rt_command(target)
+    )
 }
 
 /// Prefixes relative paths starting with `-` with `./` so clang does not
@@ -661,7 +695,10 @@ fn run_native_build(
                 .args(native_libs(&target.triple, uses_tls))
                 .arg("-o")
                 .arg(safe_clang_path(output));
-            run_tool(link, "linking with the runtime")?;
+            run_tool(link, "linking with the runtime").map_err(|err| {
+                let triple = args.target.as_deref().map(rtlib::release_triple);
+                explain_link_error(err, &rt_lib, triple.as_deref())
+            })?;
             let size = std::fs::metadata(output).map_or(0, |m| m.len());
             Ok(((), format_size(size)))
         })

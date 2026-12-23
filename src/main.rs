@@ -66,6 +66,8 @@ Commands:
   build --native [file|project] [-o out]
                           Compile a script or project to a native executable
                           through LLVM (experimental)
+  target add <triple>...  Download the runtime library `build --native --target`
+                          needs for another platform (target list: which)
   unpack <app> [-o dir]   Extract a built app's scripts and assets
   test [filter|path...]   Run .nyk test scripts (default: tests/)
   repl                    Start an interactive session
@@ -215,6 +217,11 @@ fn run_cli() {
             } else {
                 eprintln!("build error: {}", err);
             }
+            process::exit(1);
+        }
+    } else if action == "target" {
+        if let Err(err) = compiler::llvm::rtlib::run_cli(&args[2..]) {
+            eprintln!("{}", err);
             process::exit(1);
         }
     } else if action == "run" {

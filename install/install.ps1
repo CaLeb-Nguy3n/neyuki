@@ -68,6 +68,13 @@ function Install-Neyuki {
         }
         Copy-Item $exe $dest
         Remove-Item -Force "$dest.old" -ErrorAction SilentlyContinue
+        # The runtime library that `neyuki build --native` links with. It has
+        # to be the same release's, so a release without one removes an older
+        # copy.
+        $rt = Join-Path $tmp "$name\nyk_rt.lib"
+        $rtDest = Join-Path $bin 'nyk_rt.lib'
+        if (Test-Path $rtDest) { Remove-Item -Force $rtDest }
+        if (Test-Path $rt) { Copy-Item $rt $rtDest }
         Write-Host "Installed Neyuki $version to $dest"
 
         if ($env:NEYUKI_NO_MODIFY_PATH -ne '1') {

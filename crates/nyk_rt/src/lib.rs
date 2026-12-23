@@ -108,6 +108,13 @@ mod tomllib;
 mod utf8lib;
 mod yamllib;
 
+/// Its name is the version of the ABI this library has. The generated `main`
+/// calls the one of the version it was compiled for, so that linking fails
+/// when they differ. Raise it together with `ABI_SYMBOL` in
+/// `src/compiler/llvm/runtime.rs`, where the rules for that are.
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn __nyk_abi_1() {}
+
 pub const TAG_NIL: u8 = 0;
 pub const TAG_BOOL: u8 = 1;
 pub const TAG_INT: u8 = 2;

@@ -4,7 +4,7 @@ use crate::compiler::OptLevel;
 use crate::compiler::llvm::codegen::{
     FunctionEmitter, LlvmModuleCollector, emit_string_constants, emit_user_globals, main_symbol,
 };
-use crate::compiler::llvm::runtime::{RuntimeMode, emit_runtime_prelude};
+use crate::compiler::llvm::runtime::{ABI_SYMBOL, RuntimeMode, emit_runtime_prelude};
 use crate::compiler::llvm::target::TargetSpec;
 use crate::compiler::mir::MirProgram;
 
@@ -230,8 +230,8 @@ pub fn emit_llvm_program(
     // The collector scans the stack from `%stack_base` down, so the frame of
     // `nyk_main` must not become part of this one.
     out.push_str(&format!(
-        "\ndefine i32 @main() {{\nentry:\n  %stack_base = alloca i64\n  call void @__nyk_gc_init(ptr %stack_base)\n{}  %res = call i32 @nyk_main(ptr @nyk_main.closure, ptr null, i32 0) noinline\n  call void @__nyk_finish()\n  ret i32 0\n}}\n",
-        registrations
+        "\ndefine i32 @main() {{\nentry:\n  %stack_base = alloca i64\n  call void @{}()\n  call void @__nyk_gc_init(ptr %stack_base)\n{}  %res = call i32 @nyk_main(ptr @nyk_main.closure, ptr null, i32 0) noinline\n  call void @__nyk_finish()\n  ret i32 0\n}}\n",
+        ABI_SYMBOL, registrations
     ));
     out
 }

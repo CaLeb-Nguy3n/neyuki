@@ -127,6 +127,12 @@ mkdir -p "$bin"
 cp "$tmp/$name/neyuki" "$bin/neyuki.new"
 chmod 755 "$bin/neyuki.new"
 mv -f "$bin/neyuki.new" "$bin/neyuki"
+# The runtime library that `neyuki build --native` links with. It has to be
+# the same release's, so a release without one removes an older copy.
+rm -f "$bin/libnyk_rt.a"
+if [ -f "$tmp/$name/libnyk_rt.a" ]; then
+    cp "$tmp/$name/libnyk_rt.a" "$bin/libnyk_rt.a"
+fi
 say "Installed $("$bin/neyuki" --version 2>/dev/null || echo "neyuki $version") to $bin/neyuki"
 
 # add_line <file> <line>: appends the line unless the file already has it.
