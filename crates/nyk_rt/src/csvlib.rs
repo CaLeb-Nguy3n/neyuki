@@ -4,7 +4,10 @@
 use std::collections::{BTreeSet, HashSet};
 
 use crate::args::{array, bool_arg, bytes_of, str_arg, table_arg, table_of};
-use crate::{NykVal, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE, Table, to_text};
+use crate::{
+    NykVal, TAG_BIGINT, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE, Table,
+    to_text,
+};
 
 type Res = Result<Vec<NykVal>, String>;
 
@@ -223,7 +226,9 @@ fn cell_text(value: NykVal, row: usize) -> Result<String, String> {
     match value.tag {
         TAG_NIL => Ok(String::new()),
         TAG_STRING => Ok(String::from_utf8_lossy(bytes_of(value).unwrap_or(&[])).into_owned()),
-        TAG_BOOL | TAG_INT | TAG_FLOAT => Ok(String::from_utf8_lossy(&to_text(value)).into_owned()),
+        TAG_BOOL | TAG_INT | TAG_FLOAT | TAG_BIGINT => {
+            Ok(String::from_utf8_lossy(&to_text(value)).into_owned())
+        }
         _ => Err(format!(
             "row {}: cannot write a {} as a CSV field",
             row,

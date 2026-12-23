@@ -2,7 +2,8 @@
 
 use crate::compiler::OptLevel;
 use crate::compiler::llvm::codegen::{
-    FunctionEmitter, LlvmModuleCollector, emit_string_constants, emit_user_globals, main_symbol,
+    FunctionEmitter, LlvmModuleCollector, emit_bigint_caches, emit_string_constants,
+    emit_user_globals, main_symbol,
 };
 use crate::compiler::llvm::runtime::{ABI_SYMBOL, RuntimeMode, emit_runtime_prelude};
 use crate::compiler::llvm::target::TargetSpec;
@@ -222,6 +223,7 @@ pub fn emit_llvm_program(
     out.push('\n');
     emit_runtime_prelude(&mut out, options.runtime);
     out.push_str(&emit_string_constants(&collector.string_literals));
+    out.push_str(&emit_bigint_caches(&collector.bigint_caches));
     out.push_str(&asset_data);
     if options.runtime == RuntimeMode::Builtin {
         out.push_str(&emit_user_globals(&collector.user_globals));

@@ -8,7 +8,7 @@
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 
 use crate::args::{arg, bool_arg, number, text_arg};
-use crate::{NykVal, fflush, write_stdout};
+use crate::{NykVal, bigint, fflush, write_stdout};
 
 type Res = Result<Vec<NykVal>, String>;
 
@@ -194,17 +194,17 @@ pub(crate) fn read_number(_args: &[NykVal]) -> Res {
         .strip_prefix("0x")
         .or_else(|| token.strip_prefix("0X"))
     {
-        u64::from_str_radix(hex, 16).ok().map(|v| v as i64)
+        bigint::parse(hex, 16)
     } else if let Some(bin) = token
         .strip_prefix("0b")
         .or_else(|| token.strip_prefix("0B"))
     {
-        u64::from_str_radix(bin, 2).ok().map(|v| v as i64)
+        bigint::parse(bin, 2)
     } else {
-        token.parse::<i64>().ok()
+        bigint::parse(&token, 10)
     };
     Ok(vec![if let Some(value) = integer {
-        NykVal::int(value)
+        value
     } else if let Ok(value) = token.parse::<f64>() {
         NykVal::float(value)
     } else {

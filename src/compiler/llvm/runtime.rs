@@ -107,7 +107,7 @@ const ERROR_MESSAGES: &[(&str, &str)] = &[
 /// Raise the number, here and in `crates/nyk_rt/src/lib.rs`, with every change
 /// that makes the two sides incompatible: a runtime function added, removed
 /// or changed, but also another value, closure or return area layout.
-pub const ABI_SYMBOL: &str = "__nyk_abi_2";
+pub const ABI_SYMBOL: &str = "__nyk_abi_3";
 
 /// The runtime functions, as an external runtime must provide them (see the
 /// ABI notes above). [`BUILTIN_RUNTIME`] defines the same signatures.
@@ -140,9 +140,10 @@ declare void @__nyk_print_val(i8 zeroext, i64)
 declare void @__nyk_asset(ptr, ptr, i64)
 declare void @__nyk_arith_mm(ptr, i32, i8 zeroext, i64, i8 zeroext, i64)
 declare i32 @__nyk_compare_mm(i32, i8 zeroext, i64, i8 zeroext, i64)
+declare void @__nyk_bigint(ptr, ptr, ptr)
 declare void @__nyk_finish()
 declare void @__nyk_gc_init(ptr)
-declare void @__nyk_abi_2()
+declare void @__nyk_abi_3()
 
 "#;
 
@@ -366,6 +367,12 @@ define internal void @__nyk_init_http() {
   ret void
 }
 
+; Integer literals are 64-bit here, so the generated code has none for this.
+define internal void @__nyk_bigint(ptr %out, ptr %cache, ptr %digits) {
+  store %NykVal zeroinitializer, ptr %out
+  ret void
+}
+
 ; Prints one value; the inlined `print` does the work here (libnyk_rt
 ; formats floats like the VM instead of with `%g`).
 define internal void @__nyk_print_val(i8 zeroext %tag, i64 %raw) {
@@ -380,18 +387,123 @@ define internal void @__nyk_asset(ptr %name, ptr %data, i64 %len) {
   ret void
 }
 
-; Metatables exist in libnyk_rt only, so an operator on a table is the error
-; the numeric path raises, and two tables are equal only when they are the
-; same table.
+; Metatables and big integers exist in libnyk_rt only. So an operator on a
+; table is an error, two tables are equal only when they are the same table,
+; and an integer result that does not fit in 64 bits wraps.
 define internal void @__nyk_arith_mm(ptr %out, i32 %op, i8 zeroext %a_tag, i64 %a_raw, i8 zeroext %b_tag, i64 %b_raw) {
+  %a0 = insertvalue %NykVal zeroinitializer, i8 %a_tag, 0
+  %a = insertvalue %NykVal %a0, i64 %a_raw, 1
+  %b0 = insertvalue %NykVal zeroinitializer, i8 %b_tag, 0
+  %b = insertvalue %NykVal %b0, i64 %b_raw, 1
+  %bits = icmp uge i32 %op, 8
+  br i1 %bits, label %bit_op, label %arith
+arith:
+  %ai = icmp eq i8 %a_tag, 2
+  %bi = icmp eq i8 %b_tag, 2
+  %ints = and i1 %ai, %bi
+  br i1 %ints, label %int_op, label %bad
+bad:
   %unm = icmp eq i32 %op, 5
-  br i1 %unm, label %neg, label %num
-neg:
-  call void @__nyk_error(ptr @.err_unary_minus)
+  %msg = select i1 %unm, ptr @.err_unary_minus, ptr @.err_number
+  call void @__nyk_error(ptr %msg)
   unreachable
-num:
-  call void @__nyk_error(ptr @.err_number)
-  unreachable
+int_op:
+  switch i32 %op, label %do_neg [
+    i32 0, label %do_add
+    i32 1, label %do_sub
+    i32 2, label %do_mul
+    i32 4, label %do_pow
+  ]
+do_add:
+  %add = add i64 %a_raw, %b_raw
+  br label %done
+do_sub:
+  %sub = sub i64 %a_raw, %b_raw
+  br label %done
+do_mul:
+  %mul = mul i64 %a_raw, %b_raw
+  br label %done
+do_pow:
+  %pow = call i64 @__nyk_ipow_wrap(i64 %a_raw, i64 %b_raw)
+  br label %done
+do_neg:
+  ; Unary minus and `// -1`, of the smallest integer.
+  %neg = sub i64 0, %a_raw
+  br label %done
+bit_op:
+  %x = call i64 @__nyk_as_i64(%NykVal %a)
+  %y = call i64 @__nyk_as_i64(%NykVal %b)
+  switch i32 %op, label %do_not [
+    i32 8, label %do_and
+    i32 9, label %do_or
+    i32 10, label %do_xor
+    i32 11, label %do_shl
+    i32 12, label %do_shr
+    i32 13, label %do_lshl
+    i32 14, label %do_lshr
+  ]
+do_and:
+  %and = and i64 %x, %y
+  br label %done
+do_or:
+  %or = or i64 %x, %y
+  br label %done
+do_xor:
+  %xor = xor i64 %x, %y
+  br label %done
+do_shl:
+  %shl = call i64 @__nyk_shift_wrap(i64 %x, i64 %y)
+  br label %done
+do_shr:
+  %back = sub i64 0, %y
+  %shr = call i64 @__nyk_shift_wrap(i64 %x, i64 %back)
+  br label %done
+do_lshl:
+  %lshl = call i64 @__nyk_shl_i64(i64 %x, i64 %y)
+  br label %done
+do_lshr:
+  %lshr = call i64 @__nyk_lshr_i64(i64 %x, i64 %y)
+  br label %done
+do_not:
+  %not = xor i64 %x, -1
+  br label %done
+done:
+  %res = phi i64 [ %add, %do_add ], [ %sub, %do_sub ], [ %mul, %do_mul ], [ %pow, %do_pow ], [ %neg, %do_neg ], [ %and, %do_and ], [ %or, %do_or ], [ %xor, %do_xor ], [ %shl, %do_shl ], [ %shr, %do_shr ], [ %lshl, %do_lshl ], [ %lshr, %do_lshr ], [ %not, %do_not ]
+  %v = call %NykVal @__nyk_mk_int(i64 %res)
+  store %NykVal %v, ptr %out
+  ret void
+}
+
+; `x << n`, or `x >> -n` for a negative `n`.
+define internal i64 @__nyk_shift_wrap(i64 %x, i64 %n) {
+  %is_neg = icmp slt i64 %n, 0
+  %nb = sub i64 0, %n
+  %left = call i64 @__nyk_shl_i64(i64 %x, i64 %n)
+  %right = call i64 @__nyk_ashr_i64(i64 %x, i64 %nb)
+  %r = select i1 %is_neg, i64 %right, i64 %left
+  ret i64 %r
+}
+
+; base ^ exp for a non-negative integer exponent, by squaring (wrapping).
+define internal i64 @__nyk_ipow_wrap(i64 %base, i64 %exp) {
+entry:
+  br label %loop
+loop:
+  %acc = phi i64 [ 1, %entry ], [ %acc2, %step ]
+  %b = phi i64 [ %base, %entry ], [ %b2, %step ]
+  %e = phi i64 [ %exp, %entry ], [ %e2, %step ]
+  %done = icmp eq i64 %e, 0
+  br i1 %done, label %exit, label %step
+step:
+  %bit = and i64 %e, 1
+  %odd = icmp ne i64 %bit, 0
+  %m = mul i64 %acc, %b
+  %acc2 = select i1 %odd, i64 %m, i64 %acc
+  %b2 = mul i64 %b, %b
+  %e2 = lshr i64 %e, 1
+  br label %loop
+exit:
+  ret i64 %acc
 }
 
 define internal i32 @__nyk_compare_mm(i32 %op, i8 zeroext %a_tag, i64 %a_raw, i8 zeroext %b_tag, i64 %b_raw) {
@@ -400,8 +512,19 @@ define internal i32 @__nyk_compare_mm(i32 %op, i8 zeroext %a_tag, i64 %a_raw, i8
 unequal:
   ret i32 0
 order:
-  call void @__nyk_error(ptr @.err_number)
-  unreachable
+  ; Large integers are compared with floats as floats here.
+  %a0 = insertvalue %NykVal zeroinitializer, i8 %a_tag, 0
+  %a = insertvalue %NykVal %a0, i64 %a_raw, 1
+  %b0 = insertvalue %NykVal zeroinitializer, i8 %b_tag, 0
+  %b = insertvalue %NykVal %b0, i64 %b_raw, 1
+  %fa = call double @__nyk_as_f64(%NykVal %a)
+  %fb = call double @__nyk_as_f64(%NykVal %b)
+  %lt = fcmp olt double %fa, %fb
+  %le = fcmp ole double %fa, %fb
+  %strict = icmp eq i32 %op, 1
+  %holds = select i1 %strict, i1 %lt, i1 %le
+  %r = zext i1 %holds to i32
+  ret i32 %r
 }
 
 ; Called once the main chunk returns. Tasks exist in libnyk_rt only, so
@@ -410,7 +533,7 @@ define internal void @__nyk_finish() {
   ret void
 }
 
-define internal void @__nyk_abi_2() {
+define internal void @__nyk_abi_3() {
   ret void
 }
 
@@ -471,6 +594,8 @@ declare double @llvm.floor.f64(double)
 declare double @llvm.pow.f64(double, double)
 declare i64 @llvm.fptosi.sat.i64.f64(double)
 declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
+declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)
+declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)
 
 "#,
     );
@@ -565,8 +690,9 @@ ret_true:
 
 ; Arithmetic follows the register VM (src/vm/ops.rs) on 64-bit integers:
 ; `//` and `%` round toward negative infinity, a zero divisor is an error,
-; and shifts by 64 or more bits are defined. Where the VM would widen an
-; integer to a bignum this backend wraps instead.
+; and shifts by 64 or more bits are defined. For a result that widens an
+; integer beyond 64 bits, or with an operand that is not a 64-bit integer or a
+; float, the inline helpers leave the work to __nyk_arith_mm.
 
 define internal double @__nyk_as_f64(%NykVal %v) alwaysinline {
   %tag = extractvalue %NykVal %v, 0
@@ -613,19 +739,35 @@ bad:
   unreachable
 }
 
-; Operators on tables go to their metamethods (see "metatables" in
-; crates/nyk_rt/src/lib.rs). The inline helpers test for a table only on
-; their slow paths and call these, which stay out of line.
-define internal i1 @__nyk_either_table(%NykVal %a, %NykVal %b) alwaysinline {
+; What the inline helpers do not do themselves goes to __nyk_arith_mm and
+; __nyk_compare_mm (crates/nyk_rt/src/lib.rs): metamethods of tables, big
+; integers (tag 11), results that do not fit in 64 bits, and the errors for
+; other operands. These calls stay out of line.
+;
+; Whether both are 64-bit integers or floats (tags 2 and 3).
+define internal i1 @__nyk_both_num(%NykVal %a, %NykVal %b) alwaysinline {
   %ta = extractvalue %NykVal %a, 0
   %tb = extractvalue %NykVal %b, 0
-  %at = icmp eq i8 %ta, 5
-  %bt = icmp eq i8 %tb, 5
-  %any = or i1 %at, %bt
-  ret i1 %any
+  %oa = or i8 %ta, 1
+  %ob = or i8 %tb, 1
+  %an = icmp eq i8 %oa, 3
+  %bn = icmp eq i8 %ob, 3
+  %both = and i1 %an, %bn
+  ret i1 %both
 }
 
-; `op`: 0 `+`, 1 `-`, 2 `*`, 3 `/`, 4 `^`, 5 unary minus.
+define internal i1 @__nyk_both_int(%NykVal %a, %NykVal %b) alwaysinline {
+  %ta = extractvalue %NykVal %a, 0
+  %tb = extractvalue %NykVal %b, 0
+  %ai = icmp eq i8 %ta, 2
+  %bi = icmp eq i8 %tb, 2
+  %both = and i1 %ai, %bi
+  ret i1 %both
+}
+
+; `op`: 0 `+`, 1 `-`, 2 `*`, 3 `/`, 4 `^`, 5 unary minus, 6 `//`, 7 `%`,
+; 8 `&`, 9 `|`, 10 xor, 11 `<<`, 12 `>>`, 13 `<<<`, 14 `>>>`, 15 `~`. Numbered
+; as in crates/nyk_rt/src/bigint.rs.
 define internal %NykVal @__nyk_arith_slow(i32 %op, %NykVal %a, %NykVal %b) noinline cold {
   %out = alloca %NykVal
   %ta = extractvalue %NykVal %a, 0
@@ -658,13 +800,17 @@ define internal %NykVal @__nyk_add(%NykVal %a, %NykVal %b) alwaysinline {
 int_path:
   %va = extractvalue %NykVal %a, 1
   %vb = extractvalue %NykVal %b, 1
-  %sum = add i64 %va, %vb
+  %pair = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %va, i64 %vb)
+  %sum = extractvalue { i64, i1 } %pair, 0
+  %over = extractvalue { i64, i1 } %pair, 1
+  br i1 %over, label %slow_path, label %fits
+fits:
   %ri = call %NykVal @__nyk_mk_int(i64 %sum)
   ret %NykVal %ri
 flt_path:
-  %meta = call i1 @__nyk_either_table(%NykVal %a, %NykVal %b)
-  br i1 %meta, label %meta_path, label %num_path
-meta_path:
+  %num = call i1 @__nyk_both_num(%NykVal %a, %NykVal %b)
+  br i1 %num, label %num_path, label %slow_path
+slow_path:
   %mr = call %NykVal @__nyk_arith_slow(i32 0, %NykVal %a, %NykVal %b)
   ret %NykVal %mr
 num_path:
@@ -685,13 +831,17 @@ define internal %NykVal @__nyk_sub(%NykVal %a, %NykVal %b) alwaysinline {
 int_path:
   %va = extractvalue %NykVal %a, 1
   %vb = extractvalue %NykVal %b, 1
-  %diff = sub i64 %va, %vb
+  %pair = call { i64, i1 } @llvm.ssub.with.overflow.i64(i64 %va, i64 %vb)
+  %diff = extractvalue { i64, i1 } %pair, 0
+  %over = extractvalue { i64, i1 } %pair, 1
+  br i1 %over, label %slow_path, label %fits
+fits:
   %ri = call %NykVal @__nyk_mk_int(i64 %diff)
   ret %NykVal %ri
 flt_path:
-  %meta = call i1 @__nyk_either_table(%NykVal %a, %NykVal %b)
-  br i1 %meta, label %meta_path, label %num_path
-meta_path:
+  %num = call i1 @__nyk_both_num(%NykVal %a, %NykVal %b)
+  br i1 %num, label %num_path, label %slow_path
+slow_path:
   %mr = call %NykVal @__nyk_arith_slow(i32 1, %NykVal %a, %NykVal %b)
   ret %NykVal %mr
 num_path:
@@ -712,13 +862,17 @@ define internal %NykVal @__nyk_mul(%NykVal %a, %NykVal %b) alwaysinline {
 int_path:
   %va = extractvalue %NykVal %a, 1
   %vb = extractvalue %NykVal %b, 1
-  %prod = mul i64 %va, %vb
+  %pair = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %va, i64 %vb)
+  %prod = extractvalue { i64, i1 } %pair, 0
+  %over = extractvalue { i64, i1 } %pair, 1
+  br i1 %over, label %slow_path, label %fits
+fits:
   %ri = call %NykVal @__nyk_mk_int(i64 %prod)
   ret %NykVal %ri
 flt_path:
-  %meta = call i1 @__nyk_either_table(%NykVal %a, %NykVal %b)
-  br i1 %meta, label %meta_path, label %num_path
-meta_path:
+  %num = call i1 @__nyk_both_num(%NykVal %a, %NykVal %b)
+  br i1 %num, label %num_path, label %slow_path
+slow_path:
   %mr = call %NykVal @__nyk_arith_slow(i32 2, %NykVal %a, %NykVal %b)
   ret %NykVal %mr
 num_path:
@@ -732,9 +886,9 @@ num_path:
 ; `/` is always floating point and follows IEEE 754: dividing by zero gives
 ; an infinity or NaN, not an error.
 define internal %NykVal @__nyk_div(%NykVal %a, %NykVal %b) alwaysinline {
-  %meta = call i1 @__nyk_either_table(%NykVal %a, %NykVal %b)
-  br i1 %meta, label %meta_path, label %num_path
-meta_path:
+  %num = call i1 @__nyk_both_num(%NykVal %a, %NykVal %b)
+  br i1 %num, label %num_path, label %slow_path
+slow_path:
   %mr = call %NykVal @__nyk_arith_slow(i32 3, %NykVal %a, %NykVal %b)
   ret %NykVal %mr
 num_path:
@@ -759,11 +913,13 @@ int_path:
   %is_zero = icmp eq i64 %vb, 0
   br i1 %is_zero, label %by_zero, label %nonzero
 nonzero:
-  ; sdiv is undefined for INT64_MIN / -1, so `a // -1` negates instead
-  ; (wrapping INT64_MIN to itself).
+  ; sdiv is undefined for INT64_MIN / -1, so `a // -1` negates instead.
   %is_m1 = icmp eq i64 %vb, -1
   br i1 %is_m1, label %by_m1, label %int_div
 by_m1:
+  %is_min = icmp eq i64 %va, -9223372036854775808
+  br i1 %is_min, label %slow_path, label %negate
+negate:
   %neg = sub i64 0, %va
   %rn = call %NykVal @__nyk_mk_int(i64 %neg)
   ret %NykVal %rn
@@ -780,6 +936,12 @@ int_div:
   %ri = call %NykVal @__nyk_mk_int(i64 %fq)
   ret %NykVal %ri
 flt_path:
+  %num = call i1 @__nyk_both_num(%NykVal %a, %NykVal %b)
+  br i1 %num, label %num_path, label %slow_path
+slow_path:
+  %mr = call %NykVal @__nyk_arith_slow(i32 6, %NykVal %a, %NykVal %b)
+  ret %NykVal %mr
+num_path:
   %fa = call double @__nyk_as_f64(%NykVal %a)
   %fb = call double @__nyk_as_f64(%NykVal %b)
   %f_zero = fcmp oeq double %fb, 0.0
@@ -824,6 +986,12 @@ int_mod:
   %ri = call %NykVal @__nyk_mk_int(i64 %fr)
   ret %NykVal %ri
 flt_path:
+  %num = call i1 @__nyk_both_num(%NykVal %a, %NykVal %b)
+  br i1 %num, label %num_path, label %slow_path
+slow_path:
+  %mr = call %NykVal @__nyk_arith_slow(i32 7, %NykVal %a, %NykVal %b)
+  ret %NykVal %mr
+num_path:
   %fa = call double @__nyk_as_f64(%NykVal %a)
   %fb = call double @__nyk_as_f64(%NykVal %b)
   %f_zero = fcmp oeq double %fb, 0.0
@@ -840,26 +1008,36 @@ by_zero:
   unreachable
 }
 
-; base ^ exp for a non-negative integer exponent, by squaring (wrapping).
-define internal i64 @__nyk_ipow(i64 %base, i64 %exp) {
+; base ^ exp for a non-negative integer exponent, by squaring, and whether it
+; does not fit in 64 bits.
+define internal { i64, i1 } @__nyk_ipow(i64 %base, i64 %exp) {
 entry:
   br label %loop
 loop:
-  %acc = phi i64 [ 1, %entry ], [ %acc2, %step ]
-  %b = phi i64 [ %base, %entry ], [ %b2, %step ]
-  %e = phi i64 [ %exp, %entry ], [ %e2, %step ]
-  %done = icmp eq i64 %e, 0
-  br i1 %done, label %exit, label %step
-step:
+  %acc = phi i64 [ 1, %entry ], [ %acc2, %square ]
+  %b = phi i64 [ %base, %entry ], [ %b2, %square ]
+  %e = phi i64 [ %exp, %entry ], [ %e2, %square ]
   %bit = and i64 %e, 1
   %odd = icmp ne i64 %bit, 0
-  %m = mul i64 %acc, %b
-  %acc2 = select i1 %odd, i64 %m, i64 %acc
-  %b2 = mul i64 %b, %b
+  %factor = select i1 %odd, i64 %b, i64 1
+  %mp = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %acc, i64 %factor)
+  %acc2 = extractvalue { i64, i1 } %mp, 0
+  %mo = extractvalue { i64, i1 } %mp, 1
+  br i1 %mo, label %over, label %next
+next:
   %e2 = lshr i64 %e, 1
-  br label %loop
+  %done = icmp eq i64 %e2, 0
+  br i1 %done, label %exit, label %square
+square:
+  %sp = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %b, i64 %b)
+  %b2 = extractvalue { i64, i1 } %sp, 0
+  %so = extractvalue { i64, i1 } %sp, 1
+  br i1 %so, label %over, label %loop
 exit:
-  ret i64 %acc
+  %r = insertvalue { i64, i1 } zeroinitializer, i64 %acc2, 0
+  ret { i64, i1 } %r
+over:
+  ret { i64, i1 } { i64 0, i1 true }
 }
 
 ; An integer raised to a non-negative integer stays an integer; everything
@@ -877,13 +1055,17 @@ int_path:
   %exp_ok = icmp sge i64 %vb, 0
   br i1 %exp_ok, label %int_pow, label %flt_path
 int_pow:
-  %p = call i64 @__nyk_ipow(i64 %va, i64 %vb)
+  %pair = call { i64, i1 } @__nyk_ipow(i64 %va, i64 %vb)
+  %p = extractvalue { i64, i1 } %pair, 0
+  %over = extractvalue { i64, i1 } %pair, 1
+  br i1 %over, label %slow_path, label %fits
+fits:
   %ri = call %NykVal @__nyk_mk_int(i64 %p)
   ret %NykVal %ri
 flt_path:
-  %meta = call i1 @__nyk_either_table(%NykVal %a, %NykVal %b)
-  br i1 %meta, label %meta_path, label %num_path
-meta_path:
+  %num = call i1 @__nyk_both_num(%NykVal %a, %NykVal %b)
+  br i1 %num, label %num_path, label %slow_path
+slow_path:
   %mr = call %NykVal @__nyk_arith_slow(i32 4, %NykVal %a, %NykVal %b)
   ret %NykVal %mr
 num_path:
@@ -895,27 +1077,51 @@ num_path:
 }
 
 define internal %NykVal @__nyk_bitand(%NykVal %a, %NykVal %b) alwaysinline {
-  %va = call i64 @__nyk_as_i64(%NykVal %a)
-  %vb = call i64 @__nyk_as_i64(%NykVal %b)
+  %ints = call i1 @__nyk_both_int(%NykVal %a, %NykVal %b)
+  br i1 %ints, label %int_path, label %slow_path
+int_path:
+  %va = extractvalue %NykVal %a, 1
+  %vb = extractvalue %NykVal %b, 1
   %res = and i64 %va, %vb
+  br label %fits
+fits:
   %ri = call %NykVal @__nyk_mk_int(i64 %res)
   ret %NykVal %ri
+slow_path:
+  %mr = call %NykVal @__nyk_arith_slow(i32 8, %NykVal %a, %NykVal %b)
+  ret %NykVal %mr
 }
 
 define internal %NykVal @__nyk_bitor(%NykVal %a, %NykVal %b) alwaysinline {
-  %va = call i64 @__nyk_as_i64(%NykVal %a)
-  %vb = call i64 @__nyk_as_i64(%NykVal %b)
+  %ints = call i1 @__nyk_both_int(%NykVal %a, %NykVal %b)
+  br i1 %ints, label %int_path, label %slow_path
+int_path:
+  %va = extractvalue %NykVal %a, 1
+  %vb = extractvalue %NykVal %b, 1
   %res = or i64 %va, %vb
+  br label %fits
+fits:
   %ri = call %NykVal @__nyk_mk_int(i64 %res)
   ret %NykVal %ri
+slow_path:
+  %mr = call %NykVal @__nyk_arith_slow(i32 9, %NykVal %a, %NykVal %b)
+  ret %NykVal %mr
 }
 
 define internal %NykVal @__nyk_bitxor(%NykVal %a, %NykVal %b) alwaysinline {
-  %va = call i64 @__nyk_as_i64(%NykVal %a)
-  %vb = call i64 @__nyk_as_i64(%NykVal %b)
+  %ints = call i1 @__nyk_both_int(%NykVal %a, %NykVal %b)
+  br i1 %ints, label %int_path, label %slow_path
+int_path:
+  %va = extractvalue %NykVal %a, 1
+  %vb = extractvalue %NykVal %b, 1
   %res = xor i64 %va, %vb
+  br label %fits
+fits:
   %ri = call %NykVal @__nyk_mk_int(i64 %res)
   ret %NykVal %ri
+slow_path:
+  %mr = call %NykVal @__nyk_arith_slow(i32 10, %NykVal %a, %NykVal %b)
+  ret %NykVal %mr
 }
 
 ; LLVM shifts by >= 64 bits are poison. These count-checked forms give 0
@@ -946,47 +1152,83 @@ define internal i64 @__nyk_lshr_i64(i64 %a, i64 %n) alwaysinline {
   ret i64 %r
 }
 
-; `<<` and `>>` shift the other way for a negative count, as in the VM.
+; `<<` keeps every bit, so it is done here only when none is lost. A negative
+; count, which shifts the other way, is left to the slow path.
 define internal %NykVal @__nyk_shl(%NykVal %a, %NykVal %b) alwaysinline {
-  %va = call i64 @__nyk_as_i64(%NykVal %a)
-  %vb = call i64 @__nyk_as_i64(%NykVal %b)
-  %is_neg = icmp slt i64 %vb, 0
-  %nb = sub i64 0, %vb
-  %left = call i64 @__nyk_shl_i64(i64 %va, i64 %vb)
-  %right = call i64 @__nyk_ashr_i64(i64 %va, i64 %nb)
-  %res = select i1 %is_neg, i64 %right, i64 %left
+  %ints = call i1 @__nyk_both_int(%NykVal %a, %NykVal %b)
+  br i1 %ints, label %int_path, label %slow_path
+int_path:
+  %va = extractvalue %NykVal %a, 1
+  %vb = extractvalue %NykVal %b, 1
+  %small = icmp ult i64 %vb, 64
+  br i1 %small, label %shift, label %slow_path
+shift:
+  %res = shl i64 %va, %vb
+  %back = ashr i64 %res, %vb
+  %same = icmp eq i64 %back, %va
+  br i1 %same, label %fits, label %slow_path
+fits:
   %ri = call %NykVal @__nyk_mk_int(i64 %res)
   ret %NykVal %ri
+slow_path:
+  %mr = call %NykVal @__nyk_arith_slow(i32 11, %NykVal %a, %NykVal %b)
+  ret %NykVal %mr
 }
 
 define internal %NykVal @__nyk_shr(%NykVal %a, %NykVal %b) alwaysinline {
-  %va = call i64 @__nyk_as_i64(%NykVal %a)
-  %vb = call i64 @__nyk_as_i64(%NykVal %b)
-  %is_neg = icmp slt i64 %vb, 0
-  %nb = sub i64 0, %vb
-  %right = call i64 @__nyk_ashr_i64(i64 %va, i64 %vb)
-  %left = call i64 @__nyk_shl_i64(i64 %va, i64 %nb)
-  %res = select i1 %is_neg, i64 %left, i64 %right
+  %ints = call i1 @__nyk_both_int(%NykVal %a, %NykVal %b)
+  br i1 %ints, label %int_path, label %slow_path
+int_path:
+  %va = extractvalue %NykVal %a, 1
+  %vb = extractvalue %NykVal %b, 1
+  %right = icmp sge i64 %vb, 0
+  br i1 %right, label %shift, label %slow_path
+shift:
+  %res = call i64 @__nyk_ashr_i64(i64 %va, i64 %vb)
+  br label %fits
+fits:
   %ri = call %NykVal @__nyk_mk_int(i64 %res)
   ret %NykVal %ri
+slow_path:
+  %mr = call %NykVal @__nyk_arith_slow(i32 12, %NykVal %a, %NykVal %b)
+  ret %NykVal %mr
 }
 
 ; `<<<` and `>>>` are logical shifts on the 64-bit word: any count outside
-; 0..63, negative included, gives 0.
+; 0..63, negative included, gives 0. The result is unsigned, so one with the
+; top bit set does not fit.
 define internal %NykVal @__nyk_lshl(%NykVal %a, %NykVal %b) alwaysinline {
-  %va = call i64 @__nyk_as_i64(%NykVal %a)
-  %vb = call i64 @__nyk_as_i64(%NykVal %b)
+  %ints = call i1 @__nyk_both_int(%NykVal %a, %NykVal %b)
+  br i1 %ints, label %int_path, label %slow_path
+int_path:
+  %va = extractvalue %NykVal %a, 1
+  %vb = extractvalue %NykVal %b, 1
   %res = call i64 @__nyk_shl_i64(i64 %va, i64 %vb)
+  %top = icmp slt i64 %res, 0
+  br i1 %top, label %slow_path, label %fits
+fits:
   %ri = call %NykVal @__nyk_mk_int(i64 %res)
   ret %NykVal %ri
+slow_path:
+  %mr = call %NykVal @__nyk_arith_slow(i32 13, %NykVal %a, %NykVal %b)
+  ret %NykVal %mr
 }
 
 define internal %NykVal @__nyk_lshr(%NykVal %a, %NykVal %b) alwaysinline {
-  %va = call i64 @__nyk_as_i64(%NykVal %a)
-  %vb = call i64 @__nyk_as_i64(%NykVal %b)
+  %ints = call i1 @__nyk_both_int(%NykVal %a, %NykVal %b)
+  br i1 %ints, label %int_path, label %slow_path
+int_path:
+  %va = extractvalue %NykVal %a, 1
+  %vb = extractvalue %NykVal %b, 1
   %res = call i64 @__nyk_lshr_i64(i64 %va, i64 %vb)
+  %top = icmp slt i64 %res, 0
+  br i1 %top, label %slow_path, label %fits
+fits:
   %ri = call %NykVal @__nyk_mk_int(i64 %res)
   ret %NykVal %ri
+slow_path:
+  %mr = call %NykVal @__nyk_arith_slow(i32 14, %NykVal %a, %NykVal %b)
+  ret %NykVal %mr
 }
 
 define internal %NykVal @__nyk_neg(%NykVal %a) alwaysinline {
@@ -1002,6 +1244,9 @@ flt:
   %rf = call %NykVal @__nyk_mk_float(double %fneg)
   ret %NykVal %rf
 intp:
+  %is_min = icmp eq i64 %va, -9223372036854775808
+  br i1 %is_min, label %bad, label %negate
+negate:
   %ineg = sub i64 0, %va
   %ri = call %NykVal @__nyk_mk_int(i64 %ineg)
   ret %NykVal %ri
@@ -1018,10 +1263,17 @@ define internal %NykVal @__nyk_not(%NykVal %a) alwaysinline {
 }
 
 define internal %NykVal @__nyk_bitnot(%NykVal %a) alwaysinline {
-  %va = call i64 @__nyk_as_i64(%NykVal %a)
+  %ta = extractvalue %NykVal %a, 0
+  %is_int = icmp eq i8 %ta, 2
+  br i1 %is_int, label %int_path, label %slow_path
+int_path:
+  %va = extractvalue %NykVal %a, 1
   %res = xor i64 %va, -1
   %ri = call %NykVal @__nyk_mk_int(i64 %res)
   ret %NykVal %ri
+slow_path:
+  %mr = call %NykVal @__nyk_arith_slow(i32 15, %NykVal %a, %NykVal %a)
+  ret %NykVal %mr
 }
 
 ; Strings are NUL-terminated byte strings and compare by content (with libc
@@ -1064,6 +1316,7 @@ same:
   switch i8 %ta, label %bits [
     i8 3, label %flt
     i8 4, label %str
+    i8 11, label %meta_path
   ]
 bits:
   %eq = icmp eq i64 %va, %vb
@@ -1074,7 +1327,7 @@ bits:
 bits_done:
   ret i1 %eq
 meta_path:
-  ; Two different tables: `__eq` decides.
+  ; Two different tables: `__eq` decides. Big integers compare by value.
   %mr = call i1 @__nyk_compare_slow(i32 0, %NykVal %a, %NykVal %b)
   ret i1 %mr
 flt:
@@ -1107,6 +1360,12 @@ fi:
   %fieq = call i1 @__nyk_int_eq_float(i64 %vb, double %fa2)
   ret i1 %fieq
 ne:
+  ; A big integer may equal a float.
+  %a_big = icmp eq i8 %ta, 11
+  %b_big = icmp eq i8 %tb, 11
+  %big = or i1 %a_big, %b_big
+  br i1 %big, label %meta_path, label %unequal
+unequal:
   ret i1 false
 }
 
@@ -1123,9 +1382,23 @@ define internal %NykVal @__nyk_ne(%NykVal %a, %NykVal %b) alwaysinline {
   ret %NykVal %rb
 }
 
+; Whether a value is a number that `double` holds exactly.
+define internal i1 @__nyk_exact_f64(%NykVal %v) alwaysinline {
+  %tag = extractvalue %NykVal %v, 0
+  %raw = extractvalue %NykVal %v, 1
+  %is_flt = icmp eq i8 %tag, 3
+  %is_int = icmp eq i8 %tag, 2
+  %up = add i64 %raw, 9007199254740992
+  %in_range = icmp ule i64 %up, 18014398509481984
+  %small = and i1 %is_int, %in_range
+  %r = or i1 %is_flt, %small
+  ret i1 %r
+}
+
 ; Ordering: two integers compare as integers, two strings byte by byte
-; (`strcmp`), other numbers as floats; any other pair is an error, as in the
-; VM. `%strict` picks `<` (true) or `<=` (false).
+; (`strcmp`), and floats as floats, also with an integer that a float holds
+; exactly. The rest is for __nyk_compare_mm. `%strict` picks `<` (true) or
+; `<=` (false).
 define internal i1 @__nyk_order(%NykVal %a, %NykVal %b, i1 %strict) alwaysinline {
   %ta = extractvalue %NykVal %a, 0
   %tb = extractvalue %NykVal %b, 0
@@ -1156,14 +1429,15 @@ str_path:
   %scmp = select i1 %strict, i1 %slt, i1 %sle
   ret i1 %scmp
 num_path:
-  %meta = call i1 @__nyk_either_table(%NykVal %a, %NykVal %b)
-  br i1 %meta, label %meta_path, label %flt_path
+  %ea = call i1 @__nyk_exact_f64(%NykVal %a)
+  %eb = call i1 @__nyk_exact_f64(%NykVal %b)
+  %exact = and i1 %ea, %eb
+  br i1 %exact, label %flt_path, label %meta_path
 meta_path:
   %op = select i1 %strict, i32 1, i32 2
   %mr = call i1 @__nyk_compare_slow(i32 %op, %NykVal %a, %NykVal %b)
   ret i1 %mr
 flt_path:
-  ; __nyk_as_f64 raises "expected number" for anything but a number.
   %fa = call double @__nyk_as_f64(%NykVal %a)
   %fb = call double @__nyk_as_f64(%NykVal %b)
   %flt = fcmp olt double %fa, %fb
@@ -1200,6 +1474,7 @@ define internal void @__nyk_for_check_step(%NykVal %step) alwaysinline {
   switch i8 %tag, label %bad [
     i8 2, label %chk_int
     i8 3, label %chk_flt
+    i8 11, label %ok
   ]
 chk_int:
   %iz = icmp eq i64 %raw, 0
@@ -1216,6 +1491,25 @@ bad:
   unreachable
 ok:
   ret void
+}
+
+; The first value of a numeric `for`: `init` itself, as a float when either
+; is one (a NaN step makes it NaN, so the loop does not run).
+define internal %NykVal @__nyk_for_first(%NykVal %init, %NykVal %step) alwaysinline {
+  %num = call i1 @__nyk_both_num(%NykVal %init, %NykVal %step)
+  br i1 %num, label %flt, label %other
+flt:
+  %fi = call double @__nyk_as_f64(%NykVal %init)
+  %fs = call double @__nyk_as_f64(%NykVal %step)
+  %nan = fcmp uno double %fs, 0.0
+  %f = select i1 %nan, double %fs, double %fi
+  %r = call %NykVal @__nyk_mk_float(double %f)
+  ret %NykVal %r
+other:
+  ; A big integer, or the error for something else.
+  %before = call %NykVal @__nyk_arith_slow(i32 1, %NykVal %init, %NykVal %step)
+  %r2 = call %NykVal @__nyk_add(%NykVal %before, %NykVal %step)
+  ret %NykVal %r2
 }
 
 define internal void @__nyk_print_one_inline(%NykVal %v) {

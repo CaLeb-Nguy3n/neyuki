@@ -26,7 +26,7 @@ use subtle::ConstantTimeEq;
 use x25519_dalek::StaticSecret;
 
 use crate::args::bytes_of;
-use crate::{NykVal, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING};
+use crate::{NykVal, TAG_BIGINT, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING};
 
 type Res = Result<Vec<NykVal>, String>;
 
@@ -69,6 +69,7 @@ fn integer_arg(args: &[NykVal], index: usize, name: &str) -> Result<i64, String>
                 Err(format!("{} must be an integer", name))
             }
         }
+        TAG_BIGINT => Err(format!("{} is too large", name)),
         _ => Err(format!(
             "{} must be an integer, got {}",
             name,

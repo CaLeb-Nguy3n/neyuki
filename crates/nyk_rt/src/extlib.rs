@@ -30,8 +30,8 @@ use crate::args::{set_field, table_of, text};
 use crate::bufferlib::new_buffer;
 use crate::tasklib;
 use crate::{
-    NykVal, TAG_BOOL, TAG_BUFFER, TAG_BUILTIN_PRINT, TAG_FLOAT, TAG_FN, TAG_INT, TAG_NATIVE,
-    TAG_NIL, TAG_STRING, TAG_TABLE, Table, call_value, fail, set_results,
+    NykVal, TAG_BIGINT, TAG_BOOL, TAG_BUFFER, TAG_BUILTIN_PRINT, TAG_FLOAT, TAG_FN, TAG_INT,
+    TAG_NATIVE, TAG_NIL, TAG_STRING, TAG_TABLE, Table, call_value, fail, set_results,
 };
 
 const ABI_VERSION: u32 = 2;
@@ -50,6 +50,7 @@ const KIND_INVALID: u32 = 0;
 const KIND_TABLE: u32 = 1;
 const KIND_FUNCTION: u32 = 2;
 const KIND_BUFFER: u32 = 3;
+const KIND_BIGINT: u32 = 4;
 
 /// Set in the id of a persistent handle.
 const PERSISTENT_BIT: i64 = 1 << 62;
@@ -806,6 +807,7 @@ unsafe extern "C" fn api_handle_kind(value: ExtValue) -> u32 {
         TAG_TABLE => KIND_TABLE,
         TAG_FN | TAG_NATIVE | TAG_BUILTIN_PRINT => KIND_FUNCTION,
         TAG_BUFFER => KIND_BUFFER,
+        TAG_BIGINT => KIND_BIGINT,
         _ => KIND_INVALID,
     })
 }

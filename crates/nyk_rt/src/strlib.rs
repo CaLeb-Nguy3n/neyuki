@@ -3,10 +3,14 @@
 //! conveniences (`split`, `trim`, ...). `pack`, `unpack` and `packsize` are
 //! not in native builds yet.
 
+use num_bigint::BigInt;
+use num_traits::{FromPrimitive, Signed, Zero};
+
 use crate::args::{arg, array, bytes_of, int_arg, number, opt_int_arg, string_arg, table_of, text};
+use crate::bigint::Num;
 use crate::{
-    NykVal, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE, Table, call_value,
-    stdlib, to_text,
+    NykVal, TAG_BIGINT, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE, Table,
+    call_value, stdlib, to_text,
 };
 
 type Res = Result<Vec<NykVal>, String>;
@@ -632,7 +636,7 @@ fn append_replacement(
     match value.tag {
         TAG_NIL => out.extend_from_slice(whole),
         TAG_BOOL if value.raw == 0 => out.extend_from_slice(whole),
-        TAG_STRING | TAG_INT | TAG_FLOAT => out.extend_from_slice(&to_text(value)),
+        TAG_STRING | TAG_INT | TAG_FLOAT | TAG_BIGINT => out.extend_from_slice(&to_text(value)),
         _ => {
             return Err(format!(
                 "invalid replacement value (a {})",
@@ -846,31 +850,26 @@ impl FormatSpec {
     }
 }
 
-/// An integer for `%d` and friends, as `i128` so that the smallest 64-bit
-/// integer has a magnitude.
-fn format_integer_arg(value: NykVal) -> Result<i128, String> {
-    match value.tag {
-        TAG_INT => Ok(i128::from(value.raw)),
-        TAG_FLOAT => {
-            let f = f64::from_bits(value.raw as u64);
-            if f.is_finite() && f.fract() == 0.0 && f.abs() < 1.7e38 {
-                Ok(f as i128)
-            } else {
-                Err("number has no integer representation".to_string())
-            }
-        }
-        _ => Err(format!("expected a number, got {}", value.type_name())),
+/// An integer for `%d` and friends.
+fn format_integer_arg(value: NykVal) -> Result<BigInt, String> {
+    match Num::of(value) {
+        Some(Num::Int(i)) => Ok(BigInt::from(i)),
+        Some(Num::Big(b)) => Ok(b.clone()),
+        Some(Num::Float(f)) => BigInt::from_f64(f)
+            .filter(|_| f.fract() == 0.0)
+            .ok_or_else(|| "number has no integer representation".to_string()),
+        None => Err(format!("expected a number, got {}", value.type_name())),
     }
 }
 
-fn format_decimal(spec: &FormatSpec, value: i128) -> String {
-    let negative = value < 0;
-    let mut digits = value.unsigned_abs().to_string();
+fn format_decimal(spec: &FormatSpec, value: BigInt) -> String {
+    let negative = value.is_negative();
+    let mut digits = value.magnitude().to_string();
     if let Some(precision) = spec.precision {
         if digits.len() < precision {
             digits = format!("{}{}", "0".repeat(precision - digits.len()), digits);
         }
-        if precision == 0 && value == 0 {
+        if precision == 0 && value.is_zero() {
             digits.clear();
         }
     }
@@ -879,18 +878,14 @@ fn format_decimal(spec: &FormatSpec, value: i128) -> String {
     FormatSpec { zero, ..*spec }.pad(format!("{}{}", sign, digits), sign.len(), true)
 }
 
-fn format_unsigned(spec: &FormatSpec, value: i128, radix: u32, upper: bool) -> String {
+fn format_unsigned(spec: &FormatSpec, value: BigInt, radix: u32, upper: bool) -> String {
     // Negative values wrap like a 64-bit unsigned integer, as in C/Lua.
-    let value: u128 = if value < 0 {
-        (1u128 << 64).wrapping_add(value as u128)
+    let value = if value.is_negative() {
+        (BigInt::from(1) << 64u32) + value
     } else {
-        value as u128
+        value
     };
-    let mut digits = match radix {
-        16 => format!("{:x}", value),
-        8 => format!("{:o}", value),
-        _ => value.to_string(),
-    };
+    let mut digits = value.to_str_radix(radix);
     if upper {
         digits = digits.to_uppercase();
     }
@@ -898,11 +893,11 @@ fn format_unsigned(spec: &FormatSpec, value: i128, radix: u32, upper: bool) -> S
         if digits.len() < precision {
             digits = format!("{}{}", "0".repeat(precision - digits.len()), digits);
         }
-        if precision == 0 && value == 0 {
+        if precision == 0 && value.is_zero() {
             digits.clear();
         }
     }
-    let prefix = if spec.alt && value != 0 {
+    let prefix = if spec.alt && !value.is_zero() {
         match (radix, upper) {
             (16, false) => "0x",
             (16, true) => "0X",
@@ -1093,6 +1088,7 @@ fn format_quoted(value: NykVal) -> Result<String, String> {
     Ok(match value.tag {
         TAG_STRING => quote_string(&lossy(bytes_of(value).unwrap_or(b""))),
         TAG_INT => value.raw.to_string(),
+        TAG_BIGINT => String::from_utf8_lossy(&to_text(value)).into_owned(),
         TAG_FLOAT => {
             let value = f64::from_bits(value.raw as u64);
             if value.is_infinite() {

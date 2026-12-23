@@ -1,0 +1,152 @@
+-- Integers beyond 64 bits. Run by the VM's test suite and, natively, by
+-- tests/llvm_parity.rs.
+
+local function check(actual, expected, what)
+    if typeof(actual) ~= typeof(expected) or actual ~= expected then
+        error(`{what}: expected {expected}, got {actual}`)
+    end
+end
+
+local max = 9223372036854775807
+local min = -max - 1
+local big = 2 ^ 100
+
+-- Results widen when they have to, and shrink back when they can.
+check(tostring(max + 1), "9223372036854775808", "add")
+check(tostring(min - 1), "-9223372036854775809", "sub")
+check(tostring(max * max), "85070591730234615847396907784232501249", "mul")
+check(tostring(-min), "9223372036854775808", "neg")
+check(tostring(min // -1), "9223372036854775808", "idiv")
+check(min % -1, 0, "mod")
+check(max + 1 - 1, max, "shrink")
+check(-(max + 1), min, "shrink to min")
+check(big // 2 ^ 98, 4, "idiv big")
+check((big + 7) % 10, 3, "mod big")
+check(-big % 7, 5, "mod sign")
+check(big / 2 ^ 99, 2.0, "div is a float")
+
+-- A long product, as an accumulator that changes its representation.
+local product = 1
+for i = 1, 30 do product *= i end
+check(tostring(product), "265252859812191058636308480000000", "30!")
+for i = 30, 1, -1 do product //= i end
+check(product, 1, "30! undone")
+
+-- Bitwise operators see every bit; logical shifts are on 64-bit words.
+check(tostring(1 << 64), "18446744073709551616", "shl")
+check((1 << 64) >> 64, 1, "shr")
+check(1 >> -70, 1 << 70, "negative count")
+check(tostring(-1 <<< 2), "18446744073709551612", "lshl")
+check(-1 >>> 60, 15, "lshr")
+check(tostring(-1 >>> 0), "18446744073709551615", "lshr by 0")
+check((big | 5) & 7, 5, "or, and")
+check((big ~ big), 0, "xor")
+check(~big, -big - 1, "not")
+
+-- Comparing is exact, with floats too.
+assert(big == 2 ^ 100 and big ~= big + 1)
+assert(big < big + 1 and big > max and -big < min)
+assert(big == 1267650600228229401496703205376.0)
+assert(big + 1 > 1267650600228229401496703205376.0)
+assert(big < math.huge and -big > -math.huge)
+local function greater(a, b) return a > b end
+assert(greater(9007199254740993, 9007199254740992.0))
+assert(rawequal(big, 2 ^ 100) and not rawequal(big, max))
+
+-- Loops over, into and past them.
+local seen = {}
+for i = max - 1, max + 2 do table.insert(seen, tostring(i)) end
+check(table.concat(seen, " "),
+    "9223372036854775806 9223372036854775807 9223372036854775808 9223372036854775809", "for")
+local count = 0
+for i = big, big - 6, -2 do count += 1 end
+check(count, 4, "for down")
+for i = max - 1, max do count += 1 end
+check(count, 6, "for to the largest")
+
+-- Text and back.
+check(tonumber("123456789012345678901234567890"), 123456789012345678901234567890, "tonumber")
+check(tonumber("-0xffffffffffffffffff"), -(2 ^ 72 - 1), "tonumber hex")
+check(tonumber("zz" .. string.rep("z", 20), 36), 36 ^ 22 - 1, "tonumber base")
+check(int("-99999999999999999999"), -99999999999999999999, "int")
+local function truncate(f) return int(f) end
+check(truncate(1e20), 100000000000000000000, "int of a float")
+check(float(2 ^ 70), 1180591620717411303424.0, "float")
+check(string.format("%d %x %o", big, big, 2 ^ 66), "1267650600228229401496703205376 10000000000000000000000000 10000000000000000000000", "format")
+check(string.format("%q", big), "1267650600228229401496703205376", "format %q")
+check(typeof(big), "bigint", "typeof")
+check(type(big), "number", "type")
+check(#(big .. ""), 31, "concat")
+
+-- The libraries.
+check(math.abs(min), 9223372036854775808, "abs")
+check(math.abs(-big), big, "abs big")
+check(math.floor(1e20 + 0.0), 100000000000000000000, "floor")
+for name, round in { floor = math.floor, ceil = math.ceil, round = math.round, trunc = math.trunc } do
+    check(round(big + 1), big + 1, name)
+    check(round(min - 6), min - 6, name)
+    check(round(2 ^ 5000), 2 ^ 5000, name)
+end
+assert(math.isfinite(2 ^ 5000) and not math.isinf(2 ^ 5000) and not math.isnan(2 ^ 5000))
+check(math.max(1, big, max), big, "max")
+check(math.min({ 1, -big, 2.5 }), -big, "min")
+check(math.sign(-big), -1, "sign")
+check(math.clamp(big, 0, 10), 10, "clamp")
+check(math.sqrt(2 ^ 100), 2.0 ^ 50, "sqrt")
+for i = 1, 20 do
+    local r = math.random(big, big + 3)
+    assert(r >= big and r <= big + 3)
+end
+check(bit.band(big + 5, 0xff), 5, "bit.band")
+check(bit.bor(-big - 1, 0), 0xffffffff, "bit.bor")
+local sorted = { big, 3, -big, 2.5, max }
+table.sort(sorted)
+check(table.concat(sorted, ","), `{-big},2.5,3,{max},{big}`, "sort")
+check(table.find(sorted, 2 ^ 100), 5, "find")
+local b = buffer.create(8)
+buffer.writeu32(b, 0, 2 ^ 64 + 7)
+check(buffer.readu32(b, 0), 7, "buffer")
+local json = require("@neyuki/json")
+check(json.decode("[123456789012345678901234567890]")[1], 123456789012345678901234567890, "json.decode")
+check(json.encode({ big }), "[1267650600228229401496703205376]", "json.encode")
+local yaml = require("@neyuki/yaml")
+check(yaml.decode("a: 123456789012345678901234567890").a, 123456789012345678901234567890, "yaml")
+
+-- They are values like any other: stored, captured, collected.
+local kept = {}
+for i = 1, 2000 do kept[i] = big + i end
+collectgarbage()
+for i = 1, 2000 do assert(kept[i] - big == i) end
+local function counter()
+    local n = max
+    return function() n += 1 return n end
+end
+local tick = counter()
+tick()
+check(tostring(tick()), "9223372036854775809", "upvalue")
+
+-- What they cannot do.
+local function fails(message, f, ...)
+    local ok, err = pcall(f, ...)
+    assert(not ok and string.find(tostring(err), message, 1, true), `expected "{message}", got {err}`)
+end
+fails("table index too large", function() local t = {} t[big] = 1 end)
+fails("table index too large", function() return ({})[big] end)
+fails("table index too large", function() local t = {} t[-big] = 1 end)
+local indexed = setmetatable({}, { __index = function() return 1 end })
+fails("table index too large", function() return indexed[big] end)
+assert(({})[-big] == nil and indexed[-big] == 1 and rawget(indexed, big) == nil)
+fails("division by zero", function(n) return n // 0 end, big)
+fails("modulo by zero", function(n) return n % 0 end, big)
+fails("too large", function(n) return n ^ (2 ^ 40) end, 3)
+fails("shift is too large", function(n) return 1 << n end, big)
+fails("expected number", function(n) return n + {} end, big)
+fails("expected number", function(n) return n < "x" end, big)
+fails("out of range", string.rep, "x", big)
+
+-- Metamethods still come first.
+local Money = setmetatable({}, { __add = function(_, n) return n end, __lt = function() return true end })
+check(Money + big, big, "__add")
+assert(Money < big and big < Money)
+
+print("big integers ok")

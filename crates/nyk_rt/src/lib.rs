@@ -86,6 +86,7 @@ use std::sync::{Mutex, OnceLock};
 
 mod args;
 mod background;
+mod bigint;
 mod bitlib;
 mod bufferlib;
 mod corolib;
@@ -119,7 +120,7 @@ mod yamllib;
 /// when they differ. Raise it together with `ABI_SYMBOL` in
 /// `src/compiler/llvm/runtime.rs`, where the rules for that are.
 #[unsafe(no_mangle)]
-pub extern "C-unwind" fn __nyk_abi_2() {}
+pub extern "C-unwind" fn __nyk_abi_3() {}
 
 pub const TAG_NIL: u8 = 0;
 pub const TAG_BOOL: u8 = 1;
@@ -136,6 +137,8 @@ pub const TAG_BUFFER: u8 = 9;
 /// Internal snapshot table stored in `*state` by [`table_for_step`].
 /// Distinct from [`TAG_TABLE`] so a user table in `*state` is never mutated.
 const TAG_ITER_SNAPSHOT: u8 = 10;
+/// An integer that does not fit in 64 bits (see `bigint.rs`).
+pub const TAG_BIGINT: u8 = 11;
 
 /// A Neyuki value, laid out like `%NykVal = type { i8, i64 }`.
 #[repr(C)]
@@ -203,7 +206,7 @@ impl NykVal {
         match self.tag {
             TAG_NIL => "nil",
             TAG_BOOL => "boolean",
-            TAG_INT | TAG_FLOAT => "number",
+            TAG_INT | TAG_FLOAT | TAG_BIGINT => "number",
             TAG_STRING => "string",
             TAG_TABLE => "table",
             TAG_BUFFER => "buffer",
@@ -215,7 +218,7 @@ impl NykVal {
         match self.tag {
             TAG_NIL => c"nil",
             TAG_BOOL => c"boolean",
-            TAG_INT | TAG_FLOAT => c"number",
+            TAG_INT | TAG_FLOAT | TAG_BIGINT => c"number",
             TAG_STRING => c"string",
             TAG_TABLE => c"table",
             TAG_BUFFER => c"buffer",
@@ -227,7 +230,7 @@ impl NykVal {
         match self.tag {
             TAG_NIL => c"nil",
             TAG_BOOL => c"boolean",
-            TAG_INT => c"bigint",
+            TAG_INT | TAG_BIGINT => c"bigint",
             TAG_FLOAT => c"float",
             TAG_STRING => c"string",
             TAG_TABLE => c"table",
@@ -761,6 +764,7 @@ impl Key {
 fn normalize_key(key: NykVal) -> Result<NykVal, &'static str> {
     match key.tag {
         TAG_NIL => Err("table index is nil"),
+        TAG_BIGINT => Err("table index too large"),
         TAG_FLOAT => {
             let f = f64::from_bits(key.raw as u64);
             if f.is_nan() {
@@ -915,7 +919,7 @@ impl Table {
     /// The entry after `key` in iteration order, matching the VM's
     /// `table::next_entry`. `key` need not still be in the table.
     fn next_entry(&self, key: NykVal) -> Result<Option<(NykVal, NykVal)>, &'static str> {
-        let key = if key.tag == TAG_NIL {
+        let key = if matches!(key.tag, TAG_NIL | TAG_BIGINT) {
             key
         } else {
             normalize_key(key).map_err(|_| "invalid key to 'next'")?
@@ -966,7 +970,7 @@ impl Table {
 /// then strings, booleans, and reference values by identity.
 fn key_rank(key: NykVal) -> u8 {
     match key.tag {
-        TAG_INT | TAG_FLOAT => 0,
+        TAG_INT | TAG_FLOAT | TAG_BIGINT => 0,
         TAG_STRING => 1,
         TAG_BOOL => 2,
         _ => 3,
@@ -1018,6 +1022,10 @@ fn compare_keys(a: NykVal, b: NykVal) -> Ordering {
             // SAFETY: string values come from the program.
             (TAG_STRING, TAG_STRING) => unsafe { a.str_bytes().cmp(b.str_bytes()) },
             (TAG_BOOL, TAG_BOOL) => (a.raw != 0).cmp(&(b.raw != 0)),
+            (TAG_BIGINT, _) | (_, TAG_BIGINT) => bigint::compare(a, b)
+                .ok()
+                .flatten()
+                .unwrap_or(Ordering::Equal),
             _ => (a.tag, a.raw as usize).cmp(&(b.tag, b.raw as usize)),
         })
 }
@@ -1139,8 +1147,8 @@ pub unsafe extern "C-unwind" fn __nyk_table_append(t_tag: u8, t_raw: i64, v_tag:
 // (`__tostring`) and `pairs` (`__pairs`); `__metatable` protects it. A
 // binary operator takes the left operand's metamethod, else the right's.
 // `__mode` and `__gc` are the collector's (see `gc.rs`). The arithmetic and comparison operators are inline in the generated code,
-// which calls `__nyk_arith_mm` and `__nyk_compare_mm` only when an operand
-// is a table.
+// which calls `__nyk_arith_mm` and `__nyk_compare_mm` only when an operand is
+// not a plain number or a result does not fit in 64 bits.
 
 /// How deep `__index` and `__newindex` chains and `__call` chains may go.
 const MAX_META_CHAIN: usize = 100;
@@ -1184,6 +1192,14 @@ fn is_callable(val: NykVal) -> bool {
     }
 }
 
+/// Raises the VM's error for an index above every 64-bit integer. One below
+/// them all is just a key that no table has.
+fn check_index(key: NykVal) {
+    if bigint::of(key).is_some_and(num_traits::Signed::is_positive) {
+        fail("table index too large");
+    }
+}
+
 /// `base[key]`. A missing key, a nil key and a NaN key read as nil, unless
 /// the table's `__index` is a table to look in instead or a function to
 /// call with the table and the key. Indexing anything but a table is an
@@ -1211,6 +1227,7 @@ fn index(base: NykVal, key: NykVal) -> NykVal {
         if found.tag != TAG_NIL {
             return found;
         }
+        check_index(key);
         match metamethod(table, c"__index") {
             Some(handler) if handler.tag == TAG_TABLE => table = handler,
             Some(handler) if is_callable(handler) => {
@@ -1237,6 +1254,9 @@ fn new_index(base: NykVal, key: NykVal, val: NykVal) {
         };
         // That borrow has ended: `metamethod` reads the table and its
         // metatable, which may be the table itself.
+        if absent {
+            check_index(key);
+        }
         if absent && let Some(handler) = metamethod(table, c"__newindex") {
             if handler.tag == TAG_TABLE {
                 table = handler;
@@ -1339,9 +1359,10 @@ fn native_getmetatable(args: &[NykVal]) -> Cow<'_, [NykVal]> {
 /// The arithmetic metamethods, in the order of `__nyk_arith_mm`'s `op`.
 const ARITH_EVENTS: [&CStr; 6] = [c"__add", c"__sub", c"__mul", c"__div", c"__pow", c"__unm"];
 
-/// The slow path of `+ - * / ^` (`op` 0 to 4) and unary minus (`op` 5,
-/// with `b` unused) when an operand is a table: its metamethod's first
-/// result, or the error the numeric path would raise.
+/// The slow path of an operator (`op` as in [`bigint::op`]; a unary one does
+/// not use `b`), for what the generated code does not do inline: the first
+/// result of a table's metamethod, an integer result beyond 64 bits or with
+/// an operand that is, or the error for operands that are not numbers.
 ///
 /// # Safety
 ///
@@ -1355,29 +1376,53 @@ pub unsafe extern "C-unwind" fn __nyk_arith_mm(
     b_tag: u8,
     b_raw: i64,
 ) {
+    gc::safepoint();
     let (a, b) = (NykVal::new(a_tag, a_raw), NykVal::new(b_tag, b_raw));
-    let Some(&event) = ARITH_EVENTS.get(op as usize) else {
-        fail("invalid arithmetic operator");
+    let handler = match ARITH_EVENTS.get(op as usize) {
+        Some(&event) if op == bigint::op::NEG => metamethod(a, event),
+        Some(&event) => binary_metamethod(a, b, event),
+        None => None,
     };
-    let val = if event == c"__unm" {
-        match metamethod(a, event) {
-            Some(handler) => first(call_value(handler, &[a])),
-            None => fail("unary minus expects a number"),
-        }
-    } else {
-        match binary_metamethod(a, b, event) {
-            Some(handler) => first(call_value(handler, &[a, b])),
-            None => fail("expected number"),
-        }
+    let val = match handler {
+        Some(handler) if op == bigint::op::NEG => first(call_value(handler, &[a])),
+        Some(handler) => first(call_value(handler, &[a, b])),
+        None => bigint::arith(op, a, b).unwrap_or_else(|msg| fail(&msg)),
     };
     // SAFETY: guaranteed by the caller.
     unsafe { put(out, val) }
 }
 
-/// The slow path of `==` between two different tables (`op` 0) and of `<`
-/// (1) and `<=` (2) when an operand is a table: whether the metamethod's
-/// first result is truthy. Without one, two tables are unequal, and an
-/// ordering is the error the numeric path would raise.
+/// The integer literal `digits`, which does not fit in 64 bits. It is made
+/// once, never freed, and kept in `cache`, a variable of the generated code
+/// that starts out nil.
+///
+/// # Safety
+///
+/// `out` must be valid for writing, `cache` for reading and writing, and
+/// `digits` must be a NUL-terminated decimal integer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn __nyk_bigint(
+    out: *mut NykVal,
+    cache: *mut NykVal,
+    digits: *const c_char,
+) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if (*cache).tag == TAG_NIL {
+            let big = num_bigint::BigInt::parse_bytes(CStr::from_ptr(digits).to_bytes(), 10)
+                .unwrap_or_else(|| fail("invalid integer literal"));
+            let big: *const num_bigint::BigInt = Box::leak(Box::new(big));
+            *cache = NykVal::new(TAG_BIGINT, big as usize as i64);
+        }
+        put(out, *cache);
+    }
+}
+
+/// The slow path of `==` (`op` 0), `<` (1) and `<=` (2), for tables, big
+/// integers and an integer that a float cannot hold against a float: whether
+/// the metamethod's first result is truthy, or else whether the comparison
+/// of the numbers holds. Two different tables are unequal without a
+/// metamethod, and ordering anything but numbers is an error.
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn __nyk_compare_mm(
     op: u32,
@@ -1390,10 +1435,18 @@ pub extern "C-unwind" fn __nyk_compare_mm(
     let handler = match op {
         0 if a.tag == TAG_TABLE && b.tag == TAG_TABLE => binary_metamethod(a, b, c"__eq"),
         0 => None,
-        1 => Some(binary_metamethod(a, b, c"__lt").unwrap_or_else(|| fail("expected number"))),
-        _ => Some(binary_metamethod(a, b, c"__le").unwrap_or_else(|| fail("expected number"))),
+        1 => binary_metamethod(a, b, c"__lt"),
+        _ => binary_metamethod(a, b, c"__le"),
     };
-    handler.is_some_and(|h| first(call_value(h, &[a, b])).is_truthy()) as u32
+    let holds = match handler {
+        Some(handler) => first(call_value(handler, &[a, b])).is_truthy(),
+        None if op == 0 => tablelib::values_equal(a, b),
+        None => {
+            let order = bigint::compare(a, b).unwrap_or_else(|msg| fail(&msg));
+            order == Some(Ordering::Less) || (op == 2 && order == Some(Ordering::Equal))
+        }
+    };
+    u32::from(holds)
 }
 
 // ---- strings -----------------------------------------------------------------
@@ -1412,6 +1465,7 @@ fn to_text(val: NykVal) -> Vec<u8> {
         }
         TAG_INT => val.raw.to_string().into_bytes(),
         TAG_FLOAT => format!("{}", f64::from_bits(val.raw as u64)).into_bytes(),
+        TAG_BIGINT => bigint::of(val).map_or_else(Vec::new, |b| b.to_string().into_bytes()),
         // SAFETY: the generated code only makes string values from string
         // constants and from strings this runtime allocated.
         TAG_STRING => unsafe { val.str_bytes() }.to_vec(),
@@ -1760,39 +1814,14 @@ fn native_tostring(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     Cow::Owned(vec![out])
 }
 
-/// Parses an integer in `radix` (2..=36), matching `BigInt::parse_bytes` on
-/// the VM (`_` separators allowed after the first digit, no surrounding
-/// whitespace), wrapping to 64 bits on overflow as this backend's integers do.
-fn parse_radix_i64(s: &str, radix: u32, allow_sign: bool) -> Option<i64> {
-    let bytes = s.as_bytes();
-    let (neg, digits) = if allow_sign {
-        match bytes.first() {
-            Some(b'-') => (true, &bytes[1..]),
-            Some(b'+') => (false, &bytes[1..]),
-            _ => (false, bytes),
-        }
+/// `val` with its sign flipped when `neg`: the integer after a `-`.
+fn signed(neg: bool, val: Option<NykVal>) -> Option<NykVal> {
+    let val = val?;
+    if neg {
+        bigint::arith(bigint::op::NEG, val, val).ok()
     } else {
-        (false, bytes)
-    };
-    if digits.is_empty() || digits[0] == b'_' {
-        return None;
+        Some(val)
     }
-    let base = u64::from(radix);
-    let mut acc: u64 = 0;
-    let mut saw_digit = false;
-    for &b in digits {
-        if b == b'_' {
-            continue;
-        }
-        let d = (b as char).to_digit(radix)?;
-        acc = acc.wrapping_mul(base).wrapping_add(u64::from(d));
-        saw_digit = true;
-    }
-    if !saw_digit {
-        return None;
-    }
-    let val = acc as i64;
-    Some(if neg { val.wrapping_neg() } else { val })
 }
 
 /// `tonumber(v, base?)`: converts a string (or number) to a number, or nil.
@@ -1840,15 +1869,12 @@ fn native_tonumber(args: &[NykVal]) -> Cow<'_, [NykVal]> {
         if s_digits.is_empty() {
             return Cow::Owned(vec![NykVal::NIL]);
         }
-        let out = match parse_radix_i64(s_digits, base as u32, true) {
-            Some(i) => NykVal::int(if neg { i.wrapping_neg() } else { i }),
-            None => NykVal::NIL,
-        };
-        return Cow::Owned(vec![out]);
+        let out = signed(neg, bigint::parse(s_digits, base as u32));
+        return Cow::Owned(vec![out.unwrap_or(NykVal::NIL)]);
     }
 
     let out = match val.tag {
-        TAG_INT | TAG_FLOAT => val,
+        TAG_INT | TAG_FLOAT | TAG_BIGINT => val,
         TAG_STRING => {
             // SAFETY: string values come from the program.
             let Ok(s) = std::str::from_utf8(unsafe { val.str_bytes() }) else {
@@ -1869,12 +1895,12 @@ fn native_tonumber(args: &[NykVal]) -> Cow<'_, [NykVal]> {
                 .strip_prefix("0x")
                 .or_else(|| s_rest.strip_prefix("0X"))
                 && !stripped_hex.is_empty()
-                && let Some(i) = parse_radix_i64(stripped_hex, 16, true)
+                && let Some(i) = signed(neg, bigint::parse(stripped_hex, 16))
             {
-                return Cow::Owned(vec![NykVal::int(if neg { i.wrapping_neg() } else { i })]);
+                return Cow::Owned(vec![i]);
             }
-            if let Some(i) = parse_radix_i64(s_trimmed, 10, true) {
-                NykVal::int(i)
+            if let Some(i) = bigint::parse(s_trimmed, 10) {
+                i
             } else if let Ok(f) = s_trimmed.parse::<f64>() {
                 NykVal::float(f)
             } else {
@@ -1891,11 +1917,9 @@ fn native_int(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     const MAX_LEN: usize = 65_536;
     let val = args.first().copied().unwrap_or(NykVal::NIL);
     let out = match val.tag {
-        TAG_INT => val,
+        TAG_INT | TAG_BIGINT => val,
         TAG_FLOAT => {
-            let f = f64::from_bits(val.raw as u64);
-            // Matches `BigInt::from_f64(f.trunc()).unwrap_or_default()` on the VM.
-            NykVal::int(if f.is_finite() { f.trunc() as i64 } else { 0 })
+            bigint::from_float(f64::from_bits(val.raw as u64).trunc()).unwrap_or(NykVal::int(0))
         }
         TAG_STRING => {
             // SAFETY: string values come from the program.
@@ -1906,10 +1930,7 @@ fn native_int(args: &[NykVal]) -> Cow<'_, [NykVal]> {
             let Ok(s) = std::str::from_utf8(bytes) else {
                 fail("invalid integer string");
             };
-            match parse_radix_i64(s, 10, true) {
-                Some(i) => NykVal::int(i),
-                None => fail("invalid integer string"),
-            }
+            bigint::parse(s, 10).unwrap_or_else(|| fail("invalid integer string"))
         }
         _ => fail("int expects number or string"),
     };
@@ -1922,6 +1943,7 @@ fn native_float(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     let out = match val.tag {
         TAG_FLOAT => val,
         TAG_INT => NykVal::float(val.raw as f64),
+        TAG_BIGINT => NykVal::float(bigint::of(val).map_or(0.0, bigint::to_f64)),
         TAG_STRING => {
             // SAFETY: string values come from the program.
             let Ok(s) = std::str::from_utf8(unsafe { val.str_bytes() }) else {
@@ -2025,6 +2047,7 @@ fn native_rawequal(args: &[NykVal]) -> Cow<'_, [NykVal]> {
             TAG_FLOAT => f64::from_bits(a.raw as u64) == f64::from_bits(b.raw as u64),
             // SAFETY: string values come from the program.
             TAG_STRING => unsafe { a.str_bytes() == b.str_bytes() },
+            TAG_BIGINT => bigint::of(a) == bigint::of(b),
             _ => a.raw == b.raw,
         };
     Cow::Owned(vec![NykVal::bool(eq)])

@@ -1,14 +1,14 @@
 //! The `math` library, ported from the VM's `src/vm/libs/math.rs`.
-//!
-//! Integers are 64-bit here: where the VM would widen to a bignum (such as
-//! `math.abs` of the smallest integer, or rounding a float beyond the
-//! 64-bit range), the result wraps or saturates instead.
 
 use std::cell::Cell;
 use std::cmp::Ordering;
 
-use crate::args::{arg, float, number, number_arg};
-use crate::{NykVal, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_TABLE, Table, cmp_int_float};
+use num_bigint::BigInt;
+use num_traits::{FromPrimitive, Signed, ToPrimitive};
+
+use crate::args::{arg, float, is_number, number_arg};
+use crate::bigint::{self, Num};
+use crate::{NykVal, TAG_BIGINT, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_TABLE, Table};
 
 type Res = Result<Vec<NykVal>, String>;
 
@@ -21,16 +21,13 @@ fn one(val: NykVal) -> Res {
 }
 
 fn float_to_integer(value: f64) -> Result<NykVal, String> {
-    if !value.is_finite() {
-        return Err("value cannot be converted to an integer".to_string());
-    }
-    Ok(NykVal::int(value as i64))
+    bigint::from_float(value).ok_or_else(|| "value cannot be converted to an integer".to_string())
 }
 
 /// Integers pass through rounding unchanged; floats are rounded by `f`.
 fn round_with(args: &[NykVal], f: fn(f64) -> f64) -> Res {
     match args.first() {
-        Some(v) if v.tag == TAG_INT => one(*v),
+        Some(v) if matches!(v.tag, TAG_INT | TAG_BIGINT) => one(*v),
         _ => one(float_to_integer(f(num(args, 0, "n")?))?),
     }
 }
@@ -52,8 +49,12 @@ pub(crate) fn trunc(args: &[NykVal]) -> Res {
 }
 
 pub(crate) fn abs(args: &[NykVal]) -> Res {
-    match args.first() {
-        Some(v) if v.tag == TAG_INT => one(NykVal::int(v.raw.wrapping_abs())),
+    match args.first().and_then(|&v| Num::of(v)) {
+        Some(Num::Int(i)) => one(match i.checked_abs() {
+            Some(abs) => NykVal::int(abs),
+            None => bigint::value(BigInt::from(i).abs()),
+        }),
+        Some(Num::Big(b)) => one(bigint::value(b.abs())),
         _ => one(float(num(args, 0, "n")?.abs())),
     }
 }
@@ -63,6 +64,9 @@ pub(crate) fn sign(args: &[NykVal]) -> Res {
         && v.tag == TAG_INT
     {
         return one(NykVal::int(v.raw.signum()));
+    }
+    if let Some(b) = args.first().and_then(|&v| bigint::of(v)) {
+        return one(NykVal::int(if b.is_negative() { -1 } else { 1 }));
     }
     let n = num(args, 0, "n")?;
     one(if n.is_nan() {
@@ -235,7 +239,7 @@ pub(crate) fn ldexp(args: &[NykVal]) -> Res {
 
 fn classify(args: &[NykVal], int: bool, f: fn(f64) -> bool) -> Res {
     one(NykVal::bool(match args.first() {
-        Some(v) if v.tag == TAG_INT => int,
+        Some(v) if matches!(v.tag, TAG_INT | TAG_BIGINT) => int,
         _ => f(num(args, 0, "n")?),
     }))
 }
@@ -254,25 +258,14 @@ pub(crate) fn isnan(args: &[NykVal]) -> Res {
 
 /// `a < b` for two numbers, exact for large integers against floats.
 pub(crate) fn num_lt(a: NykVal, b: NykVal) -> bool {
-    match (a.tag, b.tag) {
-        (TAG_INT, TAG_INT) => a.raw < b.raw,
-        (TAG_INT, TAG_FLOAT) => {
-            let f = f64::from_bits(b.raw as u64);
-            !f.is_nan() && cmp_int_float(a.raw, f) == Ordering::Less
-        }
-        (TAG_FLOAT, TAG_INT) => {
-            let f = f64::from_bits(a.raw as u64);
-            !f.is_nan() && cmp_int_float(b.raw, f) == Ordering::Greater
-        }
-        _ => number(a).unwrap_or(f64::NAN) < number(b).unwrap_or(f64::NAN),
-    }
+    bigint::compare(a, b) == Ok(Some(Ordering::Less))
 }
 
 /// Numbers from the arguments, with arrays of numbers flattened, so both
 /// `math.max(1, 5, 3)` and `math.max(scores)` work.
 fn collect_numbers(args: &[NykVal], name: &str) -> Result<Vec<NykVal>, String> {
     fn push(value: NykVal, out: &mut Vec<NykVal>, depth: usize) -> Result<(), String> {
-        if number(value).is_some() {
+        if is_number(value) {
             out.push(value);
             return Ok(());
         }
@@ -321,7 +314,7 @@ pub(crate) fn min(args: &[NykVal]) -> Res {
 pub(crate) fn clamp(args: &[NykVal]) -> Res {
     let (n, lo, hi) = (arg(args, 0), arg(args, 1), arg(args, 2));
     for (value, name) in [(n, "n"), (lo, "min"), (hi, "max")] {
-        if number(value).is_none() {
+        if !is_number(value) {
             return Err(format!("{} must be a number", name));
         }
     }
@@ -385,8 +378,28 @@ fn next_u64() -> u64 {
     })
 }
 
-/// A uniform integer in `lo..=hi`.
-fn random_between(lo: i64, hi: i64) -> i64 {
+/// A uniform integer in `lo..=hi`, by rejection sampling over the bits of
+/// the range when that is beyond 64 bits.
+fn random_between(lo: &BigInt, hi: &BigInt) -> NykVal {
+    if let (Some(lo), Some(hi)) = (lo.to_i64(), hi.to_i64()) {
+        return NykVal::int(random_word_between(lo, hi));
+    }
+    let range = hi - lo;
+    let digits = range.bits().div_ceil(32);
+    let excess = digits * 32 - range.bits();
+    loop {
+        let mut words: Vec<u32> = (0..digits).map(|_| (next_u64() >> 32) as u32).collect();
+        if let Some(top) = words.last_mut() {
+            *top >>= excess;
+        }
+        let offset = BigInt::new(num_bigint::Sign::Plus, words);
+        if offset <= range {
+            return bigint::value(lo + offset);
+        }
+    }
+}
+
+fn random_word_between(lo: i64, hi: i64) -> i64 {
     let span = hi.wrapping_sub(lo) as u64;
     if span == u64::MAX {
         return next_u64() as i64;
@@ -402,20 +415,17 @@ fn random_between(lo: i64, hi: i64) -> i64 {
     }
 }
 
-fn integer_bound(value: NykVal, name: &str) -> Result<i64, String> {
-    match value.tag {
-        TAG_INT => Ok(value.raw),
-        TAG_FLOAT => {
-            let f = f64::from_bits(value.raw as u64);
-            if f.is_finite() && f.fract() == 0.0 {
-                Ok(f as i64)
-            } else {
-                Err(format!("{} must be an integer", name))
-            }
-        }
-        TAG_NIL => Err(format!("{} must be provided", name)),
-        _ => Err(format!("{} must be an integer", name)),
+fn integer_bound(value: NykVal, name: &str) -> Result<BigInt, String> {
+    if value.tag == TAG_NIL {
+        return Err(format!("{} must be provided", name));
     }
+    match Num::of(value) {
+        Some(Num::Int(i)) => Some(BigInt::from(i)),
+        Some(Num::Big(b)) => Some(b.clone()),
+        Some(Num::Float(f)) => BigInt::from_f64(f).filter(|_| f.fract() == 0.0),
+        None => None,
+    }
+    .ok_or_else(|| format!("{} must be an integer", name))
 }
 
 /// `random()` is a float in [0, 1), `random(m)` an integer in 1..=m and
@@ -426,10 +436,10 @@ pub(crate) fn random(args: &[NykVal]) -> Res {
         (TAG_NIL, TAG_NIL) => one(float((next_u64() >> 11) as f64 / (1u64 << 53) as f64)),
         (_, TAG_NIL) => {
             let m = integer_bound(first, "m")?;
-            if m < 1 {
+            if !m.is_positive() {
                 return Err("m must be greater than or equal to 1".to_string());
             }
-            one(NykVal::int(random_between(1, m)))
+            one(random_between(&BigInt::from(1), &m))
         }
         _ => {
             let lo = integer_bound(first, "min")?;
@@ -437,7 +447,7 @@ pub(crate) fn random(args: &[NykVal]) -> Res {
             if lo > hi {
                 return Err("min must be less than or equal to max".to_string());
             }
-            one(NykVal::int(random_between(lo, hi)))
+            one(random_between(&lo, &hi))
         }
     }
 }
@@ -448,6 +458,7 @@ pub(crate) fn randomseed(args: &[NykVal]) -> Res {
     let seed = match arg(args, 0).tag {
         TAG_NIL => entropy(),
         TAG_INT | TAG_FLOAT => arg(args, 0).raw as u64,
+        TAG_BIGINT => bigint::of(arg(args, 0)).map_or(0, bigint::low_word),
         _ => {
             return Err(format!(
                 "seed must be a number, got {}",

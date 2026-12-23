@@ -105,7 +105,7 @@ The project's assets are embedded in the executable, chosen as `neyuki build` ch
 
 Within what it supports, a program prints what it prints on the VM, with these differences:
 
-- Integers are 64-bit and wrap on overflow where the VM switches to a bignum: `9223372036854775807 + 1`, `(-9223372036854775807 - 1) // -1` (which gives `-9223372036854775808`) and `1 << 64` (which gives `0`). A shift by 64 or more bits gives `0`, or `-1` for `>>` of a negative number, as in the VM; a negative count shifts the other way for `<<` and `>>` and gives `0` for `<<<` and `>>>`. Similarly, `json.decode` reads integers outside the signed 64-bit range as floats instead of bignums.
+- With `libnyk_rt`, integers have any size, as on the VM: arithmetic is done inline on 64-bit integers, and the runtime takes over when a result does not fit. `--runtime=builtin` has 64-bit integers only, which wrap on overflow: `9223372036854775807 + 1` gives `-9223372036854775808` and `1 << 64` gives `0`.
 - `//` and `%` round toward negative infinity, so `-5 // 3` is `-2` and `-5 % 3` is `1` (the result of `%` has the sign of the divisor), for integers and floats alike. A zero divisor is an error for both; `/` follows IEEE 754 and gives an infinity or NaN.
 - A runtime error prints `runtime error: <message>` to standard error, without the source location and stack trace, and exits with status 1. `pcall`, `xpcall` and `try` catch errors as on the VM, returning `false` and the message (which has no source location either). With `libnyk_rt` the error unwinds through the generated code to the catching call, so a `pcall` costs a little, while an error that nothing catches still exits where it is raised.
 - A closure shares the variables it captures with the function that declared them and with other closures, as on the VM, and a loop body gets fresh variables on each iteration.
@@ -119,7 +119,7 @@ Within what it supports, a program prints what it prints on the VM, with these d
 
 #### Garbage collection in native builds
 
-`libnyk_rt` frees strings, tables, closures, captured variables, buffers and coroutines that the program can no longer reach, cycles included. It is a stop-the-world mark and sweep collector: once the program has allocated as much as survived the last collection (and at least 4 MiB), the next allocation or library call pauses it for a full collection. The pause grows with the amount of live data.
+`libnyk_rt` frees strings, tables, closures, captured variables, buffers, big integers and coroutines that the program can no longer reach, cycles included. It is a stop-the-world mark and sweep collector: once the program has allocated as much as survived the last collection (and at least 4 MiB), the next allocation or library call pauses it for a full collection. The pause grows with the amount of live data.
 
 `collectgarbage` takes the same options as [on the VM](reference/globals.md#collectgarbageoption-string-arg-number-any), and `__gc` and `__mode` work as there, with these differences:
 

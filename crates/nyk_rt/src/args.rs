@@ -2,20 +2,31 @@
 //! with the same error messages as the VM's (`src/vm/libs/args.rs` and
 //! `src/vm/libs/strlib.rs`).
 
-use crate::{NykVal, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE, Table};
+use crate::bigint;
+use crate::{
+    NykVal, TAG_BIGINT, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE, Table,
+};
 
 /// Argument `index`, nil when missing.
 pub(crate) fn arg(args: &[NykVal], index: usize) -> NykVal {
     args.get(index).copied().unwrap_or(NykVal::NIL)
 }
 
-/// A number as a float.
+/// A number as a float; `None` for one that is out of range, too.
 pub(crate) fn number(val: NykVal) -> Option<f64> {
     match val.tag {
         TAG_INT => Some(val.raw as f64),
         TAG_FLOAT => Some(f64::from_bits(val.raw as u64)),
+        TAG_BIGINT => bigint::of(val)
+            .map(bigint::to_f64)
+            .filter(|f| f.is_finite()),
         _ => None,
     }
+}
+
+/// Whether a value is a number of any kind.
+pub(crate) fn is_number(val: NykVal) -> bool {
+    matches!(val.tag, TAG_INT | TAG_FLOAT | TAG_BIGINT)
 }
 
 /// A float value.
@@ -28,6 +39,7 @@ pub(crate) fn number_arg(args: &[NykVal], index: usize, name: &str) -> Result<f6
     let val = arg(args, index);
     number(val).ok_or_else(|| match val.tag {
         TAG_NIL => format!("{} must be provided", name),
+        TAG_BIGINT => format!("{} is too large", name),
         _ => format!("{} must be a number, got {}", name, val.type_name()),
     })
 }
@@ -80,6 +92,7 @@ pub(crate) fn int_arg(args: &[NykVal], index: usize, name: &str) -> Result<i64, 
                 Err(format!("{} must be an integer", name))
             }
         }
+        TAG_BIGINT => Err(format!("{} is out of range", name)),
         TAG_NIL => Err(format!("{} must be provided", name)),
         _ => Err(format!("{} must be a number", name)),
     }

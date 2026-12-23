@@ -1,6 +1,6 @@
 //! The garbage collector of native builds: a stop-the-world mark and sweep
-//! over a heap of its own, which holds every string, table, closure, cell
-//! and buffer the program makes while it runs.
+//! over a heap of its own, which holds every string, table, closure, cell,
+//! buffer and big integer the program makes while it runs.
 //!
 //! # When it runs
 //!
@@ -60,9 +60,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use num_bigint::BigInt;
+
 use crate::{
-    NykVal, TAG_BUFFER, TAG_FN, TAG_ITER_SNAPSHOT, TAG_STRING, TAG_TABLE, Table, corolib,
-    is_callable, metamethod,
+    NykVal, TAG_BIGINT, TAG_BUFFER, TAG_FN, TAG_ITER_SNAPSHOT, TAG_STRING, TAG_TABLE, Table,
+    corolib, is_callable, metamethod,
 };
 
 /// The bytes of an object's kind; [`MARK`] is set on the live ones during a
@@ -73,6 +75,7 @@ const TABLE: u8 = 2;
 const CLOSURE: u8 = 3;
 const CELL: u8 = 4;
 const BUFFER: u8 = 5;
+const BIGINT: u8 = 6;
 const MARK: u8 = 0x80;
 
 /// The least that is allocated between two automatic collections.
@@ -421,6 +424,7 @@ unsafe fn drop_object(object: *mut u8, kind: u8) {
         match kind {
             TABLE => object.cast::<Table>().drop_in_place(),
             BUFFER => object.cast::<Vec<u8>>().drop_in_place(),
+            BIGINT => object.cast::<BigInt>().drop_in_place(),
             _ => {}
         }
     }
@@ -534,6 +538,20 @@ pub(crate) fn new_buffer(data: Vec<u8>) -> NykVal {
     // SAFETY: as for a table.
     unsafe { ptr.cast::<Vec<u8>>().write(data) };
     NykVal::new(TAG_BUFFER, ptr as usize as i64)
+}
+
+/// A new big integer; `bigint::value` is for one that may be small.
+pub(crate) fn new_bigint(big: BigInt) -> NykVal {
+    grew(bigint_bytes(&big));
+    let (ptr, _) = new_object(std::mem::size_of::<BigInt>(), BIGINT);
+    // SAFETY: as for a table.
+    unsafe { ptr.cast::<BigInt>().write(big) };
+    NykVal::new(TAG_BIGINT, ptr as usize as i64)
+}
+
+/// The memory of a big integer's digits, about.
+fn bigint_bytes(big: &BigInt) -> usize {
+    big.bits().div_ceil(64) as usize * 8
 }
 
 pub(crate) fn new_cell(val: NykVal) -> *mut NykVal {
@@ -731,7 +749,7 @@ impl Marker {
     pub(crate) fn mark(&mut self, val: NykVal) {
         if matches!(
             val.tag,
-            TAG_STRING | TAG_TABLE | TAG_FN | TAG_BUFFER | TAG_ITER_SNAPSHOT
+            TAG_STRING | TAG_TABLE | TAG_FN | TAG_BUFFER | TAG_ITER_SNAPSHOT | TAG_BIGINT
         ) {
             self.mark_addr(val.raw as usize);
         }
@@ -848,6 +866,7 @@ impl Marker {
                         TABLE => self.trace_table(object.addr as *mut Table),
                         CELL => self.mark(*(object.addr as *const NykVal)),
                         BUFFER => self.live += (*(object.addr as *const Vec<u8>)).capacity(),
+                        BIGINT => self.live += bigint_bytes(&*(object.addr as *const BigInt)),
                         CLOSURE => {
                             let words = object.addr as *const usize;
                             for i in 1..object.size / size_of::<usize>() {

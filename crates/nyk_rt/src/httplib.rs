@@ -26,8 +26,8 @@ use ureq::ResponseExt;
 use crate::args::{arg, array, bytes_of, int_arg, number, table_of};
 use crate::bufferlib::{bytes as buffer_bytes, new_buffer};
 use crate::{
-    NykVal, TAG_BOOL, TAG_BUFFER, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE, Table,
-    background, fslib, to_text,
+    NykVal, TAG_BIGINT, TAG_BOOL, TAG_BUFFER, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE,
+    Table, background, bigint, fslib, to_text,
 };
 
 type Res = Result<Vec<NykVal>, String>;
@@ -66,10 +66,7 @@ fn str_val(s: &str) -> NykVal {
 }
 
 fn integer(value: u64) -> NykVal {
-    match i64::try_from(value) {
-        Ok(i) => NykVal::int(i),
-        Err(_) => NykVal::float(value as f64),
-    }
+    bigint::unsigned(value)
 }
 
 fn string_arg(args: &[NykVal], index: usize, name: &str) -> Result<String, String> {
@@ -198,7 +195,7 @@ fn validate_header_value(name: &str, value: &str) -> Result<(), String> {
 fn scalar_header_value(key: &str, value: NykVal) -> Result<String, String> {
     let text = match value.tag {
         TAG_STRING => String::from_utf8_lossy(bytes_of(value).unwrap_or(&[])).into_owned(),
-        TAG_INT | TAG_FLOAT => String::from_utf8_lossy(&to_text(value)).into_owned(),
+        TAG_INT | TAG_FLOAT | TAG_BIGINT => String::from_utf8_lossy(&to_text(value)).into_owned(),
         _ => {
             return Err(format!(
                 "header `{}` must be a string or a number, got {}",

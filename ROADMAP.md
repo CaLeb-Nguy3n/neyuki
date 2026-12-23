@@ -109,11 +109,7 @@ This document outlines the architectural milestones and engineering trajectory f
 ---
 
 ## Milestone: Native backend parity
-- [ ] Bignums in native builds: native integers are plain 64-bit values that wrap on overflow (`docs/runtime.md`), where the VM promotes to a bigint (`i64::MAX + 1`, `MIN * -1`, `MIN // -1`, `2^64`, `1 << 64`, big factorials, integer literals beyond 64 bits). Planned as a series:
-  - [ ] A bignum heap kind in `nyk_rt` (`num-bigint`, as the VM uses) with GC marking and sweeping, plus arithmetic, comparison, equality, hashing as a table key, `tostring`/`tonumber`, `string.format`, `math.*`, `json` and bitwise operations.
-  - [ ] Codegen: overflow-checked intrinsics on the inline integer fast paths in `src/compiler/llvm/runtime.rs`, falling back to the runtime on overflow, and big integer literals in `src/compiler/llvm/codegen.rs`.
-  - [ ] The built-in IR runtime used under `lli`: a bignum in IR, or a documented exclusion from that mode.
-  - [ ] Replace the parity tests in `tests/llvm_parity.rs` that pin the wrapping (`int64_min_divided_by_minus_one_wraps`, `shl_64`, the `for_i64_max`/`for_i64_min` cases) and update `docs/runtime.md`.
+- [x] Bignums in native builds: `libnyk_rt` has the VM's arbitrary-precision integers (`crates/nyk_rt/src/bigint.rs`), which the inline 64-bit arithmetic falls back to on overflow. The built-in IR runtime used under `lli` stays 64-bit and wraps (`docs/runtime.md`).
 
 ---
 

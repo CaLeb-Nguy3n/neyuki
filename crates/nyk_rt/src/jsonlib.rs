@@ -10,8 +10,8 @@ use std::cell::Cell;
 
 use crate::args::{arg, array, bytes_of, set_field, table_of};
 use crate::{
-    NykVal, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE, Table, call_value, gc,
-    metamethod, stdlib, tablelib,
+    NykVal, TAG_BIGINT, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE, Table,
+    bigint, call_value, gc, metamethod, stdlib, tablelib, to_text,
 };
 
 type Res = Result<Vec<NykVal>, String>;
@@ -194,6 +194,7 @@ impl Encoder {
                 .out
                 .push_str(if value.raw != 0 { "true" } else { "false" }),
             TAG_INT => self.out.push_str(&value.raw.to_string()),
+            TAG_BIGINT => self.out.push_str(&String::from_utf8_lossy(&to_text(value))),
             TAG_FLOAT => {
                 let f = f64::from_bits(value.raw as u64);
                 match format_float(f) {
@@ -491,9 +492,7 @@ impl Parser<'_> {
         } else if let Ok(i) = text.parse::<i64>() {
             Ok(NykVal::int(i))
         } else {
-            text.parse::<f64>()
-                .map(NykVal::float)
-                .map_err(|_| self.error("invalid number"))
+            bigint::parse(text, 10).ok_or_else(|| self.error("invalid number"))
         }
     }
 

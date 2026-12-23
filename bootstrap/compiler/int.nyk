@@ -111,9 +111,10 @@ function IntM.to_f64(n: int): float
     return n + 0.0
 end
 
--- The magnitude of `n` as little-endian bytes, none for 0
+-- The magnitude of `n` as little-endian bytes, one 0 for 0
 -- (`BigInt::to_bytes_le`).
 function IntM.magnitude_bytes_le(n: int): {int}
+    if n == 0 then return { 0 } end
     if n < 0 then n = -n end
     local out = {}
     while n > 0 do

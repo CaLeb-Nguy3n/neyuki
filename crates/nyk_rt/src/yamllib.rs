@@ -3,17 +3,19 @@
 //!
 //! Parsing uses `saphyr-parser` (pure-Rust YAML 1.2 event stream) and builds
 //! runtime values directly according to the YAML 1.2 Core Schema. Integers
-//! that fit in signed 64-bit stay exact and wider integers fall back to floats
-//! (as in `jsonlib.rs`). Anchors, aliases and merge keys (`<<`) enforce the
+//! of any size stay exact. Anchors, aliases and merge keys (`<<`) enforce the
 //! VM's depth, node-count and expansion caps.
 
 use std::collections::{HashMap, HashSet};
 
+use num_bigint::BigInt;
+use num_traits::{Num, ToPrimitive};
 use saphyr_parser::{Event, Parser, ScalarStyle, Span, Tag};
 
 use crate::args::{arg, array, bool_arg, bytes_of, opt_int_arg, str_arg, table_of};
 use crate::{
-    NykVal, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE, Table, jsonlib, tablelib,
+    NykVal, TAG_BIGINT, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE, Table,
+    bigint, jsonlib, tablelib, to_text,
 };
 
 type Res = Result<Vec<NykVal>, String>;
@@ -79,6 +81,7 @@ enum YamlNode {
     Null,
     Bool(bool),
     Int(i64),
+    BigInt(BigInt),
     Float(f64),
     String(String),
     Seq(Vec<YamlNode>),
@@ -89,6 +92,7 @@ enum YamlNode {
 enum YamlKey {
     Str(String),
     Int(i64),
+    BigInt(BigInt),
     Bool(bool),
     /// Non-integer finite float stored by canonical IEEE-754 bits (`-0.0` normalized to `0.0`).
     Float(u64),
@@ -99,6 +103,7 @@ impl YamlKey {
         match node {
             YamlNode::String(s) => Ok(YamlKey::Str(s)),
             YamlNode::Int(i) => Ok(YamlKey::Int(i)),
+            YamlNode::BigInt(b) => Ok(YamlKey::BigInt(b)),
             YamlNode::Bool(b) => Ok(YamlKey::Bool(b)),
             YamlNode::Float(f) => {
                 if f.is_nan() {
@@ -121,6 +126,7 @@ impl YamlKey {
         match self {
             YamlKey::Str(s) => NykVal::string(s.as_bytes()),
             YamlKey::Int(i) => NykVal::int(i),
+            YamlKey::BigInt(b) => bigint::value(b),
             YamlKey::Bool(b) => NykVal::bool(b),
             YamlKey::Float(bits) => NykVal::float(f64::from_bits(bits)),
         }
@@ -130,6 +136,7 @@ impl YamlKey {
         match self {
             YamlKey::Str(s) => s.clone(),
             YamlKey::Int(i) => i.to_string(),
+            YamlKey::BigInt(b) => b.to_string(),
             YamlKey::Bool(b) => b.to_string(),
             YamlKey::Float(bits) => f64::from_bits(*bits).to_string(),
         }
@@ -203,11 +210,7 @@ fn parse_decimal_int(raw: &str) -> Option<YamlNode> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    if let Ok(i) = raw.parse::<i64>() {
-        Some(YamlNode::Int(i))
-    } else {
-        raw.parse::<f64>().ok().map(YamlNode::Float)
-    }
+    integer_node(raw, 10)
 }
 
 fn parse_unsigned_digits(digits: &str, radix: u32) -> Option<YamlNode> {
@@ -222,21 +225,18 @@ fn parse_unsigned_digits(digits: &str, radix: u32) -> Option<YamlNode> {
     if !valid {
         return None;
     }
-    if let Ok(i) = i64::from_str_radix(digits, radix) {
+    integer_node(digits, radix)
+}
+
+fn integer_node(text: &str, radix: u32) -> Option<YamlNode> {
+    if let Ok(i) = i64::from_str_radix(text, radix) {
         return Some(YamlNode::Int(i));
     }
-    let mut acc = 0.0_f64;
-    let base = radix as f64;
-    for b in digits.bytes() {
-        let d = match b {
-            b'0'..=b'9' => (b - b'0') as f64,
-            b'a'..=b'f' => (b - b'a' + 10) as f64,
-            b'A'..=b'F' => (b - b'A' + 10) as f64,
-            _ => return None,
-        };
-        acc = acc * base + d;
-    }
-    Some(YamlNode::Float(acc))
+    let big = BigInt::from_str_radix(text, radix).ok()?;
+    Some(match big.to_i64() {
+        Some(i) => YamlNode::Int(i),
+        None => YamlNode::BigInt(big),
+    })
 }
 
 fn parse_core_int(raw: &str) -> Option<YamlNode> {
@@ -328,7 +328,7 @@ fn resolve_scalar(
                     .or_else(|| {
                         parse_core_int(text).and_then(|n| match n {
                             YamlNode::Int(i) => Some(i as f64),
-                            YamlNode::Float(f) => Some(f),
+                            YamlNode::BigInt(b) => b.to_f64(),
                             _ => None,
                         })
                     })
@@ -637,6 +637,7 @@ fn node_to_value(node: YamlNode, keep_null: bool) -> Result<NykVal, String> {
         }),
         YamlNode::Bool(b) => Ok(NykVal::bool(b)),
         YamlNode::Int(i) => Ok(NykVal::int(i)),
+        YamlNode::BigInt(b) => Ok(bigint::value(b)),
         YamlNode::Float(f) => Ok(NykVal::float(f)),
         YamlNode::String(s) => Ok(NykVal::string(s.as_bytes())),
         YamlNode::Seq(items) => {
@@ -854,6 +855,7 @@ impl Encoder {
                 .out
                 .push_str(if value.raw != 0 { "true" } else { "false" }),
             TAG_INT => self.out.push_str(&value.raw.to_string()),
+            TAG_BIGINT => self.out.push_str(&String::from_utf8_lossy(&to_text(value))),
             TAG_FLOAT => {
                 let f = f64::from_bits(value.raw as u64);
                 match jsonlib::format_float(f) {
@@ -919,7 +921,7 @@ impl Encoder {
                     write_double_quoted(&mut self.out, &s);
                 }
             }
-            TAG_INT | TAG_BOOL => self.write_scalar(key)?,
+            TAG_INT | TAG_BIGINT | TAG_BOOL => self.write_scalar(key)?,
             TAG_FLOAT if !f64::from_bits(key.raw as u64).is_nan() => self.write_scalar(key)?,
             _ => {
                 return Err(format!(
@@ -1117,6 +1119,7 @@ fn key_sort_repr(v: NykVal) -> (u8, String) {
             String::from_utf8_lossy(bytes_of(v).unwrap_or(&[])).into_owned(),
         ),
         TAG_INT => (1, format!("{:020}", v.raw)),
+        TAG_BIGINT => (1, String::from_utf8_lossy(&to_text(v)).into_owned()),
         TAG_FLOAT => (2, f64::from_bits(v.raw as u64).to_string()),
         TAG_BOOL => (3, (v.raw != 0).to_string()),
         _ => (4, v.type_name().to_string()),

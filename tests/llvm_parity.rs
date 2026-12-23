@@ -26,7 +26,8 @@ enum Expect {
     /// Print what the VM prints and succeed or fail as it does.
     SameAsVm,
     /// Print exactly this and succeed. For the cases where the VM widens an
-    /// integer to a bignum and the backend's 64-bit integers wrap instead.
+    /// integer to a bignum and the built-in runtime's 64-bit integers wrap
+    /// instead.
     Output(&'static str),
     /// Fail like the VM does after printing the same output, with this in
     /// the error message of both.
@@ -425,11 +426,9 @@ fn float_division_by_zero_follows_ieee() {
 }
 
 #[test]
-fn int64_min_divided_by_minus_one_wraps() {
-    // The VM widens to the bignum 9223372036854775808; 64-bit integers wrap.
-    check_case(
-        "int64_min_div",
-        "\
+fn int64_min_divided_by_minus_one() {
+    // The bignum 9223372036854775808, which wraps without libnyk_rt.
+    let src = "\
 local function idiv(a, b) return a // b end
 local function mod(a, b) return a % b end
 local m = -9223372036854775807 - 1
@@ -437,8 +436,13 @@ local q = idiv(m, -1)
 local r = mod(m, -1)
 print(q, r)
 print(m // -1, m % -1)
-",
-        Expect::Output("-9223372036854775808\t0\n-9223372036854775808\t0\n"),
+";
+    check_extern_case("int64_min_div", src, Expect::SameAsVm);
+    check_modes(
+        "int64_min_div_builtin",
+        src,
+        &Expect::Output("-9223372036854775808\t0\n-9223372036854775808\t0\n"),
+        &[Mode::Builtin],
     );
 }
 
@@ -473,11 +477,14 @@ print(a, b, c, d)
 ",
         Expect::SameAsVm,
     );
-    // The VM widens `1 << 64` to a bignum; a 64-bit shift gives 0.
-    check_case(
-        "shl_64",
-        "local function shl(a, b) return a << b end\nlocal a = shl(1, 64)\nlocal b = shl(1, 100)\nprint(a, b)\n",
-        Expect::Output("0\t0\n"),
+    // `1 << 64` is a bignum; without libnyk_rt, a 64-bit shift gives 0.
+    let src = "local function shl(a, b) return a << b end\nlocal a = shl(1, 64)\nlocal b = shl(1, 100)\nprint(a, b)\n";
+    check_extern_case("shl_64", src, Expect::SameAsVm);
+    check_modes(
+        "shl_64_builtin",
+        src,
+        &Expect::Output("0\t0\n"),
+        &[Mode::Builtin],
     );
 }
 
@@ -2967,7 +2974,7 @@ for i = hi - 1, hi, 1 do
   print(i)
 end
 ",
-        Expect::Output("9223372036854775806\n9223372036854775807\n"),
+        Expect::SameAsVm,
     );
     check_case(
         "for_i64_min_terminates",
@@ -2980,7 +2987,7 @@ for i = lo, lo, 1 do
   print(i)
 end
 ",
-        Expect::Output("-9223372036854775807\n-9223372036854775808\n-9223372036854775808\n"),
+        Expect::SameAsVm,
     );
     check_extern_case(
         "for_float_step_typeof",
@@ -4202,6 +4209,68 @@ bounded("cycles")
         "tables\ttrue\nstrings\ttrue\nbuffers\ttrue\nlists\ttrue\ncoroutines\ttrue\ncycles\ttrue\n",
         "{}",
         run.stderr
+    );
+}
+
+#[test]
+fn big_integers_match_the_vm() {
+    check_extern_case(
+        "big_integers",
+        include_str!("big_integers.nyk"),
+        Expect::SameAsVm,
+    );
+}
+
+/// Every operator on every pair of operands around the edges of 64-bit
+/// integers and of what a float holds exactly, errors included.
+#[test]
+fn number_operators_match_the_vm() {
+    check_extern_case(
+        "number_operators",
+        "\
+local min = -9223372036854775807 - 1
+local vals = {
+    0, 1, -1, 3, -7, 63, 64, -64, 9223372036854775807, min,
+    9223372036854775808, 18446744073709551616, -18446744073709551617,
+    123456789012345678901234567890, 9007199254740993,
+    0.0, -0.5, 1.5, -3.0, 9007199254740992.0, 9223372036854775808.0, 1e30,
+    math.huge, \"x\", true, {},
+}
+local ops = {
+    function(a, b) return a + b end,
+    function(a, b) return a - b end,
+    function(a, b) return a * b end,
+    function(a, b) return a / b end,
+    function(a, b) return a // b end,
+    function(a, b) return a % b end,
+    function(a, b) return a ^ b end,
+    function(a, b) return a & b end,
+    function(a, b) return a | b end,
+    function(a, b) return a ~ b end,
+    function(a, b) return a << b end,
+    function(a, b) return a >> b end,
+    function(a, b) return a <<< b end,
+    function(a, b) return a >>> b end,
+    function(a, b) return a == b end,
+    function(a, b) return a ~= b end,
+    function(a, b) return a < b end,
+    function(a, b) return a <= b end,
+    function(a, b) return a > b end,
+    function(a, b) return a >= b end,
+    function(a) return -a end,
+    function(a) return ~a end,
+}
+for o, op in ipairs(ops) do
+    for i, a in ipairs(vals) do
+        for j, b in ipairs(vals) do
+            local ok, r = pcall(op, a, b)
+            local text = tostring(r)
+            print(o, i, j, ok, typeof(r), #text, string.sub(text, 1, 40))
+        end
+    end
+end
+",
+        Expect::SameAsVm,
     );
 }
 

@@ -3,7 +3,7 @@
 //! are non-negative integers below 2^32, except `arshift` and `tobit`,
 //! which give signed 32-bit values.
 
-use crate::{NykVal, TAG_FLOAT, TAG_INT};
+use crate::{NykVal, TAG_BIGINT, TAG_FLOAT, TAG_INT, bigint};
 
 type Res = Result<Vec<NykVal>, String>;
 
@@ -12,6 +12,7 @@ type Res = Result<Vec<NykVal>, String>;
 fn to_u32(val: NykVal) -> Result<u32, String> {
     match val.tag {
         TAG_INT => Ok(val.raw as u32),
+        TAG_BIGINT => Ok(bigint::of(val).map_or(0, bigint::low_word) as u32),
         TAG_FLOAT => {
             let f = f64::from_bits(val.raw as u64);
             if f.is_finite() {

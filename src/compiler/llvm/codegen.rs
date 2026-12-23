@@ -18,6 +18,9 @@ pub struct LlvmModuleCollector {
     pub string_literals: Vec<(String, String, usize)>,
     string_map: HashMap<String, usize>,
     pub user_globals: BTreeSet<String>,
+    /// The variable that keeps each integer literal beyond 64 bits, once
+    /// `__nyk_bigint` has made it.
+    pub bigint_caches: BTreeSet<String>,
     /// The symbol of each nested function, by module, scope and index.
     pub fn_names: HashMap<(usize, usize, usize), String>,
     /// Unique child scope ID allocated for each nested function.
@@ -31,6 +34,7 @@ impl LlvmModuleCollector {
             string_literals: Vec::new(),
             string_map: HashMap::new(),
             user_globals: BTreeSet::new(),
+            bigint_caches: BTreeSet::new(),
             fn_names: HashMap::new(),
             child_scopes: HashMap::new(),
             next_scope_id: 1,
@@ -650,6 +654,14 @@ impl<'a> FunctionEmitter<'a> {
                     dst, b
                 );
             }
+            MirConst::Int(bi) if self.runtime == RuntimeMode::Extern && bi.to_i64().is_none() => {
+                let digits = bi.to_string();
+                let (sym, _) = self.collector.intern_string(&digits);
+                let cache = format!("{}.bigint", sym);
+                self.collector.bigint_caches.insert(cache.clone());
+                let digits = self.emit_string_ptr(&digits);
+                return self.rt_call("__nyk_bigint", &[RtArg::Ptr(&cache), RtArg::Ptr(&digits)]);
+            }
             MirConst::Int(bi) => {
                 let v = wrap_to_i64(bi);
                 let _ = writeln!(
@@ -1231,6 +1243,7 @@ impl<'a> FunctionEmitter<'a> {
                     let lbl_step = format!("for_step_{}", id);
                     let lbl_step_int = format!("for_sint_{}", id);
                     let lbl_step_flt = format!("for_sflt_{}", id);
+                    let lbl_over = format!("for_over_{}", id);
                     let lbl_cmp = format!("for_cmp_{}", id);
 
                     let b = self.eval_place(&Place::local(*base));
@@ -1273,35 +1286,17 @@ impl<'a> FunctionEmitter<'a> {
                     let _ = writeln!(self.out, "  br label %{}", lbl_cmp);
 
                     let _ = writeln!(self.out, "{}:", lbl_first_flt);
-                    let fb = self.tmp();
-                    let _ = writeln!(
-                        self.out,
-                        "  {} = call double @__nyk_as_f64(%NykVal {})",
-                        fb, b
-                    );
-                    let fs = self.tmp();
-                    let _ = writeln!(
-                        self.out,
-                        "  {} = call double @__nyk_as_f64(%NykVal {})",
-                        fs, stp
-                    );
-                    let s_nan = self.tmp();
-                    let _ = writeln!(self.out, "  {} = fcmp uno double {}, 0.0", s_nan, fs);
-                    let ffirst_raw = self.tmp();
-                    let _ = writeln!(
-                        self.out,
-                        "  {} = select i1 {}, double {}, double {}",
-                        ffirst_raw, s_nan, fs, fb
-                    );
                     let ffirst = self.tmp();
                     let _ = writeln!(
                         self.out,
-                        "  {} = call %NykVal @__nyk_mk_float(double {})",
-                        ffirst, ffirst_raw
+                        "  {} = call %NykVal @__nyk_for_first(%NykVal {}, %NykVal {})",
+                        ffirst, b, stp
                     );
                     let _ = writeln!(self.out, "  br label %{}", lbl_cmp);
 
-                    // Subsequent iterations: overflow-checked i64 addition or float addition.
+                    // Subsequent iterations: i64 addition, or `+` for the rest. When
+                    // the sum overflows it is past every 64-bit limit, so the loop
+                    // ends unless the limit is something else.
                     let _ = writeln!(self.out, "{}:", lbl_step);
                     let _ = writeln!(
                         self.out,
@@ -1341,10 +1336,25 @@ impl<'a> FunctionEmitter<'a> {
                     let _ = writeln!(
                         self.out,
                         "  br i1 {}, label %{}, label %{}",
-                        ov,
-                        Self::bb_name(*exit_bb),
-                        lbl_cmp
+                        ov, lbl_over, lbl_cmp
                     );
+
+                    let _ = writeln!(self.out, "{}:", lbl_over);
+                    if self.runtime == RuntimeMode::Extern {
+                        let l_tag = self.tmp();
+                        let _ = writeln!(self.out, "  {} = extractvalue %NykVal {}, 0", l_tag, lim);
+                        let l_is_int = self.tmp();
+                        let _ = writeln!(self.out, "  {} = icmp eq i8 {}, 2", l_is_int, l_tag);
+                        let _ = writeln!(
+                            self.out,
+                            "  br i1 {}, label %{}, label %{}",
+                            l_is_int,
+                            Self::bb_name(*exit_bb),
+                            lbl_step_flt
+                        );
+                    } else {
+                        let _ = writeln!(self.out, "  br label %{}", Self::bb_name(*exit_bb));
+                    }
 
                     let _ = writeln!(self.out, "{}:", lbl_step_flt);
                     let sflt_next = self.tmp();
@@ -1565,9 +1575,9 @@ impl<'a> FunctionEmitter<'a> {
     }
 }
 
-/// The low 64 bits of `bi` in two's complement. Integers are 64-bit in this
-/// backend, so a constant the MIR folder computed beyond that range (such as
-/// `INT64_MIN // -1`) wraps, as the same operation does at run time.
+/// The low 64 bits of `bi` in two's complement. Integers are 64-bit with the
+/// built-in runtime, so a constant beyond that range wraps, as the operation
+/// that gives it does at run time.
 fn wrap_to_i64(bi: &BigInt) -> i64 {
     bi.to_i64()
         .unwrap_or_else(|| (bi & BigInt::from(u64::MAX)).to_u64().unwrap_or(0) as i64)
@@ -1589,6 +1599,17 @@ pub fn emit_user_globals(globals: &BTreeSet<String>) -> String {
         );
     }
     if !globals.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+pub fn emit_bigint_caches(caches: &BTreeSet<String>) -> String {
+    let mut out = String::new();
+    for sym in caches {
+        let _ = writeln!(out, "{} = internal global %NykVal zeroinitializer", sym);
+    }
+    if !caches.is_empty() {
         out.push('\n');
     }
     out

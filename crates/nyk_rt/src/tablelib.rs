@@ -1,8 +1,11 @@
 //! The `table` library, ported from the VM's `src/vm/libs/table.rs`.
 
+use std::cmp::Ordering;
+
 use crate::args::{arg, array, bytes_of, int_arg, opt_int_arg, table_arg, table_of};
 use crate::{
-    NykVal, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, Table, call_value, gc, mathlib, to_text,
+    NykVal, TAG_BIGINT, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, Table, bigint, call_value, gc,
+    mathlib, to_text,
 };
 
 type Res = Result<Vec<NykVal>, String>;
@@ -23,11 +26,8 @@ fn writable(args: &[NykVal], name: &str) -> Result<&'static mut Table, String> {
 /// everything else by identity.
 pub(crate) fn values_equal(a: NykVal, b: NykVal) -> bool {
     match (a.tag, b.tag) {
-        (TAG_INT | TAG_FLOAT, TAG_INT | TAG_FLOAT) => {
-            !mathlib::num_lt(a, b)
-                && !mathlib::num_lt(b, a)
-                && !(a.tag == TAG_FLOAT && f64::from_bits(a.raw as u64).is_nan())
-                && !(b.tag == TAG_FLOAT && f64::from_bits(b.raw as u64).is_nan())
+        (TAG_INT | TAG_FLOAT | TAG_BIGINT, TAG_INT | TAG_FLOAT | TAG_BIGINT) => {
+            bigint::compare(a, b) == Ok(Some(Ordering::Equal))
         }
         (TAG_STRING, TAG_STRING) => bytes_of(a) == bytes_of(b),
         (TAG_NIL, TAG_NIL) => true,
@@ -118,7 +118,7 @@ pub(crate) fn concat(args: &[NykVal]) -> Res {
     let sep = arg(args, 1);
     let sep: Vec<u8> = match sep.tag {
         TAG_NIL => Vec::new(),
-        TAG_STRING | TAG_INT | TAG_FLOAT => to_text(sep),
+        TAG_STRING | TAG_INT | TAG_FLOAT | TAG_BIGINT => to_text(sep),
         _ => return Err(format!("sep must be a string, got {}", sep.type_name())),
     };
     let (i, j) = range(args, 2, t.array.len())?;
@@ -129,7 +129,7 @@ pub(crate) fn concat(args: &[NykVal]) -> Res {
         }
         let item = t.array[idx - 1];
         match item.tag {
-            TAG_STRING | TAG_INT | TAG_FLOAT => out.extend_from_slice(&to_text(item)),
+            TAG_STRING | TAG_INT | TAG_FLOAT | TAG_BIGINT => out.extend_from_slice(&to_text(item)),
             _ => {
                 return Err(format!(
                     "invalid value (a {}) at index {} in table for 'concat'",
@@ -296,7 +296,9 @@ fn merge_sort(
 
 fn default_before(a: NykVal, b: NykVal) -> Result<bool, String> {
     match (a.tag, b.tag) {
-        (TAG_INT | TAG_FLOAT, TAG_INT | TAG_FLOAT) => Ok(mathlib::num_lt(a, b)),
+        (TAG_INT | TAG_FLOAT | TAG_BIGINT, TAG_INT | TAG_FLOAT | TAG_BIGINT) => {
+            Ok(mathlib::num_lt(a, b))
+        }
         (TAG_STRING, TAG_STRING) => Ok(bytes_of(a) < bytes_of(b)),
         _ => Err(format!(
             "cannot compare {} with {}",

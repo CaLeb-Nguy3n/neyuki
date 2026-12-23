@@ -5,7 +5,8 @@ use std::collections::HashMap;
 
 use crate::args::{array, bytes_of, str_arg, table_of};
 use crate::{
-    NykVal, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE, Table, tablelib,
+    NykVal, TAG_BIGINT, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE, Table,
+    tablelib,
 };
 
 type Res = Result<Vec<NykVal>, String>;
@@ -1098,6 +1099,9 @@ impl Encoder {
                 .out
                 .push_str(if value.raw != 0 { "true" } else { "false" }),
             TAG_INT => self.out.push_str(&value.raw.to_string()),
+            TAG_BIGINT => {
+                return Err("integer is out of TOML's 64-bit range".to_string());
+            }
             TAG_FLOAT => self
                 .out
                 .push_str(&format_float(f64::from_bits(value.raw as u64))),

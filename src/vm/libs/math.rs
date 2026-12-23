@@ -37,7 +37,7 @@ fn float_to_integer(value: f64) -> Result<Value, String> {
 /// Integers pass through rounding unchanged; floats are rounded by `f`.
 fn round_with(args: &[Value], name: &str, f: fn(f64) -> f64) -> Result<Vec<Value>, String> {
     match args.first() {
-        Some(v) if v.is_int() => Ok(vec![v.clone()]),
+        Some(v) if v.is_int() || v.is_bigint() => Ok(vec![v.clone()]),
         _ => Ok(vec![float_to_integer(f(num(args, 0, name)?))?]),
     }
 }
@@ -256,21 +256,21 @@ fn math_ldexp(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
 
 fn math_isfinite(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     Ok(vec![Value::bool(match args.first() {
-        Some(v) if v.is_int() => true,
+        Some(v) if v.is_int() || v.is_bigint() => true,
         _ => num(args, 0, "n")?.is_finite(),
     })])
 }
 
 fn math_isinf(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     Ok(vec![Value::bool(match args.first() {
-        Some(v) if v.is_int() => false,
+        Some(v) if v.is_int() || v.is_bigint() => false,
         _ => num(args, 0, "n")?.is_infinite(),
     })])
 }
 
 fn math_isnan(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     Ok(vec![Value::bool(match args.first() {
-        Some(v) if v.is_int() => false,
+        Some(v) if v.is_int() || v.is_bigint() => false,
         _ => num(args, 0, "n")?.is_nan(),
     })])
 }

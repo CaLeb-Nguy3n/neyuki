@@ -5,7 +5,7 @@
 
 use crate::args::{arg, set_field, str_arg, table_of};
 use crate::strlib::{pos_relat_end, pos_relat_start};
-use crate::{NykVal, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_TABLE, Table, stdlib};
+use crate::{NykVal, TAG_BIGINT, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_TABLE, Table, stdlib};
 
 type Res = Result<Vec<NykVal>, String>;
 
@@ -37,6 +37,7 @@ fn int_arg(args: &[NykVal], index: usize, name: &str) -> Result<i64, String> {
                 Err(format!("{} is out of range", name))
             }
         }
+        TAG_BIGINT => Err(format!("{} is out of range", name)),
         TAG_NIL => Err(format!("{} must be provided", name)),
         _ => Err(format!(
             "{} must be an integer, got {}",

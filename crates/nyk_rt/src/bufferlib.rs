@@ -12,7 +12,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 
 use crate::args::{arg, bool_arg, number_arg, str_arg, text};
-use crate::{NykVal, TAG_BUFFER, TAG_FLOAT, TAG_INT, TAG_NIL};
+use crate::{NykVal, TAG_BIGINT, TAG_BUFFER, TAG_FLOAT, TAG_INT, TAG_NIL, bigint};
 
 type Res = Result<Vec<NykVal>, String>;
 
@@ -60,7 +60,7 @@ fn size_arg(args: &[NykVal], index: usize, name: &str) -> Result<usize, String> 
                 Err(format!("{} must be a non-negative integer", name))
             }
         }
-        TAG_INT => Err(format!("{} must be a non-negative integer", name)),
+        TAG_INT | TAG_BIGINT => Err(format!("{} must be a non-negative integer", name)),
         TAG_NIL => Err(format!("{} must be provided", name)),
         _ => Err(format!(
             "{} must be a number, got {}",
@@ -88,6 +88,7 @@ fn bits_arg(args: &[NykVal], index: usize, name: &str) -> Result<u64, String> {
     let val = arg(args, index);
     match val.tag {
         TAG_INT => Ok(val.raw as u64),
+        TAG_BIGINT => Ok(bigint::of(val).map_or(0, bigint::low_word)),
         TAG_FLOAT => {
             let f = f64::from_bits(val.raw as u64);
             if f.fract() == 0.0 && f.is_finite() {
