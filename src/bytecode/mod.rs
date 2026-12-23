@@ -12,7 +12,7 @@ pub mod verify;
 pub use decompile::decompile;
 pub use deserialize::deserialize;
 pub use disasm::disassemble_proto;
-pub use exec::{AlignedExec, ExecInst, ExecProgram, GlobalCacheSlot, ImportSlot, TableCacheSlot};
+pub use exec::{AlignedExec, ExecInst, ExecProgram, GlobalCacheSlot, ImportSlot};
 pub use format::{
     BYTECODE_VERSION, BytecodeHeader, MAGIC, MIN_SUPPORTED_BYTECODE_VERSION, is_supported_version,
 };

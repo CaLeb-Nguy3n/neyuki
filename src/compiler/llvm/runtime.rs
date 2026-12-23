@@ -46,7 +46,9 @@
 //!   their number is not known at compile time);
 //! - `__nyk_call_dyn(tag, raw, argc, argv)` follows the same convention for
 //!   anything that is not a generated function: it returns the number of
-//!   results, which are in the return area.
+//!   results, which are in the return area. `__nyk_call_owned` is the same
+//!   for a call whose only argument is a table written in the call, so that
+//!   the callee may keep it.
 //!
 //! A function that returns without values (a bare `return`, or the end of the
 //! function) returns one nil, as the VM's bytecode does.
@@ -105,7 +107,7 @@ const ERROR_MESSAGES: &[(&str, &str)] = &[
 /// Raise the number, here and in `crates/nyk_rt/src/lib.rs`, with every change
 /// that makes the two sides incompatible: a runtime function added, removed
 /// or changed, but also another value, closure or return area layout.
-pub const ABI_SYMBOL: &str = "__nyk_abi_1";
+pub const ABI_SYMBOL: &str = "__nyk_abi_2";
 
 /// The runtime functions, as an external runtime must provide them (see the
 /// ABI notes above). [`BUILTIN_RUNTIME`] defines the same signatures.
@@ -127,6 +129,7 @@ declare void @__nyk_len(ptr, i8 zeroext, i64)
 declare void @__nyk_closure(ptr, ptr, i32, ptr)
 declare ptr @__nyk_ret_buf(i32)
 declare i32 @__nyk_call_dyn(i8 zeroext, i64, i32, ptr)
+declare i32 @__nyk_call_owned(i8 zeroext, i64, i32, ptr)
 declare i32 @__nyk_tfor_step(ptr, ptr, ptr, i32)
 declare void @__nyk_module(ptr, ptr)
 declare void @__nyk_module_path(ptr, i32, ptr)
@@ -139,7 +142,7 @@ declare void @__nyk_arith_mm(ptr, i32, i8 zeroext, i64, i8 zeroext, i64)
 declare i32 @__nyk_compare_mm(i32, i8 zeroext, i64, i8 zeroext, i64)
 declare void @__nyk_finish()
 declare void @__nyk_gc_init(ptr)
-declare void @__nyk_abi_1()
+declare void @__nyk_abi_2()
 
 "#;
 
@@ -329,6 +332,10 @@ define internal i32 @__nyk_call_dyn(i8 zeroext %tag, i64 %raw, i32 %argc, ptr %a
   ret i32 0
 }
 
+define internal i32 @__nyk_call_owned(i8 zeroext %tag, i64 %raw, i32 %argc, ptr %argv) {
+  ret i32 0
+}
+
 ; One step of a generic `for` whose iterator is not a generated function:
 ; no tables or builtins here, so the loop ends at once.
 define internal i32 @__nyk_tfor_step(ptr %base, ptr %state, ptr %ctrl, i32 %retc) {
@@ -403,7 +410,7 @@ define internal void @__nyk_finish() {
   ret void
 }
 
-define internal void @__nyk_abi_1() {
+define internal void @__nyk_abi_2() {
   ret void
 }
 

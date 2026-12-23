@@ -3,9 +3,11 @@
 use crate::bytecode::instruction::Instruction;
 use crate::bytecode::instruction::MULTRET;
 use crate::bytecode::proto::{Constant, Proto};
-use crate::compiler::ir::block::{IrFunction, IrModule};
+use crate::compiler::ir::block::{ControlFlowGraph, IrFunction, IrModule};
 use crate::compiler::ir::cfg_builder::build_cfg;
 use crate::compiler::ir::inst::{IrInst, SpreadSink, SpreadSource};
+use crate::compiler::ir::liveness::LivenessInfo;
+use crate::compiler::ir::opt::captured_vars;
 use crate::compiler::ir::regalloc::allocate_registers;
 use crate::compiler::ir::types::{IrBinaryOp, IrConstant, IrLabel, IrUnaryOp, IrVar};
 use crate::vm::hash::{FxHashMap, FxHashSet, new_map, new_set, with_capacity};
@@ -99,6 +101,7 @@ fn emit_spread_source(
     source: &SpreadSource,
     at: u8,
     want: u8,
+    release: bool,
     regs: &mut RegAlloc,
     proto: &mut Proto,
 ) {
@@ -123,11 +126,21 @@ fn emit_spread_source(
                         },
                         1,
                     );
+                    if release {
+                        proto.emit(Instruction::LoadNil { dst: ra }, 1);
+                    }
                 }
             }
             let argc = match trailing {
                 Some(inner) => {
-                    emit_spread_source(inner, at + 1 + args.len() as u8, MULTRET, regs, proto);
+                    emit_spread_source(
+                        inner,
+                        at + 1 + args.len() as u8,
+                        MULTRET,
+                        false,
+                        regs,
+                        proto,
+                    );
                     MULTRET
                 }
                 None => args.len() as u8,
@@ -346,6 +359,84 @@ fn ir_const_to_bytecode(proto: &mut Proto, val: &IrConstant) -> u16 {
         IrConstant::Float(f) => proto.add_constant(Constant::Float(*f)),
         IrConstant::String(s) => proto.add_constant(Constant::String(s.clone())),
     }
+}
+
+/// The only argument of a call, spread or not.
+fn sole_argument(inst: &IrInst) -> Option<IrVar> {
+    let args = match inst {
+        IrInst::Call { args, .. } => args,
+        IrInst::Spread {
+            source:
+                SpreadSource::Call {
+                    args,
+                    trailing: None,
+                    ..
+                },
+            ..
+        } => args,
+        _ => return None,
+    };
+    match args.as_slice() {
+        [var] => Some(*var),
+        _ => None,
+    }
+}
+
+/// The calls whose only argument is a table that nothing uses afterwards, by
+/// their index: where the table is made and the variable that holds it.
+fn handed_over_tables(
+    insts: &[IrInst],
+    cfg: &ControlFlowGraph,
+    def_count: &[u32],
+) -> FxHashMap<usize, (usize, IrVar)> {
+    let mut made: FxHashMap<IrVar, usize> = new_map();
+    let mut calls = Vec::new();
+    for (index, inst) in insts.iter().enumerate() {
+        if let IrInst::NewTable { dst, .. } = inst
+            && def_count[dst.0 as usize] == 1
+        {
+            made.insert(*dst, index);
+        }
+        if let Some(var) = sole_argument(inst) {
+            calls.push((index, var));
+        }
+    }
+    let mut found = new_map();
+    if !calls.iter().any(|(_, var)| made.contains_key(var)) {
+        return found;
+    }
+    // A closure that captured the table still reads its register.
+    let captured = captured_vars(cfg);
+    let liveness = LivenessInfo::compute(cfg);
+    // The blocks hold the same instructions in the same order.
+    let mut calls = calls.into_iter();
+    for block in &cfg.blocks {
+        let mut last_use: FxHashMap<IrVar, usize> = new_map();
+        for (at, inst) in block.instructions.iter().enumerate() {
+            inst.for_each_use(|var| {
+                if made.contains_key(&var) {
+                    last_use.insert(var, at);
+                }
+            });
+        }
+        let live = liveness.blocks.get(&block.label);
+        for (at, inst) in block.instructions.iter().enumerate() {
+            let Some(var) = sole_argument(inst) else {
+                continue;
+            };
+            let Some((index, _)) = calls.next().filter(|(_, v)| *v == var) else {
+                return new_map();
+            };
+            if let Some(&def) = made.get(&var)
+                && last_use.get(&var) == Some(&at)
+                && live.is_some_and(|live| !live.live_out.contains(&var))
+                && !captured.contains(&var)
+            {
+                found.insert(index, (def, var));
+            }
+        }
+    }
+    found
 }
 
 /// Whether `op` has a constant-operand form (`AddK`..`GeK`, `IDivK`, `ModK`).
@@ -654,7 +745,14 @@ fn ir_function_to_proto(func: &IrFunction, depth: usize) -> Result<Proto, String
     // one, control may re-enter from a loop back-edge after the call has
     // already clobbered the slot, as happens when the definition was hoisted
     // out of the loop.
+    //
+    // A table made for a call that has no other argument is handed over: the
+    // call gets the only reference to it, which lets a struct make it the
+    // instance (see `src/vm/structs.rs`). It is built in its window slot when
+    // it can be, and otherwise its register is cleared once it was moved.
+    let mut releases: FxHashSet<usize> = new_set();
     if let Some(cw) = call_window {
+        let handed_over = handed_over_tables(&func.instructions, cfg, &def_count);
         let mut last_window_use: Option<usize> = None;
         for (index, inst) in func.instructions.iter().enumerate() {
             match inst {
@@ -676,6 +774,15 @@ fn ir_function_to_proto(func: &IrFunction, depth: usize) -> Result<Proto, String
                         }
                         if let Some(slot) = slot_of(var) {
                             regs.bind(var, cw.saturating_add(slot), &mut proto);
+                        }
+                    }
+                    if let Some(&(def, var)) = handed_over.get(&index)
+                        && !pinned_vars.contains(&var)
+                    {
+                        if (floor..index).contains(&def) {
+                            regs.bind(var, cw.saturating_add(1), &mut proto);
+                        } else {
+                            releases.insert(index);
                         }
                     }
                     last_window_use = Some(index);
@@ -708,6 +815,11 @@ fn ir_function_to_proto(func: &IrFunction, depth: usize) -> Result<Proto, String
                                 regs.bind(var, cw.saturating_add(slot), &mut proto);
                             }
                         }
+                    }
+                    if let Some((_, var)) = handed_over.get(&index)
+                        && !pinned_vars.contains(var)
+                    {
+                        releases.insert(index);
                     }
                     last_window_use = Some(index);
                 }
@@ -1294,7 +1406,14 @@ fn ir_function_to_proto(func: &IrFunction, depth: usize) -> Result<Proto, String
                     SpreadSink::Values { dsts } => (cw, dsts.len() as u8),
                 };
 
-                emit_spread_source(source, produce_at, want, &mut regs, &mut proto);
+                emit_spread_source(
+                    source,
+                    produce_at,
+                    want,
+                    releases.contains(&index),
+                    &mut regs,
+                    &mut proto,
+                );
 
                 match sink {
                     SpreadSink::Call {
@@ -1459,6 +1578,9 @@ fn ir_function_to_proto(func: &IrFunction, depth: usize) -> Result<Proto, String
                             },
                             1,
                         );
+                        if releases.contains(&index) {
+                            proto.emit(Instruction::LoadNil { dst: ra }, 1);
+                        }
                     }
                 }
                 proto.emit(

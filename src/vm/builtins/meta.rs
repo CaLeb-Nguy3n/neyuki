@@ -33,7 +33,7 @@ pub fn builtin_setmetatable(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, S
     match mt_val.view() {
         ValueView::Nil => {
             t_rc.borrow_mut().metatable = None;
-            vm.gc.unpin_table(&t_rc);
+            vm.gc.unpin_table(t.as_ptr());
             Ok(vec![tbl_val.clone()])
         }
         ValueView::Table(mt) => {
@@ -41,7 +41,7 @@ pub fn builtin_setmetatable(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, S
             if pinned_now {
                 vm.gc.pin_table(&t_rc);
             } else {
-                vm.gc.unpin_table(&t_rc);
+                vm.gc.unpin_table(t.as_ptr());
             }
             vm.gc.write_barrier(tbl_val, mt_val);
             Ok(vec![tbl_val.clone()])

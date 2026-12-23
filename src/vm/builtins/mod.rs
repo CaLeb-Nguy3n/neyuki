@@ -1,5 +1,7 @@
 //! Registers the global functions.
 
+#[cfg(neyuki_threaded)]
+pub mod fast;
 pub mod gc;
 pub mod global;
 pub mod iter;

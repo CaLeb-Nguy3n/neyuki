@@ -11,6 +11,7 @@ pub mod machine;
 pub mod metamethod;
 pub mod ops;
 pub mod permissions;
+pub mod structs;
 pub mod table;
 #[cfg(neyuki_threaded)]
 mod threaded;

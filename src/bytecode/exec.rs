@@ -24,30 +24,6 @@ impl Default for GlobalCacheSlot {
     }
 }
 
-/// Inline cache entry for `GetTableK` / `SetTableK` at a specific site:
-/// caches the table pointer, `FieldMap::shape_version`, and direct entry slot
-/// index so repeated reads/writes skip hashing and probing.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct TableCacheSlot {
-    pub table_ptr: usize,
-    pub shape_version: u32,
-    pub slot_idx: u32,
-}
-
-impl Default for TableCacheSlot {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            table_ptr: 0,
-            shape_version: u32::MAX,
-            slot_idx: 0,
-        }
-    }
-}
-
-const _: () = assert!(std::mem::size_of::<TableCacheSlot>() == 16);
-
 /// One cached `module.field` resolution for a `GetImport` site.
 #[derive(Clone)]
 pub struct ImportSlot {
@@ -867,7 +843,11 @@ const _: () = assert!(std::mem::align_of::<AlignedExec>() == 8);
 /// Pre-lowered execution stream and inline cache arrays for a `Proto`.
 pub struct ExecProgram {
     pub ops: Box<[Cell<AlignedExec>]>,
-    pub table_caches: Box<[Cell<TableCacheSlot>]>,
+    /// Inline caches of `GetTableK` / `SetTableK`: the slot each one last
+    /// found its key in. Tables that got their fields in the same order have
+    /// them in the same slots, so this is right for all objects of a kind,
+    /// and it is only a guess: whoever uses it checks the slot's key.
+    pub table_caches: Box<[Cell<u32>]>,
     global_caches: UnsafeCell<Box<[GlobalCacheSlot]>>,
     import_caches: UnsafeCell<Box<[ImportSlot]>>,
 }
@@ -1178,8 +1158,7 @@ impl ExecProgram {
         }
         ops.push(Cell::new(AlignedExec(ExecInst::EndSentinel)));
 
-        let table_caches =
-            vec![Cell::new(TableCacheSlot::default()); table_sites as usize].into_boxed_slice();
+        let table_caches = vec![Cell::new(0); table_sites as usize].into_boxed_slice();
         let global_caches = UnsafeCell::new(
             vec![GlobalCacheSlot::default(); global_sites as usize].into_boxed_slice(),
         );
@@ -1195,15 +1174,16 @@ impl ExecProgram {
     }
 
     #[inline(always)]
-    pub fn table_cache_get(&self, site: u16) -> Option<TableCacheSlot> {
-        let slot = self.table_caches.get(site as usize)?.get();
-        (slot.table_ptr != 0).then_some(slot)
+    pub fn table_cache_get(&self, site: u16) -> usize {
+        self.table_caches
+            .get(site as usize)
+            .map_or(0, |slot| slot.get() as usize)
     }
 
     #[inline(always)]
-    pub fn table_cache_set(&self, site: u16, slot: TableCacheSlot) {
+    pub fn table_cache_set(&self, site: u16, slot: usize) {
         if let Some(cell) = self.table_caches.get(site as usize) {
-            cell.set(slot);
+            cell.set(slot as u32);
         }
     }
 

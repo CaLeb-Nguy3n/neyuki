@@ -363,7 +363,7 @@ fn debug_setmetatable(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String>
     if gc_handler {
         vm.gc.pin_table(&t_rc);
     } else {
-        vm.gc.unpin_table(&t_rc);
+        vm.gc.unpin_table(Rc::as_ptr(&t_rc));
     }
     if let Some(mt) = args.get(1) {
         vm.gc.write_barrier(&args[0], mt);

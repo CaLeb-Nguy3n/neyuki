@@ -308,13 +308,29 @@ local function type_admits_nil(ty: string): boolean
     return false
 end
 
+-- What a struct does about a field that is not given, as `FieldKind` in
+-- `src/parser/stmt.rs`.
+local REQUIRED, OPTIONAL, CONSTANT, COMPUTED = 0, 1, 2, 3
+
+-- Whether a default is the same value every time, other than `nil`.
+local function is_constant_default(value): boolean
+    if value.__variant == "Literal" then
+        return value.value.__variant != "Nil"
+    end
+    if value.__variant != "Unary" or value.op.__variant != "Neg" or value.expr.__variant != "Literal" then
+        return false
+    end
+    local number = value.expr.value.__variant
+    return number == "Int" or number == "Float"
+end
+
 -- The table a struct declaration stands for, from source text parsed like
 -- any other code: a call of a function that gets one thunk per default
 -- value. This is `lower_struct` in `src/parser/stmt.rs`, which says what
 -- the table holds.
 local function lower_struct(parser, name: string, fields: {any}, defaults: {any})
     local thunk_params, known, params, entries, by_name = {}, {}, {}, {}, {}
-    local checks, show, count = {}, {}, {}
+    local checks, show, count, described = {}, {}, {}, {}
     local next_default = 0
     for i, field in ipairs(fields) do
         local index = tostring(i - 1)
@@ -325,6 +341,18 @@ local function lower_struct(parser, name: string, fields: {any}, defaults: {any}
         table.insert(entries, "[" .. key .. "] = " .. arg)
         table.insert(by_name, "_t[" .. key .. "]")
         table.insert(count, "            if _t[" .. key .. "] ~= nil then\n                _n = _n + 1\n            end\n")
+        local kind, value = REQUIRED, "false"
+        if field.has_default then
+            value = "_d" .. tostring(next_default)
+            if is_constant_default(defaults[next_default + 1]) then
+                kind, value = CONSTANT, value .. "()"
+            else
+                kind = COMPUTED
+            end
+        elseif field.optional then
+            kind = OPTIONAL
+        end
+        table.insert(described, ", " .. key .. ", " .. tostring(kind) .. ", " .. value)
         if field.has_default then
             local thunk = "_d" .. tostring(next_default)
             next_default += 1
@@ -360,7 +388,7 @@ local function lower_struct(parser, name: string, fields: {any}, defaults: {any}
         .. "    end\n"
         .. "    local function _build(" .. table.concat(params, ", ") .. ")\n"
         .. table.concat(checks)
-        .. "        return setmetatable({ " .. table.concat(entries, ", ") .. " }, _S)\n"
+        .. "        return (setmetatable({ " .. table.concat(entries, ", ") .. " }, _S))\n"
         .. "    end\n"
         .. "    _S.new = _build\n"
         .. "    _S.is = function(_v)\n"
@@ -374,7 +402,7 @@ local function lower_struct(parser, name: string, fields: {any}, defaults: {any}
         .. "        end\n"
         .. "        return \"" .. name .. " { \" .. _p .. \" }\"\n"
         .. "    end\n"
-        .. "    setmetatable(_S, {\n"
+        .. "    local _M = {\n"
         .. "        __call = function(_c, _t)\n"
         .. "            if _t == nil then\n"
         .. "                _t = {}\n"
@@ -390,7 +418,9 @@ local function lower_struct(parser, name: string, fields: {any}, defaults: {any}
         .. "            end\n"
         .. "            return _build(" .. table.concat(by_name, ", ") .. ")\n"
         .. "        end,\n"
-        .. "    })\n"
+        .. "    }\n"
+        .. "    _M.__struct = { _S, _M.__call" .. table.concat(described) .. " }\n"
+        .. "    setmetatable(_S, _M)\n"
         .. "    return _S\n"
         .. "end\n"
     local stmts, err = parser:spawn(source):parse_program()
@@ -460,9 +490,7 @@ local function parse_struct(parser, exported: boolean, at: int)
     parser:expect_symbol_or_recover("}")
 
     local initializer = lower_struct(parser, name_tok.value, fields, defaults)
-    local id = NodeId.next()
-    parser.structs[id] = fields
-    return Stmt.Local(name_tok.value, true, false, nil, initializer, id)
+    return Stmt.Local(name_tok.value, true, false, nil, initializer, NodeId.next())
 end
 
 -- Statements --------------------------------------------------------------

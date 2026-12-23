@@ -49,7 +49,7 @@ pub fn builtin_assert(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String
 /// Interns static type names (`"nil"`, `"number"`, `"bigint"`, ...) once per
 /// thread so `type(v)` and `typeof(v)` return a refcount bump instead of
 /// allocating and hashing a fresh `String` on every call.
-fn static_type_str(name: &'static str) -> Value {
+pub(crate) fn static_type_str(name: &'static str) -> Value {
     thread_local! {
         static CACHE: RefCell<FxHashMap<&'static str, StrRef>> = RefCell::new(FxHashMap::default());
     }

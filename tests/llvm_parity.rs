@@ -4206,6 +4206,15 @@ bounded("cycles")
 }
 
 #[test]
+fn struct_construction_matches_the_vm() {
+    check_extern_case(
+        "struct_construction",
+        include_str!("struct_construction.nyk"),
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
 fn value_blocks_and_struct_literals_match_the_vm() {
     check_extern_case(
         "value_blocks",

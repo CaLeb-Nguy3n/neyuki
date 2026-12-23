@@ -2,7 +2,7 @@
 
 use crate::bytecode::exec::ExecProgram;
 use crate::bytecode::instruction::Instruction;
-use crate::vm::value::Value;
+use crate::vm::value::{StrRef, Value};
 use num_bigint::BigInt;
 use std::cell::{Cell, OnceCell};
 use std::fmt;
@@ -138,7 +138,7 @@ impl Proto {
                     Constant::Bool(b) => Value::bool(*b),
                     Constant::Int(i) => Value::from_bigint(i.clone()),
                     Constant::Float(f) => Value::float(*f),
-                    Constant::String(s) => Value::str(s),
+                    Constant::String(s) => Value::str_ref(StrRef::constant(s)),
                 })
                 .collect()
         })

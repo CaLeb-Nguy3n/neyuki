@@ -75,18 +75,23 @@ local function spread_slots(src): int
     return 1
 end
 
-local function emit_spread_source(src, at: int, want: int, regs, proto)
+-- `release` clears the register of an argument once it was moved (see
+-- `handed_over_tables`).
+local function emit_spread_source(src, at: int, want: int, release: boolean, regs, proto)
     if src.k == "Call" then
         local rc = regs:get(src.callee, proto)
         if rc != at then emit(proto, { op = "Move", dst = at, src = rc }) end
         for i, arg in ipairs(src.args) do
             local ra = regs:get(arg, proto)
             local target = (at + i) & 0xFF
-            if ra != target then emit(proto, { op = "Move", dst = target, src = ra }) end
+            if ra != target then
+                emit(proto, { op = "Move", dst = target, src = ra })
+                if release then emit(proto, { op = "LoadNil", dst = ra }) end
+            end
         end
         local argc
         if src.trailing != nil then
-            emit_spread_source(src.trailing, (at + 1 + #src.args) & 0xFF, MULTRET, regs, proto)
+            emit_spread_source(src.trailing, (at + 1 + #src.args) & 0xFF, MULTRET, false, regs, proto)
             argc = MULTRET
         else
             argc = #src.args
@@ -299,10 +304,66 @@ local function bind_window_slots(insts, floor: int, index: int, callee: int, arg
     end
 end
 
+-- The only argument of a call, spread or not, or nil.
+local function sole_argument(inst): int?
+    local args = nil
+    if inst.op == "Call" then
+        args = inst.args
+    elseif inst.op == "Spread" and inst.source.k == "Call" and inst.source.trailing == nil then
+        args = inst.source.args
+    end
+    if args == nil or #args != 1 then return nil end
+    return args[1]
+end
+
+-- The calls whose only argument is a table that nothing uses afterwards, by
+-- their index: `def`, where the table is made, and `var`, which holds it.
+local function handed_over_tables(insts, cfg, def_count)
+    local made, calls, any_made = {}, {}, false
+    for index, inst in ipairs(insts) do
+        if inst.op == "NewTable" and def_count[inst.dst] == 1 then made[inst.dst] = index end
+        local var = sole_argument(inst)
+        if var != nil then table.insert(calls, { index = index, var = var }) end
+    end
+    local found = {}
+    for _, call in ipairs(calls) do
+        if made[call.var] != nil then any_made = true end
+    end
+    if not any_made then return found end
+    -- A closure that captured the table still reads its register.
+    local captured = AnalysisM.captured_vars(cfg)
+    local liveness = AnalysisM.liveness(cfg)
+    -- The blocks hold the same instructions in the same order.
+    local n = 0
+    for _, block in ipairs(cfg.blocks) do
+        local live_out = liveness[block.label].live_out
+        local last_use = {}
+        for at, inst in ipairs(block.instructions) do
+            InstM.for_each_use(inst, function(var)
+                if made[var] != nil then last_use[var] = at end
+            end)
+        end
+        for at, inst in ipairs(block.instructions) do
+            local var = sole_argument(inst)
+            if var != nil then
+                n += 1
+                local call = calls[n]
+                if call == nil or call.var != var then return {} end
+                local def = made[var]
+                if def != nil and last_use[var] == at and not live_out[var] and not captured[var] then
+                    found[call.index] = { def = def, var = var }
+                end
+            end
+        end
+    end
+    return found
+end
+
 -- The state shared by the emitters below: `proto`, `regs`, `insts`, the
 -- call window `cw`, the constant tables and their predicates, the jump
 -- `patches` and `label_positions`, `capture_regs`, `skipped`, `line`,
--- `open_locals` and `import_sites`.
+-- `open_locals`, `import_sites` and `releases`, the calls that clear their
+-- argument's register.
 
 local function emit_binop(G, inst, next_idx: int?, next_inst)
     local proto, regs = G.proto, G.regs
@@ -349,7 +410,7 @@ local function emit_results(G, dsts: {int})
     end
 end
 
-local function emit_spread(G, inst)
+local function emit_spread(G, inst, index: int)
     local proto, regs, cw = G.proto, G.regs, G.cw
     local sink = inst.sink
     local produce_at, want
@@ -362,7 +423,7 @@ local function emit_spread(G, inst)
     else
         produce_at, want = cw, #sink.dsts
     end
-    emit_spread_source(inst.source, produce_at, want, regs, proto)
+    emit_spread_source(inst.source, produce_at, want, G.releases[index] == true, regs, proto)
     if sink.k == "Call" then
         local rc = regs:get(sink.callee, proto)
         emit(proto, { op = "Move", dst = cw, src = rc })
@@ -455,14 +516,17 @@ local function emit_table_op(G, inst)
     end
 end
 
-local function emit_call(G, inst)
+local function emit_call(G, inst, index: int)
     local proto, regs, cw = G.proto, G.regs, G.cw
     local rc = regs:get(inst.callee, proto)
     if rc != cw then emit(proto, { op = "Move", dst = cw, src = rc }) end
     for i, arg in ipairs(inst.args) do
         local ra = regs:get(arg, proto)
         local target = (cw + i) & 0xFF
-        if ra != target then emit(proto, { op = "Move", dst = target, src = ra }) end
+        if ra != target then
+            emit(proto, { op = "Move", dst = target, src = ra })
+            if G.releases[index] then emit(proto, { op = "LoadNil", dst = ra }) end
+        end
     end
     emit(proto, { op = "Call", callee = cw, argc = #inst.args & 0xFF, retc = inst.retc })
     emit_results(G, inst.dsts)
@@ -527,7 +591,7 @@ local function emit_jump(G, op: string, fields, label: int)
 end
 
 -- Emits the bytecode for one IR instruction; returns an error or nil.
-local function emit_inst(G, inst, next_idx: int?, next_inst): string?
+local function emit_inst(G, inst, index: int, next_idx: int?, next_inst): string?
     local proto, regs = G.proto, G.regs
     local op = inst.op
     if op == "Label" then
@@ -574,7 +638,7 @@ local function emit_inst(G, inst, next_idx: int?, next_inst): string?
     elseif op == "Closure" then
         emit_closure(G, inst)
     elseif op == "Spread" then
-        emit_spread(G, inst)
+        emit_spread(G, inst, index)
     elseif op == "Vararg" then
         local rd = regs:get(inst.dst, proto)
         emit(proto, { op = "Vararg", dst = rd, count = inst.count })
@@ -588,7 +652,7 @@ local function emit_inst(G, inst, next_idx: int?, next_inst): string?
             emit(proto, { op = "CloseUpval", reg = regs:get(v, proto) })
         end
     elseif op == "Call" then
-        emit_call(G, inst)
+        emit_call(G, inst, index)
     elseif op == "Return" then
         return emit_return(G, inst)
     elseif op == "Jump" then
@@ -635,7 +699,7 @@ local function emit_all(G): string?
                     skipped[next_idx] = true
                 end
             end
-            local err = emit_inst(G, inst, next_idx, next_inst)
+            local err = emit_inst(G, inst, index, next_idx, next_inst)
             if err != nil then return err end
             local line = G.line
             for slot = first_new + 1, #proto.lines do
@@ -818,7 +882,9 @@ local function function_to_proto(func, depth: int)
         return const_vals[v] != nil and (k_uses[v] ?? 0) == (use_count[v] ?? 0)
     end
 
+    local releases = {}
     if cw != nil then
+        local handed_over = handed_over_tables(insts, cfg, def_count)
         local last_window_use = nil
         for index, inst in ipairs(insts) do
             local op = inst.op
@@ -827,6 +893,14 @@ local function function_to_proto(func, depth: int)
             elseif op == "Call" then
                 local floor = (last_window_use ?? 0) + 1
                 bind_window_slots(insts, floor, index, inst.callee, inst.args, cw, regs, proto, single_use, pinned)
+                local handed = handed_over[index]
+                if handed != nil and not pinned[handed.var] then
+                    if handed.def >= floor and handed.def < index then
+                        regs:bind(handed.var, math.min(cw + 1, U8_MAX), proto)
+                    else
+                        releases[index] = true
+                    end
+                end
                 last_window_use = index
             elseif op == "Spread" then
                 local src, sink = inst.source, inst.sink
@@ -835,6 +909,8 @@ local function function_to_proto(func, depth: int)
                     local floor = (last_window_use ?? 0) + 1
                     bind_window_slots(insts, floor, index, src.callee, src.args, cw, regs, proto, single_use, pinned)
                 end
+                local handed = handed_over[index]
+                if handed != nil and not pinned[handed.var] then releases[index] = true end
                 last_window_use = index
             end
         end
@@ -888,6 +964,7 @@ local function function_to_proto(func, depth: int)
         label_positions = label_positions,
         patches = patches,
         import_sites = 0,
+        releases = releases,
         capture_regs = capture_regs,
     }
     local emit_err = emit_all(G)

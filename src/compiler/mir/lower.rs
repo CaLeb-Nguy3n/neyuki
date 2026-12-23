@@ -315,6 +315,23 @@ impl<'a> MirBuilder<'a> {
         args.last().is_some_and(Self::is_multi_value)
     }
 
+    /// The operands of a call's arguments. A table literal that is the only
+    /// argument is moved: the call has the one reference to it, which lets a
+    /// struct make it the instance.
+    fn lower_args(&mut self, args: &[ThirExpr]) -> Vec<Operand> {
+        let alone = args.len() == 1;
+        args.iter()
+            .map(|a| {
+                let place = Place::local(self.lower_expr(a, None));
+                if alone && matches!(a.kind, ThirExprKind::Table(_)) {
+                    Operand::Move(place)
+                } else {
+                    Operand::Copy(place)
+                }
+            })
+            .collect()
+    }
+
     fn lower_spread_source(&mut self, expr: &ThirExpr) -> MirSpreadSource {
         match &expr.kind {
             ThirExprKind::Call { callee, args } => {
@@ -325,10 +342,7 @@ impl<'a> MirBuilder<'a> {
                 } else {
                     &args[..]
                 };
-                let arg_ops = fixed
-                    .iter()
-                    .map(|a| Operand::Copy(Place::local(self.lower_expr(a, None))))
-                    .collect();
+                let arg_ops = self.lower_args(fixed);
                 let trailing =
                     spreads.then(|| Box::new(self.lower_spread_source(&args[args.len() - 1])));
                 MirSpreadSource::Call {
@@ -732,10 +746,7 @@ impl<'a> MirBuilder<'a> {
                         next_bb,
                     );
                 } else {
-                    let arg_ops = args
-                        .iter()
-                        .map(|a| Operand::Copy(Place::local(self.lower_expr(a, None))))
-                        .collect();
+                    let arg_ops = self.lower_args(args);
                     self.finish_and_switch(
                         TerminatorKind::Call {
                             dsts: vec![dst],
@@ -1516,10 +1527,7 @@ impl<'a> MirBuilder<'a> {
                 match &source.kind {
                     ThirExprKind::Call { callee, args } if ValueBlock::of(source).is_none() => {
                         let callee_local = self.lower_expr(callee, Some(base));
-                        let arg_ops: Vec<Operand> = args
-                            .iter()
-                            .map(|a| Operand::Copy(Place::local(self.lower_expr(a, None))))
-                            .collect();
+                        let arg_ops: Vec<Operand> = self.lower_args(args);
                         if callee_local != base {
                             self.emit_assign(
                                 base,

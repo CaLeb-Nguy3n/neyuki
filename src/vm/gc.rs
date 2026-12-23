@@ -456,8 +456,8 @@ impl GcTracker {
 
     /// Release a pin (metatable lost its callable `__gc`, or the table was
     /// settled). Back to plain refcounting + sweep rules afterwards.
-    pub fn unpin_table(&mut self, rc: &Rc<RefCell<VmTable>>) {
-        self.pinned.remove(&Rc::as_ptr(rc));
+    pub fn unpin_table(&mut self, table: *const RefCell<VmTable>) {
+        self.pinned.remove(&table);
     }
 
     pub fn register_table(&mut self, rc: &Rc<RefCell<VmTable>>) {

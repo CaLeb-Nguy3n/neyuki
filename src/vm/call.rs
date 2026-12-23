@@ -70,6 +70,29 @@ impl VM {
         }
     }
 
+    /// Readies the call of a table whose `__call` is a closure: the closure
+    /// takes the table's place at `callee` and the table becomes its first
+    /// argument, so the call runs as any other instead of in an interpreter
+    /// of its own. Returns where the arguments end now. Any other callee is
+    /// left alone.
+    #[inline]
+    pub(crate) fn splice_call_handler(&mut self, callee: usize, args_end: usize) -> usize {
+        let handler = match self.stack[callee].as_table() {
+            Some(t) => t.borrow().metamethod("__call"),
+            None => return args_end,
+        };
+        let Some(handler) = handler.filter(Value::is_closure) else {
+            return args_end;
+        };
+        // What lies past the arguments belongs to the callee's registers.
+        if args_end >= self.stack.len() {
+            self.stack.resize(args_end + 1, Value::NIL);
+        }
+        self.stack[args_end] = handler;
+        self.stack[callee..=args_end].rotate_right(1);
+        args_end + 1
+    }
+
     pub fn call_function(&mut self, func: Value, args: &[Value]) -> Result<Vec<Value>, String> {
         self.native_calls += 1;
         let res = self.call_function_inner(func, args);

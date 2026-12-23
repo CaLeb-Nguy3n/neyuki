@@ -264,7 +264,10 @@ impl<'a> FunctionEmitter<'a> {
     /// (tag 6) is called directly through its pointer, the `print` builtin
     /// (tag 7) prints, and anything else goes to `__nyk_call_dyn`, for the
     /// runtime to call natives, tables with `__call` and so on.
-    fn emit_call(&mut self, callee: &str, argv: &str, argc: &str) -> String {
+    ///
+    /// `args` are the call's fixed arguments. A single one that is moved is a
+    /// table only the call has, which `__nyk_call_owned` tells the runtime.
+    fn emit_call(&mut self, callee: &str, argv: &str, argc: &str, args: &[Operand]) -> String {
         let id = self.label_id();
         let lbl_direct = format!("call_dir_{}", id);
         let lbl_dyn = format!("call_dyn_{}", id);
@@ -325,10 +328,14 @@ impl<'a> FunctionEmitter<'a> {
         let _ = writeln!(self.out, "{}:", lbl_ext);
         let params = self.rt_params(&[RtArg::Val(callee)]);
         let dyn_n = self.tmp();
+        let runtime_call = match args {
+            [Operand::Move(_)] if argc == "1" => "__nyk_call_owned",
+            _ => "__nyk_call_dyn",
+        };
         let _ = writeln!(
             self.out,
-            "  {} = call i32 @__nyk_call_dyn({}, i32 {}, ptr {})",
-            dyn_n, params, argc, argv
+            "  {} = call i32 @{}({}, i32 {}, ptr {})",
+            dyn_n, runtime_call, params, argc, argv
         );
         let _ = writeln!(self.out, "  br label %{}", lbl_join);
 
@@ -377,7 +384,7 @@ impl<'a> FunctionEmitter<'a> {
             } => {
                 let (callee, argv, argc, saved_sp) =
                     self.eval_call_parts(callee, args, trailing.as_deref());
-                let count = self.emit_call(&callee, &argv, &argc);
+                let count = self.emit_call(&callee, &argv, &argc, args);
                 self.restore_stack(saved_sp);
                 Spread {
                     in_args: false,
@@ -1157,7 +1164,7 @@ impl<'a> FunctionEmitter<'a> {
                     ..
                 } => {
                     let (c_val, argv, argc, _) = self.eval_call_parts(callee, args, None);
-                    let n = self.emit_call(&c_val, &argv, &argc);
+                    let n = self.emit_call(&c_val, &argv, &argc, args);
                     let vals = self.read_results(&n, dsts.len());
                     self.store_call_results(dsts, &vals);
                     let _ = writeln!(self.out, "  br label %{}", Self::bb_name(*target));
@@ -1172,7 +1179,7 @@ impl<'a> FunctionEmitter<'a> {
                 } => {
                     let (c_val, argv, argc, saved_sp) =
                         self.eval_call_parts(callee, fixed_args, Some(trailing));
-                    let n = self.emit_call(&c_val, &argv, &argc);
+                    let n = self.emit_call(&c_val, &argv, &argc, fixed_args);
                     self.restore_stack(saved_sp);
                     let vals = self.read_results(&n, dsts.len());
                     self.store_call_results(dsts, &vals);

@@ -586,10 +586,6 @@ enum FieldStorage {
 #[derive(Clone, Debug)]
 pub struct FieldMap {
     inner: FieldStorage,
-    /// Bumped on every structural change (key added or removed, storage
-    /// promoted or cleared) so inline caches holding a slot index can tell when
-    /// it may have moved. Overwriting an existing value never bumps it.
-    shape_version: u64,
 }
 
 impl Default for FieldMap {
@@ -638,7 +634,17 @@ impl FieldMap {
     pub fn new() -> Self {
         Self {
             inner: FieldStorage::Small(Vec::new()),
-            shape_version: 0,
+        }
+    }
+
+    /// Makes room for `additional` more fields, exactly, while the map is
+    /// small.
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        if let FieldStorage::Small(entries) = &mut self.inner
+            && entries.len() + additional <= SMALL_FIELD_LIMIT
+        {
+            entries.reserve_exact(additional);
         }
     }
 
@@ -651,23 +657,10 @@ impl FieldMap {
         } else {
             FieldStorage::Hash(Box::new(HashFieldMap::with_capacity(cap)))
         };
-        Self {
-            inner,
-            shape_version: 0,
-        }
+        Self { inner }
     }
 
-    #[inline(always)]
-    pub fn shape_version(&self) -> u32 {
-        self.shape_version as u32
-    }
-
-    #[inline(always)]
-    fn bump_shape(&mut self) {
-        self.shape_version = self.shape_version.wrapping_add(1);
-    }
-
-    /// Storage slot holding `key`, valid while `shape_version` is unchanged.
+    /// Storage slot holding `key`, until a field is added or removed.
     #[inline]
     pub fn find_index_by_strref(&self, key: &StrRef) -> Option<usize> {
         match &self.inner {
@@ -719,10 +712,9 @@ impl FieldMap {
         }
     }
 
-    /// `get_slot`, but only if the slot still holds `key`. Inline caches key on
-    /// the table address and `shape_version`, and both can repeat (a freed
-    /// table's address is reused by a new table whose version also starts at 0),
-    /// so a cache hit must confirm the key before trusting the slot.
+    /// `get_slot`, but only if the slot still holds `key`. Inline caches
+    /// keep the slot a key was last found in, whatever table that was, so they
+    /// have to check that it is the key's slot in this one.
     #[inline(always)]
     pub fn get_slot_keyed(&self, idx: usize, key: &StrRef) -> Option<&Value> {
         let entry = match &self.inner {
@@ -993,12 +985,23 @@ impl FieldMap {
         }
     }
 
-    /// Single-probe insert-or-update returning the resulting slot index,
-    /// bumping `shape_version` only if the entry count grew.
+    /// Adds a key that is known not to be in the map and returns its slot.
+    #[inline]
+    pub fn insert_new(&mut self, key: StrRef, val: Value) -> usize {
+        match &mut self.inner {
+            FieldStorage::Small(entries) if entries.len() < SMALL_FIELD_LIMIT => {
+                let hash = key.0.hash;
+                entries.push(FieldEntry { hash, key, val });
+                entries.len() - 1
+            }
+            _ => self.insert_cached(key, val),
+        }
+    }
+
+    /// Single-probe insert-or-update returning the resulting slot index.
     #[inline]
     pub fn insert_cached(&mut self, key: StrRef, val: Value) -> usize {
-        let before = self.len();
-        let slot_idx = match &mut self.inner {
+        match &mut self.inner {
             FieldStorage::Small(entries) => {
                 let hash = key.0.hash;
                 if let Some(pos) = entries
@@ -1024,23 +1027,10 @@ impl FieldMap {
                 map.find_slot(hash, |e| entry_matches_strref(e, hash, &key))
                     .unwrap_or(0)
             }
-        };
-        if self.len() != before {
-            self.bump_shape();
         }
-        slot_idx
     }
 
     pub fn insert(&mut self, key: StrRef, val: Value) -> Option<Value> {
-        let before = self.len();
-        let old = self.insert_inner(key, val);
-        if self.len() != before {
-            self.bump_shape();
-        }
-        old
-    }
-
-    fn insert_inner(&mut self, key: StrRef, val: Value) -> Option<Value> {
         match &mut self.inner {
             FieldStorage::Small(entries) => {
                 let hash = key.0.hash;
@@ -1063,15 +1053,6 @@ impl FieldMap {
     /// Updates primitive values in place on hit and only clones `key` on miss.
     #[inline]
     pub fn set_by_strref(&mut self, key: &StrRef, val: &Value) {
-        let before = self.len();
-        self.set_by_strref_inner(key, val);
-        if self.len() != before {
-            self.bump_shape();
-        }
-    }
-
-    #[inline]
-    fn set_by_strref_inner(&mut self, key: &StrRef, val: &Value) {
         match &mut self.inner {
             FieldStorage::Small(entries) => {
                 let hash = key.0.hash;
@@ -1097,15 +1078,6 @@ impl FieldMap {
 
     #[inline]
     pub fn set_by_vmstr(&mut self, key: BorrowedStr<'_>, val: &Value) {
-        let before = self.len();
-        self.set_by_vmstr_inner(key, val);
-        if self.len() != before {
-            self.bump_shape();
-        }
-    }
-
-    #[inline]
-    fn set_by_vmstr_inner(&mut self, key: BorrowedStr<'_>, val: &Value) {
         let key_ptr = key.as_ptr();
         let vm_str = key.vm_str();
         match &mut self.inner {
@@ -1131,14 +1103,6 @@ impl FieldMap {
     }
 
     pub fn remove_by_vmstr(&mut self, key_ptr: *const VmString, key: &VmString) -> Option<Value> {
-        let old = self.remove_by_vmstr_inner(key_ptr, key);
-        if old.is_some() {
-            self.bump_shape();
-        }
-        old
-    }
-
-    fn remove_by_vmstr_inner(&mut self, key_ptr: *const VmString, key: &VmString) -> Option<Value> {
         match &mut self.inner {
             FieldStorage::Small(entries) => {
                 let pos = entries
@@ -1151,14 +1115,6 @@ impl FieldMap {
     }
 
     pub fn remove(&mut self, key: &str) -> Option<Value> {
-        let old = self.remove_inner(key);
-        if old.is_some() {
-            self.bump_shape();
-        }
-        old
-    }
-
-    fn remove_inner(&mut self, key: &str) -> Option<Value> {
         match &mut self.inner {
             FieldStorage::Small(entries) => {
                 if entries.is_empty() {
@@ -1175,14 +1131,6 @@ impl FieldMap {
     }
 
     pub fn remove_by_strref(&mut self, key: &StrRef) -> Option<Value> {
-        let old = self.remove_by_strref_inner(key);
-        if old.is_some() {
-            self.bump_shape();
-        }
-        old
-    }
-
-    fn remove_by_strref_inner(&mut self, key: &StrRef) -> Option<Value> {
         match &mut self.inner {
             FieldStorage::Small(entries) => {
                 let hash = key.0.hash;
@@ -1197,7 +1145,6 @@ impl FieldMap {
 
     #[inline]
     pub fn clear(&mut self) {
-        self.bump_shape();
         match &mut self.inner {
             FieldStorage::Small(entries) => entries.clear(),
             FieldStorage::Hash(_) => self.inner = FieldStorage::Small(Vec::new()),
@@ -1235,13 +1182,9 @@ impl FieldMap {
     where
         F: FnMut(&StrRef, &mut Value) -> bool,
     {
-        let before = self.len();
         match &mut self.inner {
             FieldStorage::Small(entries) => entries.retain_mut(|e| f(&e.key, &mut e.val)),
             FieldStorage::Hash(map) => map.retain(f),
-        }
-        if self.len() != before {
-            self.bump_shape();
         }
     }
 }
@@ -1251,10 +1194,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keyed_slot_access_rejects_a_different_key_at_the_same_shape() {
-        // Two tables with the same shape_version but different key layouts, as
-        // when a freed table's address is reused: a cached slot index from one
-        // must not read or write the other's field.
+    fn keyed_slot_access_rejects_a_different_key() {
+        // Two tables with the same keys in another order: a cached slot index
+        // from one must not read or write the other's field.
         let (a, b) = (StrRef::from("a"), StrRef::from("b"));
         let mut first = FieldMap::new();
         first.insert(a.clone(), Value::int(1));
@@ -1262,7 +1204,6 @@ mod tests {
         let mut second = FieldMap::new();
         second.insert(b.clone(), Value::int(20));
         second.insert(a.clone(), Value::int(10));
-        assert_eq!(first.shape_version(), second.shape_version());
         let idx = first.find_index_by_strref(&a).unwrap();
         assert_eq!(first.get_slot_keyed(idx, &a), Some(&Value::int(1)));
         assert!(second.get_slot_keyed(idx, &a).is_none());

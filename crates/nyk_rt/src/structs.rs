@@ -1,0 +1,110 @@
+//! Builds struct instances. `Name { ... }` and `Name(t)` call the struct, a
+//! table whose `__call` checks the fields and copies them into an instance.
+//! The parser also leaves a description of the fields in the metatable (see
+//! `lower_struct` in `src/parser/stmt.rs`), and with it the call is done here
+//! without running that function, as `src/vm/structs.rs` does on the VM.
+//!
+//! The function still has the last word: whatever is not a plain construction
+//! (a missing or unknown field, a replaced `__call`, fields behind a
+//! metatable, instances with a finalizer) is left to it.
+
+use crate::{NykVal, TAG_INT, TAG_NIL, TAG_TABLE, Table, args, call_value, first, gc};
+
+// `FieldKind` in `src/parser/stmt.rs`. A required field, 0, is for `__call`
+// to report.
+const OPTIONAL: i64 = 1;
+const CONSTANT: i64 = 2;
+const COMPUTED: i64 = 3;
+
+/// The table `val` is, or `None` when it is something else.
+///
+/// # Safety
+///
+/// No other reference to the table may be written through while the returned
+/// one is in use.
+unsafe fn table<'a>(val: NykVal) -> Option<&'a Table> {
+    // SAFETY: table values point to tables of this runtime, which are not
+    // freed while the program can reach them.
+    (val.tag == TAG_TABLE).then(|| unsafe { &*(val.raw as usize as *const Table) })
+}
+
+fn field(table: &Table, name: &'static std::ffi::CStr) -> NykVal {
+    table.get(NykVal::static_str(name))
+}
+
+fn is_same(a: NykVal, b: NykVal) -> bool {
+    a.tag == b.tag && a.raw == b.raw
+}
+
+/// The instance that calling `structure` with `given` makes, or `None` when
+/// that is not a plain construction of a struct. `owned` says that nothing
+/// else has `given`, so it can become the instance.
+pub(crate) fn construct(structure: NykVal, given: NykVal, owned: bool) -> Option<NykVal> {
+    // SAFETY: nothing is written before these references are last used.
+    let (target, fields, source) = unsafe {
+        let target = table(structure)?;
+        let meta = &*target.meta?;
+        let description = table(field(meta, c"__struct"))?;
+        let [of, call, fields @ ..] = description.array.as_slice() else {
+            return None;
+        };
+        if !is_same(*of, structure) || !is_same(*call, field(meta, c"__call")) {
+            return None;
+        }
+        (target, fields, table(given)?)
+    };
+    if field(target, c"__gc").tag != TAG_NIL
+        || source.meta.is_some()
+        || source.call.is_some()
+        || source.thread.is_some()
+        || !source.array.is_empty()
+    {
+        return None;
+    }
+    let mut found = 0;
+    let mut missing = Vec::new();
+    for &[name, kind, default] in fields.as_chunks::<3>().0 {
+        if source.get(name).tag != TAG_NIL {
+            found += 1;
+            continue;
+        }
+        match (kind.tag, kind.raw) {
+            (TAG_INT, OPTIONAL) => {}
+            (TAG_INT, CONSTANT) => missing.push((name, default, false)),
+            (TAG_INT, COMPUTED) => missing.push((name, default, true)),
+            _ => return None,
+        }
+    }
+    // The hash part never holds a nil value.
+    if source.hash.len() != found {
+        return None;
+    }
+
+    let instance = if owned && !source.frozen {
+        given
+    } else {
+        args::table_of(Table {
+            hash: source.hash.clone(),
+            ..Table::default()
+        })
+    };
+    // `instance` and, through the description, the defaults stay on the
+    // stack or in a table, where the collector finds them.
+    for (name, default, computed) in missing {
+        let value = if computed {
+            gc::with_roots(&[instance, structure], || first(call_value(default, &[])))
+        } else {
+            default
+        };
+        // SAFETY: the reference is gone before any other one is made.
+        let set = unsafe { &mut *(instance.raw as usize as *mut Table) }.set(name, value);
+        if let Err(msg) = set {
+            crate::fail(msg);
+        }
+    }
+    // SAFETY: as above.
+    unsafe {
+        (*(instance.raw as usize as *mut Table)).meta = Some(structure.raw as usize as *mut Table);
+    }
+    Some(instance)
+}

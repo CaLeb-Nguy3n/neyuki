@@ -1,0 +1,176 @@
+-- `S { ... }` and `S(t)` are done by the runtime itself when nothing about the
+-- call is unusual, and the table of a literal becomes the instance. All of it
+-- has to look like running the struct's `__call`.
+
+local function same(...) return ... end
+local function count(...) return select("#", ...) end
+local function fails(f, message)
+    local ok, err = try(f)
+    assert(not ok and tostring(err):find(message, 1, true), message .. ": " .. tostring(err))
+end
+
+local log = {}
+local function note(name, value)
+    log[#log + 1] = name
+    return value
+end
+local function logged()
+    local text = table.concat(log, ",")
+    log = {}
+    return text
+end
+
+struct P {
+    x: number,
+    y: number = 7,
+    z: number = -1,
+    note: string?,
+    tags: {string} = note("tags", {}),
+    id: number = note("id", #log),
+}
+-- As a module would hand it out
+local m = { P = P, nested = { P = P } }
+
+-- Literals ------------------------------------------------------------------
+
+for i, make in ipairs({
+    function() return m.P { x = 1 } end,
+    function() return m.nested.P { x = same(1) } end,
+    function() local v = m.P { x = 1 } return v end,
+    function() local Q = P return Q { x = if #log == 0 then 1 else 2 } end,
+    function() return (function(T) return T { x = 1 } end)(P) end,
+    function() local v, extra = P { x = 1 } assert(extra == nil) return v end,
+    function() return ({ P { x = 1 } })[1] end,
+}) do
+    local v = make()
+    assert(logged() == "tags,id", "defaults run once, in the order of the fields")
+    assert(getmetatable(v) == P and P.is(v), "an instance")
+    assert(v.x == 1 and v.y == 7 and v.z == -1 and v.note == nil and #v.tags == 0 and v.id == 1, tostring(v))
+    assert(table.length(v) == 5, "and nothing but the fields")
+    fails(function() v.other = 1 end, "struct P has no field 'other'")
+end
+assert(count(m.P { x = 1 }) == 1, "one value")
+assert(count(m.P { x = 1 }, m.P { x = 1 }) == 2)
+assert((m.P { x = 1 }).tags != (m.P { x = 1 }).tags, "a table default is new each time")
+log = {}
+local v = m.P { id = note("a", 5), x = note("b", 1), tags = note("c", nil), y = false }
+assert(logged() == "a,b,c,tags" and v.id == 5 and v.y == false, "nil takes the default, false does not")
+
+-- Mistakes ------------------------------------------------------------------
+
+fails(function() return m.P { y = 1 } end, "missing field 'x' of struct P")
+fails(function() return m.P { x = same(nil) } end, "missing field 'x' of struct P")
+fails(function() return m.P { x = 1, w = 2 } end, "unknown field 'w' for struct P")
+fails(function() return m.P { x = 1, 2 } end, "unknown field '1' for struct P")
+fails(function() return m.P { x = 1, [true] = 2 } end, "unknown field 'true' for struct P")
+fails(function() return m.P { w = 1 } end, "unknown field 'w' for struct P")
+fails(function() return m.P {} end, "missing field 'x' of struct P")
+assert(logged() == "", "no default runs before a mistake is found")
+fails(function() return m.P(5) end, "")
+
+struct Bad { a: number = note("a", 1), b: number = error("no default"), c: number = note("c", 1) }
+fails(function() return Bad {} end, "no default")
+assert(logged() == "a", "an error in a default ends the construction")
+struct Empty { v: any = note("v", nil) }
+assert((Empty {}).v == nil and logged() == "v", "a default may be nil")
+
+-- Tables built elsewhere ----------------------------------------------------
+
+local fields = { x = 3, id = 0, tags = {} }
+local w = P(fields)
+assert(w != fields and getmetatable(fields) == nil and fields.y == nil, "the table given is left as it is")
+assert(w.x == 3 and w.y == 7 and w.tags == fields.tags and P.is(w))
+fields.x = 4
+assert(w.x == 3 and (P(fields)).x == 4)
+fields = table.freeze({ x = 1, id = 0, tags = {} })
+w = P(fields)
+w.x = 9
+assert(fields.x == 1 and w.x == 9, "an instance made from a frozen table is not frozen")
+assert((P(setmetatable({ id = 0, tags = {} }, { __index = { x = 8 } }))).x == 8, "fields may come through __index")
+assert((P(P { x = 6, id = 0, tags = {} })).x == 6, "an instance can be copied")
+local function once() return { x = 1, id = 2, tags = {} } end
+assert((P(once())).id == 2)
+local kept
+local function keep(t) kept = t return t end
+w = P(keep({ x = 1, id = 2, tags = {} }))
+assert(kept != w and getmetatable(kept) == nil, "a table that is kept somewhere is copied")
+w = P { x = 1, id = 2, tags = keep({ x = 1 }) }
+assert(w.tags == kept)
+
+-- A table handed to a call is still there for everybody else ---------------
+
+local seen = {}
+local function See(t) seen[#seen + 1] = t return t end
+See { x = 1 }
+See { x = same(2) }
+assert(seen[1].x == 1 and seen[2].x == 2 and getmetatable(seen[1]) == nil)
+do
+    local t = { x = 1, id = 2, tags = {} }
+    local get = function() return t end
+    local made = P(t)
+    See(made)
+    assert(get() == t and get() != made and get().x == 1, "a captured table")
+end
+do
+    local t = { x = 1, id = 2, tags = {} }
+    local n = 0
+    local last
+    while n < 3 do
+        n += 1
+        local made = P(t)
+        assert(made != t and made != last and made.x == 1, "one table for many calls")
+        last = made
+    end
+end
+do
+    local t = { x = 1, id = 2, tags = {} }
+    for _ = 1, 3 do See(t) end
+    assert(seen[#seen] == t and seen[#seen - 2] == t)
+end
+do
+    local t = {}
+    t.me = t
+    See(t)
+    assert(seen[#seen].me == seen[#seen], "a table that holds itself")
+end
+
+-- What a program can change --------------------------------------------------
+
+struct R { x: number }
+local alias = R
+R.new = function() return "other" end
+assert((R { x = 1 }).x == 1, "new is not part of it")
+getmetatable(alias).__call = function(_, t) return t.x + 1, "two" end
+assert(R { x = 1 } == 2 and count(R { x = 1 }) == 2, "a replaced __call runs")
+assert(select(2, m.P == P, alias { x = 1 }) == 2)
+setmetatable(alias, { __call = function(_, t) return t.x + 2 end })
+assert(R { x = 1 } == 3, "and so does one of another metatable")
+setmetatable(alias, nil)
+fails(function() return alias { x = 1 } end, "attempted to call non-function")
+
+struct Shared { x: number }
+local other = setmetatable({}, getmetatable(Shared))
+assert(Shared.is(other { x = 1 }), "the metatable makes instances of its own struct")
+
+-- `__call` in general ---------------------------------------------------------
+
+local callable = setmetatable({ base = 10 }, {
+    __call = function(self, a, b, ...) return self.base + (a ?? 0) + (b ?? 0), select("#", ...) end,
+})
+local function tail(...) return callable(...) end
+assert(callable() == 10 and callable(1) == 11 and callable(1, 2) == 13)
+local sum, rest = callable(1, 2, 3, 4)
+assert(sum == 13 and rest == 2)
+sum, rest = tail(1, 2, 3, 4, 5)
+assert(sum == 13 and rest == 3, "a tail call")
+assert(count(callable(same(1, 2, 3))) == 2)
+local depth = 0
+local loop
+loop = setmetatable({}, { __call = function(self, n) if n == 0 then return "end" end return self(n - 1) end })
+assert(loop(100) == "end", "a callable that calls itself")
+local inner = setmetatable({}, { __call = function(_, first, n) return first, n end })
+local outer = setmetatable({}, { __call = inner })
+assert(outer(5) == outer and select(2, outer(5)) == 5, "a __call that is itself a callable table")
+fails(function() return setmetatable({}, { __call = function() error("inside") end })() end, "inside")
+
+print("[pass] struct construction")

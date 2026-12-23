@@ -43,15 +43,20 @@ pub(crate) fn entries(table: &VmTable) -> Vec<(Value, Value)> {
 
 /// Number of non-nil entries, including named keys (`#t` only counts the
 /// array part).
-fn table_length(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+pub(crate) fn table_length(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let t_handle = table_arg(args, 0, "t")?;
-    let t = t_handle.borrow();
+    let n = entry_count(&t_handle.borrow());
+    Ok(vec![Value::from_usize(n)])
+}
+
+/// How many entries `table` has.
+pub(crate) fn entry_count(t: &VmTable) -> usize {
     let mut n = t.array.iter().filter(|v| !v.is_nil()).count();
     n += t.fields.values().filter(|v| !v.is_nil()).count();
     if let Some(general) = &t.general {
         n += general.len();
     }
-    Ok(vec![Value::from_usize(n)])
+    n
 }
 
 /// `insert(t, v)` appends; `insert(t, pos, v)` shifts later elements up.

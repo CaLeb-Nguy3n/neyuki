@@ -1517,6 +1517,39 @@ fn parse_struct(parser: &mut Parser, exported: bool, at: usize) -> Result<Stmt, 
     })
 }
 
+/// What a struct does about a field that is not given. The numbers are known
+/// to the runtimes (`src/vm/structs.rs` and `crates/nyk_rt/src/structs.rs`).
+#[derive(Clone, Copy)]
+enum FieldKind {
+    /// It is an error.
+    Required = 0,
+    /// The field stays `nil`.
+    Optional = 1,
+    /// The field gets the value in the description.
+    Constant = 2,
+    /// The field gets what the function in the description returns.
+    Computed = 3,
+}
+
+/// Whether a default is the same value every time, other than `nil`.
+fn is_constant_default(value: &Expr) -> bool {
+    match value {
+        Expr::Literal { value, .. } => !matches!(value, Literal::Nil),
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+            ..
+        } => matches!(
+            expr.as_ref(),
+            Expr::Literal {
+                value: Literal::Int(_) | Literal::Float(_),
+                ..
+            }
+        ),
+        _ => false,
+    }
+}
+
 /// Builds the table a struct declaration stands for, from source text parsed
 /// like any other code, so both backends compile it as the plain Neyuki it
 /// is. The result is a call of a function that gets one thunk per default
@@ -1531,6 +1564,11 @@ fn parse_struct(parser: &mut Parser, exported: bool, at: usize) -> Result<Stmt, 
 ///   of the table through its own metatable's `__call`) takes them by name,
 ///   and both go through one function that fills in the defaults and
 ///   rejects a missing required field;
+/// - the metatable's `__struct` says all that `__call` does as data: `S`,
+///   `__call` itself, then a name, a [`FieldKind`] and its value for each
+///   field. The runtimes build an instance from it without running any of
+///   this code, and leave the call to `__call` when there is something to
+///   report or `__call` was replaced;
 /// - `S.is(v)` tells whether `v` is an instance, and `__tostring` prints
 ///   `Name { x = 1, y = 2 }`.
 fn lower_struct(name: &str, fields: &[StructField], defaults: Vec<Expr>) -> Result<Expr, String> {
@@ -1542,6 +1580,7 @@ fn lower_struct(name: &str, fields: &[StructField], defaults: Vec<Expr>) -> Resu
     let mut by_name = Vec::new();
     let mut show = String::new();
     let mut count = String::new();
+    let mut described = String::new();
     let mut next_default = 0;
     for (index, field) in fields.iter().enumerate() {
         let arg = format!("_a{index}");
@@ -1553,6 +1592,19 @@ fn lower_struct(name: &str, fields: &[StructField], defaults: Vec<Expr>) -> Resu
         count.push_str(&format!(
             "            if _t[{key}] ~= nil then\n                _n = _n + 1\n            end\n"
         ));
+        let (kind, value) = if field.has_default {
+            let thunk = format!("_d{next_default}");
+            if is_constant_default(&defaults[next_default]) {
+                (FieldKind::Constant, format!("{thunk}()"))
+            } else {
+                (FieldKind::Computed, thunk)
+            }
+        } else if field.optional {
+            (FieldKind::Optional, "false".to_string())
+        } else {
+            (FieldKind::Required, "false".to_string())
+        };
+        described.push_str(&format!(", {key}, {}, {value}", kind as u8));
         if field.has_default {
             let thunk = format!("_d{next_default}");
             next_default += 1;
@@ -1583,7 +1635,7 @@ fn lower_struct(name: &str, fields: &[StructField], defaults: Vec<Expr>) -> Resu
         rawset(_t, _k, _v)
     end
     local function _build({params})
-{checks}        return setmetatable({{ {entries} }}, _S)
+{checks}        return (setmetatable({{ {entries} }}, _S))
     end
     _S.new = _build
     _S.is = function(_v)
@@ -1596,7 +1648,7 @@ fn lower_struct(name: &str, fields: &[StructField], defaults: Vec<Expr>) -> Resu
         end
         return \"{name} {{ \" .. _p .. \" }}\"
     end
-    setmetatable(_S, {{
+    local _M = {{
         __call = function(_c, _t)
             if _t == nil then
                 _t = {{}}
@@ -1611,7 +1663,9 @@ fn lower_struct(name: &str, fields: &[StructField], defaults: Vec<Expr>) -> Resu
             end
             return _build({by_name})
         end,
-    }})
+    }}
+    _M.__struct = {{ _S, _M.__call{described} }}
+    setmetatable(_S, _M)
     return _S
 end
 ",

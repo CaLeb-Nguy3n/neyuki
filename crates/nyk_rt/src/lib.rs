@@ -94,6 +94,10 @@ mod csvlib;
 mod extlib;
 mod fslib;
 mod gc;
+// The hasher of the VM's tables.
+#[allow(dead_code)]
+#[path = "../../../src/vm/hash.rs"]
+mod hash;
 mod httplib;
 mod iolib;
 mod jsonlib;
@@ -103,6 +107,7 @@ mod oslib;
 mod single_instance;
 mod stdlib;
 mod strlib;
+mod structs;
 mod tablelib;
 mod tasklib;
 mod tomllib;
@@ -114,7 +119,7 @@ mod yamllib;
 /// when they differ. Raise it together with `ABI_SYMBOL` in
 /// `src/compiler/llvm/runtime.rs`, where the rules for that are.
 #[unsafe(no_mangle)]
-pub extern "C-unwind" fn __nyk_abi_1() {}
+pub extern "C-unwind" fn __nyk_abi_2() {}
 
 pub const TAG_NIL: u8 = 0;
 pub const TAG_BOOL: u8 = 1;
@@ -786,7 +791,7 @@ fn normalize_key(key: NykVal) -> Result<NykVal, &'static str> {
 struct Table {
     array: Vec<NykVal>,
     /// `(key as the script gave it, value)`, never holding a nil value.
-    hash: HashMap<Key, (NykVal, NykVal)>,
+    hash: hash::FxHashMap<Key, (NykVal, NykVal)>,
     /// The array's length before trailing nils were last trimmed off, so
     /// `next` can tell a key removed from the end of the array from a
     /// removed hash key. Zero when nothing was trimmed.
@@ -1059,7 +1064,7 @@ pub unsafe extern "C-unwind" fn __nyk_table_new(out: *mut NykVal, array_cap: u32
     gc::safepoint();
     let table = args::table_of(Table {
         array: Vec::with_capacity(array_cap as usize),
-        hash: HashMap::with_capacity(fields_cap as usize),
+        hash: hash::with_capacity(fields_cap as usize),
         ..Table::default()
     });
     // SAFETY: guaranteed by the caller.
@@ -1309,7 +1314,7 @@ fn native_setmetatable(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     // SAFETY: table values point to tables of this runtime.
     unsafe { (*(tbl.raw as usize as *mut Table)).meta = meta };
     gc::watch_finalizer(tbl.raw as usize as *mut Table);
-    Cow::Owned(vec![tbl])
+    Cow::Borrowed(&args[..1])
 }
 
 /// `getmetatable(v)`: the metatable of a table, or its `__metatable` field
@@ -2224,6 +2229,29 @@ pub unsafe extern "C-unwind" fn __nyk_call_dyn(
     argc: u32,
     argv: *const NykVal,
 ) -> u32 {
+    // SAFETY: guaranteed by the caller.
+    unsafe { call_dyn(tag, raw, argc, argv, false) }
+}
+
+/// [`__nyk_call_dyn`] for a call whose only argument is a table that nothing
+/// but the call has: the program wrote it as `f { ... }`.
+///
+/// # Safety
+///
+/// `argv` must point to `argc` values, or `argc` must be 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn __nyk_call_owned(
+    tag: u8,
+    raw: i64,
+    argc: u32,
+    argv: *const NykVal,
+) -> u32 {
+    // SAFETY: guaranteed by the caller.
+    unsafe { call_dyn(tag, raw, argc, argv, true) }
+}
+
+#[inline(always)]
+unsafe fn call_dyn(tag: u8, raw: i64, argc: u32, argv: *const NykVal, owned: bool) -> u32 {
     let callee = NykVal::new(tag, raw);
     // SAFETY: guaranteed by the caller.
     let call_args = unsafe { args(argc, argv) };
@@ -2256,6 +2284,11 @@ pub unsafe extern "C-unwind" fn __nyk_call_dyn(
                 with_self.push(callee);
                 with_self.extend_from_slice(call_args);
                 return gc::with_roots(&with_self, || set_results(&call_native(entry, &with_self)));
+            }
+            if let &[given] = call_args
+                && let Some(instance) = structs::construct(callee, given, owned)
+            {
+                return set_results(&[instance]);
             }
             return call_table(callee, call_args);
         }

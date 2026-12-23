@@ -17,7 +17,7 @@ use std::rc::Rc;
 
 use num_integer::Integer as _;
 
-use crate::bytecode::exec::{AlignedExec, ExecInst, ExecProgram, NUM_EXEC_OPS, TableCacheSlot};
+use crate::bytecode::exec::{AlignedExec, ExecInst, ExecProgram, NUM_EXEC_OPS};
 use crate::bytecode::instruction::MULTRET;
 use crate::vm::frame::CallFrame;
 use crate::vm::machine::{HookEvent, RUNNING_FRAME, VM};
@@ -1079,15 +1079,10 @@ fn op_get_table_k(
         if let (Some(t), Some(s)) = (tbl_val.as_table(), k.as_str_ref())
             && let Ok(tbl) = t.try_borrow()
         {
-            let ptr = t.as_ptr() as usize;
-            let shape = tbl.fields.shape_version();
             let exec = &*vm.cur_exec;
-            if let Some(ic) = exec.table_cache_get(site)
-                && ic.table_ptr == ptr
-                && ic.shape_version == shape
-                && let Some(v) =
-                    tbl.fields
-                        .get_slot_keyed_vmstr(ic.slot_idx as usize, s.as_ptr(), s.vm_str())
+            if let Some(v) =
+                tbl.fields
+                    .get_slot_keyed_vmstr(exec.table_cache_get(site), s.as_ptr(), s.vm_str())
             {
                 let v_bits = v.bits();
                 if v_bits < TAG_RC_START && (v_bits != Value::NIL.bits() || tbl.metatable.is_none())
@@ -1143,24 +1138,23 @@ fn cold_get_table_k(
             let tbl_val = &*regs.add(table as usize);
             let k = &*consts.add(key_k as usize);
             if let (Some(t), Some(s)) = (tbl_val.as_table(), k.as_str_ref()) {
-                let ptr = t.as_ptr() as usize;
                 let tbl = t.borrow();
-                let shape = tbl.fields.shape_version();
                 let exec = &*vm.cur_exec;
-                if let Some(slot_idx) = tbl.fields.find_index_by_vmstr(s.as_ptr(), s.vm_str())
+                let cached = exec.table_cache_get(site);
+                let found = match tbl
+                    .fields
+                    .get_slot_keyed_vmstr(cached, s.as_ptr(), s.vm_str())
+                {
+                    Some(_) => Some(cached),
+                    None => tbl.fields.find_index_by_vmstr(s.as_ptr(), s.vm_str()),
+                };
+                if let Some(slot_idx) = found
                     && let Some(v) = tbl.fields.get_slot(slot_idx)
                     && (!v.is_nil() || tbl.metatable.is_none())
                 {
                     let val = v.clone();
                     drop(tbl);
-                    exec.table_cache_set(
-                        site,
-                        TableCacheSlot {
-                            table_ptr: ptr,
-                            shape_version: shape,
-                            slot_idx: slot_idx as u32,
-                        },
-                    );
+                    exec.table_cache_set(site, slot_idx);
                     set_slot_val(regs.add(dst as usize), val);
                     dispatch!(vm, regs, pc, consts, dtbl);
                 } else if tbl.metatable.is_none() {
@@ -1341,47 +1335,26 @@ unsafe fn try_set_table_k_fast(
         if let (Some(t), Some(s)) = (tbl_val.as_table(), k.as_str_ref())
             && !v.is_nil()
         {
-            let ptr = t.as_ptr() as usize;
             let mut tbl = t.borrow_mut();
             if !tbl.frozen {
-                let shape = tbl.fields.shape_version();
                 let exec = &*vm.cur_exec;
-                if let Some(ic) = exec.table_cache_get(site)
-                    && ic.table_ptr == ptr
-                    && ic.shape_version == shape
-                    && let Some(slot_v) = tbl.fields.get_slot_keyed_mut_vmstr(
-                        ic.slot_idx as usize,
-                        s.as_ptr(),
-                        s.vm_str(),
-                    )
-                {
+                if let Some(slot_v) = tbl.fields.get_slot_keyed_mut_vmstr(
+                    exec.table_cache_get(site),
+                    s.as_ptr(),
+                    s.vm_str(),
+                ) {
                     slot_v.assign_ref(v);
                     return true;
                 }
                 if let Some(slot_idx) = tbl.fields.find_index_by_vmstr(s.as_ptr(), s.vm_str()) {
                     tbl.fields.set_slot(slot_idx, v.clone());
                     drop(tbl);
-                    exec.table_cache_set(
-                        site,
-                        TableCacheSlot {
-                            table_ptr: ptr,
-                            shape_version: shape,
-                            slot_idx: slot_idx as u32,
-                        },
-                    );
+                    exec.table_cache_set(site, slot_idx);
                     return true;
                 } else if tbl.metatable.is_none() {
-                    let slot_idx = tbl.fields.insert_cached(s.to_str_ref(), v.clone());
-                    let new_shape = tbl.fields.shape_version();
+                    let slot_idx = tbl.fields.insert_new(s.to_str_ref(), v.clone());
                     drop(tbl);
-                    exec.table_cache_set(
-                        site,
-                        TableCacheSlot {
-                            table_ptr: ptr,
-                            shape_version: new_shape,
-                            slot_idx: slot_idx as u32,
-                        },
-                    );
+                    exec.table_cache_set(site, slot_idx);
                     return true;
                 }
             }
@@ -1418,15 +1391,10 @@ fn op_set_table_k(
             && let Ok(mut tbl) = t.try_borrow_mut()
             && !tbl.frozen
         {
-            let ptr = t.as_ptr() as usize;
-            let shape = tbl.fields.shape_version();
             let exec = &*vm.cur_exec;
-            if let Some(ic) = exec.table_cache_get(site)
-                && ic.table_ptr == ptr
-                && ic.shape_version == shape
-                && let Some(slot_v) = tbl
-                    .fields
-                    .get_slot_keyed_mut_vmstr_ptr(ic.slot_idx as usize, s.as_ptr())
+            if let Some(slot_v) = tbl
+                .fields
+                .get_slot_keyed_mut_vmstr_ptr(exec.table_cache_get(site), s.as_ptr())
                 && slot_v.is_trivial()
             {
                 std::ptr::write(slot_v, Value::from_trivial_bits(v.bits()));
@@ -5772,10 +5740,26 @@ fn cold_call_slow_step(
     } else {
         args_start + argc as usize
     };
-    let actual_argc = args_end - args_start;
     if args_end > vm.stack.len() {
         vm.stack.resize(args_end, Value::NIL);
     }
+    if args_end - args_start == 1 && !vm.debug_active {
+        sync_frame_pc(vm, pc);
+        match vm.construct(base + callee as usize, retc) {
+            Ok(true) if vm.trap => {
+                vm.run_result = None;
+                return (STEP_TRAP, pc);
+            }
+            Ok(true) => return (unsafe { vm.stack.as_mut_ptr().add(base) }, pc),
+            Ok(false) => {}
+            Err(e) => {
+                fail_with(vm, pc, e);
+                return (STEP_ERR, pc);
+            }
+        }
+    }
+    let args_end = vm.splice_call_handler(base + callee as usize, args_end);
+    let actual_argc = args_end - args_start;
     sync_frame_pc(vm, pc);
 
     if unsafe { &*vm.stack.as_ptr().add(base + callee as usize) }.is_closure() {
@@ -5882,8 +5866,37 @@ fn op_call(
                 }
             }
         }
+        if argc != MULTRET && retc <= 1 && !vm.debug_active {
+            let done = if (*regs.add(callee as usize)).is_table() {
+                argc == 1 && vm.construct_in_place(base + callee as usize)
+            } else {
+                call_fast_native(vm, base, callee, argc)
+            };
+            if done {
+                dispatch!(vm, regs, pc, consts, dtbl);
+            }
+        }
     }
     cold_call_slow(vm, regs, pc, consts, dtbl, raw)
+}
+
+/// Makes the call when its callee is one of [`crate::vm::builtins::fast`].
+#[inline(never)]
+fn call_fast_native(vm: &mut VM, base: usize, callee: u8, argc: u8) -> bool {
+    let callee = base + callee as usize;
+    let Some(def) = vm.stack[callee].as_native() else {
+        return false;
+    };
+    let Some(args) = vm.stack.get(callee + 1..callee + 1 + argc as usize) else {
+        return false;
+    };
+    match crate::vm::builtins::fast::call(&mut vm.gc, def.func, args) {
+        Some(result) => {
+            vm.stack[callee] = result;
+            true
+        }
+        None => false,
+    }
 }
 
 #[cold]
@@ -6093,11 +6106,25 @@ fn cold_tail_call_step(
     } else {
         args_start + argc as usize
     };
-    let actual_argc = args_end - args_start;
     if args_end > vm.stack.len() {
         vm.stack.resize(args_end, Value::NIL);
     }
     sync_frame_pc(vm, pc);
+    if args_end - args_start == 1 && !vm.debug_active {
+        match vm.construct(base + callee as usize, MULTRET) {
+            Ok(true) => {
+                let new_regs = unsafe { vm.stack.as_mut_ptr().add(base) };
+                return Some((new_regs, pc, consts, true));
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let _ = fail_with(vm, pc, e);
+                return None;
+            }
+        }
+    }
+    let args_end = vm.splice_call_handler(base + callee as usize, args_end);
+    let actual_argc = args_end - args_start;
     if base >= 1 && vm.stack[base + callee as usize].is_closure() {
         if let Err(e) = vm.limits.check_interrupt() {
             let _ = fail_with(vm, pc, e);
@@ -6203,7 +6230,13 @@ fn cold_tail_call_step(
             }
         };
     }
-    if call_non_closure_ok(vm, base, callee, args_start, args_end, actual_argc, MULTRET) {
+    let fast = !vm.debug_active
+        && actual_argc < MULTRET as usize
+        && call_fast_native(vm, base, callee, actual_argc as u8);
+    if fast {
+        vm.top = args_start;
+    }
+    if fast || call_non_closure_ok(vm, base, callee, args_start, args_end, actual_argc, MULTRET) {
         let new_regs = unsafe { vm.stack.as_mut_ptr().add(base) };
         Some((new_regs, pc, consts, true))
     } else {
@@ -6279,13 +6312,14 @@ unsafe fn try_fast_return(
         }
         let src_ptr = regs.add(ret as usize);
         let dst_ptr = regs.sub(1);
-        let src_bits = (*src_ptr).bits();
-        if !(*dst_ptr).is_trivial() || src_bits >= TAG_RC_START {
+        if !(*dst_ptr).is_trivial() || Rc::strong_count(&(*top_ptr).closure) <= 1 {
             return None;
         }
-        std::ptr::write(dst_ptr, Value::from_trivial_bits(src_bits));
-        if Rc::strong_count(&(*top_ptr).closure) <= 1 {
-            return None;
+        let src_bits = (*src_ptr).bits();
+        if src_bits < TAG_RC_START {
+            std::ptr::write(dst_ptr, Value::from_trivial_bits(src_bits));
+        } else {
+            std::ptr::write(dst_ptr, std::mem::replace(&mut *src_ptr, Value::NIL));
         }
         let frame_cl = std::ptr::read(&(*top_ptr).closure);
         vm.frames.set_len(len - 1);

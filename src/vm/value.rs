@@ -32,7 +32,7 @@ use std::rc::Rc;
 use crate::ast::ty::TypeExpr;
 use crate::bytecode::proto::Proto;
 use crate::vm::buffer::VmBuffer;
-use crate::vm::hash::FxHashMap;
+use crate::vm::hash::{FxHashMap, FxHashSet, new_set};
 use crate::vm::table::TableKey;
 
 // A `Value` is a NaN-boxed `u64` whose heap pointers live in the low 48 bits,
@@ -162,6 +162,37 @@ impl AsRef<str> for StrRef {
 impl fmt::Display for StrRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0.str)
+    }
+}
+
+impl StrRef {
+    /// The string `s` of a constant pool. Every pool of this thread shares
+    /// one object per name, so a field written in one function and read in
+    /// another has the same key object, and comparing the pointers settles it.
+    pub fn constant(s: &str) -> StrRef {
+        /// Longer strings are texts rather than names.
+        const MAX_NAME: usize = 40;
+        const MIN_LIMIT: usize = 1024;
+        thread_local! {
+            static NAMES: RefCell<(FxHashSet<StrRef>, usize)> =
+                RefCell::new((new_set(), MIN_LIMIT));
+        }
+        if s.len() > MAX_NAME {
+            return StrRef::from(s);
+        }
+        NAMES.with_borrow_mut(|(names, limit)| {
+            if let Some(name) = names.get(s) {
+                return name.clone();
+            }
+            // Programs that load code all the time leave names behind.
+            if names.len() >= *limit {
+                names.retain(|name| Rc::strong_count(&name.0) > 1);
+                *limit = (names.len() * 2).max(MIN_LIMIT);
+            }
+            let name = StrRef::from(s);
+            names.insert(name.clone());
+            name
+        })
     }
 }
 

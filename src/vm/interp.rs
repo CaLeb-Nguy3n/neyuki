@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use num_integer::Integer as _;
 
-use crate::bytecode::exec::{AlignedExec, ExecInst, TableCacheSlot};
+use crate::bytecode::exec::{AlignedExec, ExecInst};
 use crate::bytecode::instruction::MULTRET;
 use crate::vm::frame::CallFrame;
 use crate::vm::machine::{HookEvent, RUNNING_FRAME, VM};
@@ -590,18 +590,12 @@ impl VM {
                     let tbl_val = &reg!(table);
                     let k = &consts[key_k as usize];
                     if let (Some(t), Some(s)) = (tbl_val.as_table(), k.as_str_ref()) {
-                        let ptr = t.as_ptr() as usize;
                         let tbl = t.borrow();
-                        let shape = tbl.fields.shape_version();
-                        if let Some(ic) = exec.table_cache_get(site)
-                            && ic.table_ptr == ptr
-                            && ic.shape_version == shape
-                            && let Some(v) = tbl.fields.get_slot_keyed_vmstr(
-                                ic.slot_idx as usize,
-                                s.as_ptr(),
-                                s.vm_str(),
-                            )
-                            && (!v.is_nil() || tbl.metatable.is_none())
+                        if let Some(v) = tbl.fields.get_slot_keyed_vmstr(
+                            exec.table_cache_get(site),
+                            s.as_ptr(),
+                            s.vm_str(),
+                        ) && (!v.is_nil() || tbl.metatable.is_none())
                         {
                             let val = v.clone();
                             drop(tbl);
@@ -615,14 +609,7 @@ impl VM {
                         {
                             let val = v.clone();
                             drop(tbl);
-                            exec.table_cache_set(
-                                site,
-                                TableCacheSlot {
-                                    table_ptr: ptr,
-                                    shape_version: shape,
-                                    slot_idx: slot_idx as u32,
-                                },
-                            );
+                            exec.table_cache_set(site, slot_idx);
                             set!(dst, val);
                             continue;
                         } else if tbl.metatable.is_none() {
@@ -767,19 +754,13 @@ impl VM {
                     if let (Some(t), Some(s)) = (tbl_val.as_table(), k.as_str_ref())
                         && !v.is_nil()
                     {
-                        let ptr = t.as_ptr() as usize;
                         let mut tbl = t.borrow_mut();
                         if !tbl.frozen {
-                            let shape = tbl.fields.shape_version();
-                            if let Some(ic) = exec.table_cache_get(site)
-                                && ic.table_ptr == ptr
-                                && ic.shape_version == shape
-                                && let Some(slot_v) = tbl.fields.get_slot_keyed_mut_vmstr(
-                                    ic.slot_idx as usize,
-                                    s.as_ptr(),
-                                    s.vm_str(),
-                                )
-                            {
+                            if let Some(slot_v) = tbl.fields.get_slot_keyed_mut_vmstr(
+                                exec.table_cache_get(site),
+                                s.as_ptr(),
+                                s.vm_str(),
+                            ) {
                                 slot_v.assign_ref(v);
                                 continue;
                             }
@@ -788,27 +769,12 @@ impl VM {
                             {
                                 tbl.fields.set_slot(slot_idx, v.clone());
                                 drop(tbl);
-                                exec.table_cache_set(
-                                    site,
-                                    TableCacheSlot {
-                                        table_ptr: ptr,
-                                        shape_version: shape,
-                                        slot_idx: slot_idx as u32,
-                                    },
-                                );
+                                exec.table_cache_set(site, slot_idx);
                                 continue;
                             } else if tbl.metatable.is_none() {
-                                let slot_idx = tbl.fields.insert_cached(s.to_str_ref(), v.clone());
-                                let new_shape = tbl.fields.shape_version();
+                                let slot_idx = tbl.fields.insert_new(s.to_str_ref(), v.clone());
                                 drop(tbl);
-                                exec.table_cache_set(
-                                    site,
-                                    TableCacheSlot {
-                                        table_ptr: ptr,
-                                        shape_version: new_shape,
-                                        slot_idx: slot_idx as u32,
-                                    },
-                                );
+                                exec.table_cache_set(site, slot_idx);
                                 continue;
                             }
                         }
@@ -2320,10 +2286,24 @@ impl VM {
                     } else {
                         args_start + argc as usize
                     };
-                    let actual_argc = args_end - args_start;
                     if args_end > self.stack.len() {
                         self.stack.resize(args_end, Value::NIL);
                     }
+                    sync_ip!();
+                    if args_end - args_start == 1
+                        && !self.debug_active
+                        && self.construct(base + callee as usize, MULTRET)?
+                    {
+                        if self.trap != TRAP {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    let given_end = args_end;
+                    let args_end = self.splice_call_handler(base + callee as usize, args_end);
+                    // The instruction's count is short of a table spliced in.
+                    let argc = if args_end == given_end { argc } else { MULTRET };
+                    let actual_argc = args_end - args_start;
                     sync_ip!();
 
                     if base >= 1
@@ -2608,10 +2588,21 @@ impl VM {
                     } else {
                         args_start + argc as usize
                     };
-                    let argc = args_end - args_start;
                     if args_end > self.stack.len() {
                         self.stack.resize(args_end, Value::NIL);
                     }
+                    sync_ip!();
+                    if args_end - args_start == 1
+                        && !self.debug_active
+                        && self.construct(base + callee as usize, retc)?
+                    {
+                        if self.trap != TRAP {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    let args_end = self.splice_call_handler(base + callee as usize, args_end);
+                    let argc = args_end - args_start;
                     sync_ip!();
 
                     match reg!(callee).view() {

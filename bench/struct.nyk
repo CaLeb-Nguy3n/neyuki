@@ -9,6 +9,15 @@ end
 
 struct V { x: number, y: number = 0 }
 
+local function zero() return 0 end
+struct D { x: number, y: number = zero() }
+
+local m = { V = V }
+
+-- The compiler cannot be sure of a struct whose metatable is used by name.
+struct U { x: number, y: number = 0 }
+assert(getmetatable(U) != nil)
+
 time("table ctor", function()
     local s = 0
     for i = 1, N do
@@ -31,6 +40,33 @@ time("struct default", function()
     local s = 0
     for i = 1, N do
         local v = V { x = i }
+        s = s + v.x + v.y
+    end
+    return s
+end)
+
+time("computed default", function()
+    local s = 0
+    for i = 1, N do
+        local v = D { x = i }
+        s = s + v.x + v.y
+    end
+    return s
+end)
+
+time("struct in module", function()
+    local s = 0
+    for i = 1, N do
+        local v = m.V { x = i, y = 1 }
+        s = s + v.x + v.y
+    end
+    return s
+end)
+
+time("uncertain struct", function()
+    local s = 0
+    for i = 1, N do
+        local v = U { x = i, y = 1 }
         s = s + v.x + v.y
     end
     return s
