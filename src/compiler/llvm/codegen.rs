@@ -21,6 +21,8 @@ pub struct LlvmModuleCollector {
     /// The variable that keeps each integer literal beyond 64 bits, once
     /// `__nyk_bigint` has made it.
     pub bigint_caches: BTreeSet<String>,
+    /// How many places read or write a field by name (see `field_site`).
+    pub field_sites: usize,
     /// The symbol of each nested function, by module, scope and index.
     pub fn_names: HashMap<(usize, usize, usize), String>,
     /// Unique child scope ID allocated for each nested function.
@@ -35,6 +37,7 @@ impl LlvmModuleCollector {
             string_map: HashMap::new(),
             user_globals: BTreeSet::new(),
             bigint_caches: BTreeSet::new(),
+            field_sites: 0,
             fn_names: HashMap::new(),
             child_scopes: HashMap::new(),
             next_scope_id: 1,
@@ -52,6 +55,13 @@ impl LlvmModuleCollector {
         self.string_literals.push((sym.clone(), escaped, len));
         self.string_map.insert(s.to_string(), idx);
         (sym, len)
+    }
+
+    /// The variable of one more place that reads or writes a field by name,
+    /// which remembers the position it last found it at.
+    fn field_site(&mut self) -> String {
+        self.field_sites += 1;
+        format!("@.site.{}", self.field_sites - 1)
     }
 
     /// Collects module `module` of the program (0 is the entry script).
@@ -139,6 +149,8 @@ pub struct FunctionEmitter<'a> {
     /// Locals that a closure captures. They live in heap cells (see
     /// `emit_body`), and their `%cell_N` slot holds the cell's pointer.
     boxed: HashSet<LocalId>,
+    /// The locals that hold a string constant at this point of the block.
+    names: HashMap<LocalId, String>,
     /// For each child function, where each of its upvalues comes from when
     /// a closure of it is made: `None` for a local of this function (named
     /// by the `Closure` rvalue), `Some(i)` for this function's upvalue `i`.
@@ -181,6 +193,7 @@ impl<'a> FunctionEmitter<'a> {
             next_tmp: 0,
             out: String::new(),
             boxed: HashSet::new(),
+            names: HashMap::new(),
             child_upvalue_sources: Vec::new(),
             entry_allocas: String::new(),
             result_slot: None,
@@ -695,16 +708,7 @@ impl<'a> FunctionEmitter<'a> {
         let mut cur = self.tmp();
         let _ = writeln!(self.out, "  {} = load %NykVal, ptr {}", cur, src);
         for proj in &place.projections {
-            let key = match proj {
-                Projection::Field(f) => {
-                    let s = self.emit_string_ptr(f);
-                    let k = self.tmp();
-                    let _ = writeln!(self.out, "  {} = call %NykVal @__nyk_mk_str(ptr {})", k, s);
-                    k
-                }
-                Projection::Index(idx) => self.eval_operand(idx),
-            };
-            cur = self.rt_call("__nyk_table_get", &[RtArg::Val(&cur), RtArg::Val(&key)]);
+            cur = self.read_projection(&cur, proj);
         }
         cur
     }
@@ -719,18 +723,70 @@ impl<'a> FunctionEmitter<'a> {
         let _ = writeln!(self.out, "  {} = load %NykVal, ptr {}", cur, src);
         let last = place.projections.len() - 1;
         for proj in &place.projections[..last] {
-            let key = match proj {
-                Projection::Field(f) => {
-                    let s = self.emit_string_ptr(f);
-                    let k = self.tmp();
-                    let _ = writeln!(self.out, "  {} = call %NykVal @__nyk_mk_str(ptr {})", k, s);
-                    k
-                }
-                Projection::Index(idx) => self.eval_operand(idx),
-            };
-            cur = self.rt_call("__nyk_table_get", &[RtArg::Val(&cur), RtArg::Val(&key)]);
+            cur = self.read_projection(&cur, proj);
         }
-        let last_key = match &place.projections[last] {
+        if let (Some(f), RuntimeMode::Extern) =
+            (self.field_name(&place.projections[last]), self.runtime)
+        {
+            let name = self.emit_string_ptr(&f);
+            let site = self.collector.field_site();
+            let _ = writeln!(
+                self.out,
+                "  call void @__nyk_set_field(%NykVal {}, ptr {}, ptr {}, %NykVal {})",
+                cur, name, site, val_reg
+            );
+            return;
+        }
+        let last_key = self.projection_key(&place.projections[last]);
+        self.rt_call_void(
+            "__nyk_table_set",
+            &[RtArg::Val(&cur), RtArg::Val(&last_key), RtArg::Val(val_reg)],
+        );
+    }
+
+    /// The name `proj` looks up, if the program spells it out: `t.name` is
+    /// lowered to an index by a temporary that holds the constant.
+    fn field_name(&self, proj: &Projection) -> Option<String> {
+        match proj {
+            Projection::Field(name)
+            | Projection::Index(Operand::Constant(MirConst::String(name))) => Some(name.clone()),
+            Projection::Index(Operand::Copy(place) | Operand::Move(place))
+                if place.projections.is_empty() =>
+            {
+                self.names.get(&place.local).cloned()
+            }
+            Projection::Index(_) => None,
+        }
+    }
+
+    /// Notes what `stmt` does to the locals that hold a string constant.
+    fn track_names(&mut self, stmt: &StatementKind) {
+        match stmt {
+            StatementKind::Assign(place, rvalue) if place.projections.is_empty() => {
+                match rvalue {
+                    // A closure may change a captured local at any time.
+                    Rvalue::Use(Operand::Constant(MirConst::String(name)))
+                        if !self.boxed.contains(&place.local) =>
+                    {
+                        self.names.insert(place.local, name.clone());
+                    }
+                    _ => {
+                        self.names.remove(&place.local);
+                    }
+                }
+            }
+            StatementKind::VarargMany(dsts) => {
+                for dst in dsts {
+                    self.names.remove(dst);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The key that `proj` looks up.
+    fn projection_key(&mut self, proj: &Projection) -> String {
+        match proj {
             Projection::Field(f) => {
                 let s = self.emit_string_ptr(f);
                 let k = self.tmp();
@@ -738,11 +794,24 @@ impl<'a> FunctionEmitter<'a> {
                 k
             }
             Projection::Index(idx) => self.eval_operand(idx),
-        };
-        self.rt_call_void(
-            "__nyk_table_set",
-            &[RtArg::Val(&cur), RtArg::Val(&last_key), RtArg::Val(val_reg)],
-        );
+        }
+    }
+
+    /// `base.name` or `base[key]`.
+    fn read_projection(&mut self, base: &str, proj: &Projection) -> String {
+        if let (Some(f), RuntimeMode::Extern) = (self.field_name(proj), self.runtime) {
+            let name = self.emit_string_ptr(&f);
+            let site = self.collector.field_site();
+            let res = self.tmp();
+            let _ = writeln!(
+                self.out,
+                "  {} = call %NykVal @__nyk_get_field(%NykVal {}, ptr {}, ptr {})",
+                res, base, name, site
+            );
+            return res;
+        }
+        let key = self.projection_key(proj);
+        self.rt_call("__nyk_table_get", &[RtArg::Val(base), RtArg::Val(&key)])
     }
 
     fn eval_operand(&mut self, op: &Operand) -> String {
@@ -1080,6 +1149,7 @@ impl<'a> FunctionEmitter<'a> {
 
         for bb in &body.blocks {
             let _ = writeln!(self.out, "{}:", Self::bb_name(bb.id));
+            self.names.clear();
             for stmt in &bb.statements {
                 match &stmt.kind {
                     StatementKind::Assign(place, rvalue) => {
@@ -1146,6 +1216,7 @@ impl<'a> FunctionEmitter<'a> {
                     }
                     StatementKind::DebugLocal { .. } | StatementKind::DebugScopeEnd { .. } => {}
                 }
+                self.track_names(&stmt.kind);
             }
 
             match &bb.terminator {
@@ -1610,6 +1681,17 @@ pub fn emit_bigint_caches(caches: &BTreeSet<String>) -> String {
         let _ = writeln!(out, "{} = internal global %NykVal zeroinitializer", sym);
     }
     if !caches.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+pub fn emit_field_sites(count: usize) -> String {
+    let mut out = String::new();
+    for n in 0..count {
+        let _ = writeln!(out, "@.site.{} = internal global i32 0", n);
+    }
+    if count > 0 {
         out.push('\n');
     }
     out

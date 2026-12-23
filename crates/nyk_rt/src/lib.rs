@@ -76,11 +76,11 @@
 //! `src/compiler/llvm/runtime.rs` in the `neyuki` crate declares the same
 //! signatures.
 
+use crate::fields::Fields;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
@@ -93,6 +93,7 @@ mod corolib;
 mod cryptolib;
 mod csvlib;
 mod extlib;
+mod fields;
 mod fslib;
 mod gc;
 // The hasher of the VM's tables.
@@ -120,7 +121,7 @@ mod yamllib;
 /// when they differ. Raise it together with `ABI_SYMBOL` in
 /// `src/compiler/llvm/runtime.rs`, where the rules for that are.
 #[unsafe(no_mangle)]
-pub extern "C-unwind" fn __nyk_abi_3() {}
+pub extern "C-unwind" fn __nyk_abi_4() {}
 
 pub const TAG_NIL: u8 = 0;
 pub const TAG_BOOL: u8 = 1;
@@ -730,34 +731,6 @@ fn native_require(args: &[NykVal]) -> Cow<'_, [NykVal]> {
 
 // ---- tables ------------------------------------------------------------------------
 
-/// A key of the hash part. Strings compare by content (the slice is that of
-/// the key stored next to it, which keeps the string alive), numbers by value after [`normalize_key`], and
-/// everything else by identity.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Key {
-    Bool(bool),
-    Int(i64),
-    /// The bits of a float that is not an integer.
-    Float(u64),
-    Str(&'static [u8]),
-    /// A table, function or builtin: its tag and its pointer or index.
-    Ref(u8, i64),
-}
-
-impl Key {
-    /// The key of a value that [`normalize_key`] accepted.
-    fn of(val: NykVal) -> Key {
-        match val.tag {
-            TAG_BOOL => Key::Bool(val.raw != 0),
-            TAG_INT => Key::Int(val.raw),
-            TAG_FLOAT => Key::Float(val.raw as u64),
-            // SAFETY: string values come from the program.
-            TAG_STRING => Key::Str(unsafe { val.str_bytes() }),
-            tag => Key::Ref(tag, val.raw),
-        }
-    }
-}
-
 /// The key `key` stands for, or why it is not one. As in the VM, a float
 /// with an integer value is the same key as that integer (`t[1.0]` is
 /// `t[1]`, and `-0.0` is `0`), and nil and NaN are not keys.
@@ -765,6 +738,7 @@ fn normalize_key(key: NykVal) -> Result<NykVal, &'static str> {
     match key.tag {
         TAG_NIL => Err("table index is nil"),
         TAG_BIGINT => Err("table index too large"),
+        TAG_BOOL => Ok(NykVal::bool(key.raw != 0)),
         TAG_FLOAT => {
             let f = f64::from_bits(key.raw as u64);
             if f.is_nan() {
@@ -792,16 +766,21 @@ fn normalize_key(key: NykVal) -> Result<NykVal, &'static str> {
 /// [`NykVal`], including tables and functions. Generated
 /// code is single-threaded, so there is no locking.
 #[derive(Default)]
+#[repr(C)]
 struct Table {
+    /// The entries of the hash part. The generated code reads them and
+    /// `frozen`, whose places `the_generated_code_knows_the_layout` checks.
+    hash: Fields,
+    /// Whether writes are an error (`table.freeze`, library tables).
+    frozen: bool,
+    /// Whether the collector knows, or knew, of its `__gc`, which runs only
+    /// once.
+    finalizer_known: bool,
     array: Vec<NykVal>,
-    /// `(key as the script gave it, value)`, never holding a nil value.
-    hash: hash::FxHashMap<Key, (NykVal, NykVal)>,
     /// The array's length before trailing nils were last trimmed off, so
     /// `next` can tell a key removed from the end of the array from a
     /// removed hash key. Zero when nothing was trimmed.
     array_peak: usize,
-    /// Whether writes are an error (`table.freeze`, library tables).
-    frozen: bool,
     /// The native (an index as in [`native_entry`]) that calling this table
     /// runs, with the table as its first argument. Scripts cannot set it;
     /// the runtime uses it for iterators such as `string.gmatch`'s.
@@ -810,16 +789,12 @@ struct Table {
     meta: Option<*mut Table>,
     /// The coroutine this table is the handle of (see `corolib.rs`).
     thread: Option<usize>,
-    /// Whether the collector knows, or knew, of its `__gc`, which runs only
-    /// once.
-    finalizer_known: bool,
 }
 
 impl Table {
     /// The memory of its two parts, about.
     fn outside_bytes(&self) -> usize {
-        self.array.capacity() * size_of::<NykVal>()
-            + self.hash.capacity() * size_of::<(Key, (NykVal, NykVal))>()
+        self.array.capacity() * size_of::<NykVal>() + self.hash.outside_bytes()
     }
 
     /// Appends `val` to the array part.
@@ -838,9 +813,7 @@ impl Table {
         {
             return self.array[slot];
         }
-        self.hash
-            .get(&Key::of(key))
-            .map_or(NykVal::NIL, |&(_, val)| val)
+        self.hash.get(key).unwrap_or(NykVal::NIL)
     }
 
     /// Assigns `t[key] = val`; assigning nil removes the entry.
@@ -857,7 +830,7 @@ impl Table {
             }
             if key.raw as u64 == len as u64 + 1 {
                 if val.tag == TAG_NIL {
-                    self.hash.remove(&Key::of(key));
+                    self.hash.remove(key);
                 } else {
                     self.push(val);
                     self.absorb();
@@ -865,24 +838,16 @@ impl Table {
                 return Ok(());
             }
         }
-        let k = Key::of(key);
         if val.tag == TAG_NIL {
-            self.hash.remove(&k);
+            self.hash.remove(key);
         } else {
             // A new key inside the trimmed range would read as an array slot.
-            if matches!(k, Key::Int(i) if i >= 1 && i as u64 <= self.array_peak as u64) {
+            if key.tag == TAG_INT && key.raw >= 1 && key.raw as u64 <= self.array_peak as u64 {
                 self.array_peak = 0;
             }
-            let before = self.hash.capacity();
-            match self.hash.entry(k) {
-                // The map keeps the key it has, so the value beside it must
-                // stay that key too: it is what keeps a string's bytes alive.
-                Entry::Occupied(mut entry) => entry.get_mut().1 = val,
-                Entry::Vacant(entry) => {
-                    entry.insert((key, val));
-                }
-            }
-            gc::grew((self.hash.capacity() - before) * size_of::<(Key, (NykVal, NykVal))>());
+            let before = self.hash.outside_bytes();
+            self.hash.insert(key, val);
+            gc::grew(self.hash.outside_bytes() - before);
         }
         Ok(())
     }
@@ -899,9 +864,9 @@ impl Table {
     /// Moves the integer keys that now continue the array part into it.
     fn absorb(&mut self) {
         while !self.hash.is_empty() {
-            let next = Key::Int(self.array.len() as i64 + 1);
-            match self.hash.remove(&next) {
-                Some((_, val)) => self.push(val),
+            let next = NykVal::int(self.array.len() as i64 + 1);
+            match self.hash.remove(next) {
+                Some(val) => self.push(val),
                 None => break,
             }
         }
@@ -911,7 +876,7 @@ impl Table {
     /// order: numbers ascending, strings lexicographically, booleans, then
     /// reference values by identity.
     fn sorted_hash_keys(&self) -> Vec<NykVal> {
-        let mut keys: Vec<NykVal> = self.hash.values().map(|&(k, _)| k).collect();
+        let mut keys: Vec<NykVal> = self.hash.iter().map(|(k, _)| k).collect();
         keys.sort_by(|&a, &b| compare_keys(a, b));
         keys
     }
@@ -932,7 +897,7 @@ impl Table {
             TAG_INT
                 if key.raw >= 1
                     && (key.raw as u64) <= self.array_peak as u64
-                    && !self.hash.contains_key(&Key::Int(key.raw)) =>
+                    && !self.hash.contains(key) =>
             {
                 Some(self.array.len())
             }
@@ -954,7 +919,7 @@ impl Table {
             Some(key)
         };
         let mut best: Option<(NykVal, NykVal)> = None;
-        for &(k, v) in self.hash.values() {
+        for (k, v) in self.hash.iter() {
             if after.is_some_and(|a| compare_keys(k, a) != Ordering::Greater) {
                 continue;
             }
@@ -1070,13 +1035,9 @@ unsafe fn table_mut<'a>(val: NykVal, write: bool) -> Result<&'a mut Table, Strin
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn __nyk_table_new(out: *mut NykVal, array_cap: u32, fields_cap: u32) {
     gc::safepoint();
-    let table = args::table_of(Table {
-        array: Vec::with_capacity(array_cap as usize),
-        hash: hash::with_capacity(fields_cap as usize),
-        ..Table::default()
-    });
+    let table = gc::new_table_sized(array_cap as usize, fields_cap as usize);
     // SAFETY: guaranteed by the caller.
-    unsafe { put(out, table) }
+    unsafe { put(out, NykVal::new(TAG_TABLE, table as usize as i64)) }
 }
 
 /// `t[k]`, through `__index` (see [`index`]).
@@ -1117,6 +1078,75 @@ pub unsafe extern "C-unwind" fn __nyk_table_set(
         NykVal::new(k_tag, k_raw),
         NykVal::new(v_tag, v_raw),
     );
+}
+
+/// `t.name`, where the generated code did not find it at the position it
+/// remembers in `site` (see `fields.rs`).
+///
+/// # Safety
+///
+/// `out` must be valid for writing, a table operand a table of this runtime,
+/// `name` a string constant that is never freed and `site` a variable of the
+/// place in the program that reads the field.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn __nyk_field_get(
+    out: *mut NykVal,
+    t_tag: u8,
+    t_raw: i64,
+    name: *const c_char,
+    site: *mut u32,
+) {
+    let name = NykVal::new(TAG_STRING, name as usize as i64);
+    // Taken out and put back: `__index` can run this very place again.
+    // SAFETY: guaranteed by the caller.
+    let mut at = unsafe { *site };
+    let val = index_with(NykVal::new(t_tag, t_raw), name, |table| {
+        let val = table.hash.find_name(name, &mut at);
+        if val.is_some() {
+            // SAFETY: guaranteed by the caller.
+            unsafe { *site = at };
+        }
+        val.copied().unwrap_or(NykVal::NIL)
+    });
+    // SAFETY: guaranteed by the caller.
+    unsafe { put(out, val) }
+}
+
+/// `t.name = v`, where the generated code did not find it (see
+/// [`__nyk_field_get`]).
+///
+/// # Safety
+///
+/// As for [`__nyk_field_get`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn __nyk_field_set(
+    t_tag: u8,
+    t_raw: i64,
+    name: *const c_char,
+    site: *mut u32,
+    v_tag: u8,
+    v_raw: i64,
+) {
+    let name = NykVal::new(TAG_STRING, name as usize as i64);
+    let (base, val) = (NykVal::new(t_tag, t_raw), NykVal::new(v_tag, v_raw));
+    // SAFETY: guaranteed by the caller; the borrows end before anything else
+    // runs.
+    if val.tag != TAG_NIL
+        && let Ok(table) = unsafe { table_mut(base, true) }
+    {
+        let site = unsafe { &mut *site };
+        if let Some(old) = table.hash.find_name(name, site) {
+            *old = val;
+            return;
+        }
+        if table.meta.is_none() {
+            let before = table.hash.outside_bytes();
+            *site = table.hash.push(name, val) as u32;
+            gc::grew(table.hash.outside_bytes() - before);
+            return;
+        }
+    }
+    new_index(base, name, val);
 }
 
 /// Pushes `v` on the array part of `t`, as table constructors do for their
@@ -1206,13 +1236,19 @@ fn check_index(key: NykVal) {
 /// error, except a string, which looks the key up in the string library (so
 /// `s:upper()` works), and a buffer, which reads nil, both as in the VM.
 fn index(base: NykVal, key: NykVal) -> NykVal {
+    index_with(base, key, |table| table.get(key))
+}
+
+/// [`index`], with `get` to look `key` up in one table.
+#[inline]
+fn index_with(base: NykVal, key: NykVal, mut get: impl FnMut(&mut Table) -> NykVal) -> NykVal {
     let mut table = base;
     for _ in 0..=MAX_META_CHAIN {
         match table.tag {
             TAG_STRING => {
                 return stdlib::library(b"string").map_or(NykVal::NIL, |lib| {
                     // SAFETY: library tables are tables of this runtime.
-                    unsafe { table_mut(lib, false) }.map_or(NykVal::NIL, |t| t.get(key))
+                    unsafe { table_mut(lib, false) }.map_or(NykVal::NIL, &mut get)
                 });
             }
             // Buffers have no fields; the VM reads nil too.
@@ -1221,7 +1257,7 @@ fn index(base: NykVal, key: NykVal) -> NykVal {
         }
         // SAFETY: table values point to tables of this runtime.
         let found = match unsafe { table_mut(table, false) } {
-            Ok(t) => t.get(key),
+            Ok(t) => get(t),
             Err(msg) => fail(&msg),
         };
         if found.tag != TAG_NIL {
@@ -2831,6 +2867,19 @@ mod closure_tests {
 #[cfg(test)]
 mod table_tests {
     use super::*;
+
+    /// The offsets that `FIELD_HELPERS` in src/compiler/llvm/runtime.rs uses.
+    #[test]
+    fn the_generated_code_knows_the_layout() {
+        use crate::fields::Entry;
+        use std::mem::offset_of;
+        assert_eq!(offset_of!(Table, hash), 0);
+        assert_eq!(Fields::layout_offsets(), (0, 8));
+        assert_eq!(offset_of!(Table, frozen), 32);
+        assert_eq!((offset_of!(Entry, key), offset_of!(Entry, val)), (0, 16));
+        assert_eq!((offset_of!(NykVal, tag), offset_of!(NykVal, raw)), (0, 8));
+        assert_eq!(size_of::<Entry>(), 32);
+    }
 
     fn new_table() -> NykVal {
         let mut t = NykVal::NIL;

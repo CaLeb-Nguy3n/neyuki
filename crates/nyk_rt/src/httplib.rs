@@ -227,8 +227,8 @@ fn headers_arg(args: &[NykVal], index: usize, name: &str) -> Result<Vec<(String,
     };
     let mut pairs: Vec<(String, NykVal)> = table
         .hash
-        .values()
-        .filter_map(|&(k, v)| {
+        .iter()
+        .filter_map(|(k, v)| {
             if k.tag == TAG_STRING {
                 Some((
                     String::from_utf8_lossy(bytes_of(k).unwrap_or(&[])).into_owned(),

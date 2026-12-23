@@ -4222,6 +4222,15 @@ fn big_integers_match_the_vm() {
 }
 
 #[test]
+fn table_fields_match_the_vm() {
+    check_extern_case(
+        "table_fields",
+        include_str!("table_fields.nyk"),
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
 fn number_constants_match_the_vm() {
     check_extern_case(
         "number_constants",

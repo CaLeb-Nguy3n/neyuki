@@ -107,7 +107,7 @@ const ERROR_MESSAGES: &[(&str, &str)] = &[
 /// Raise the number, here and in `crates/nyk_rt/src/lib.rs`, with every change
 /// that makes the two sides incompatible: a runtime function added, removed
 /// or changed, but also another value, closure or return area layout.
-pub const ABI_SYMBOL: &str = "__nyk_abi_3";
+pub const ABI_SYMBOL: &str = "__nyk_abi_4";
 
 /// The runtime functions, as an external runtime must provide them (see the
 /// ABI notes above). [`BUILTIN_RUNTIME`] defines the same signatures.
@@ -123,6 +123,8 @@ declare void @__nyk_import_get(ptr, ptr, ptr)
 declare void @__nyk_table_new(ptr, i32, i32)
 declare void @__nyk_table_get(ptr, i8 zeroext, i64, i8 zeroext, i64)
 declare void @__nyk_table_set(i8 zeroext, i64, i8 zeroext, i64, i8 zeroext, i64)
+declare void @__nyk_field_get(ptr, i8 zeroext, i64, ptr, ptr)
+declare void @__nyk_field_set(i8 zeroext, i64, ptr, ptr, i8 zeroext, i64)
 declare void @__nyk_table_append(i8 zeroext, i64, i8 zeroext, i64)
 declare void @__nyk_concat(ptr, i8 zeroext, i64, i8 zeroext, i64)
 declare void @__nyk_len(ptr, i8 zeroext, i64)
@@ -143,7 +145,103 @@ declare i32 @__nyk_compare_mm(i32, i8 zeroext, i64, i8 zeroext, i64)
 declare void @__nyk_bigint(ptr, ptr, ptr)
 declare void @__nyk_finish()
 declare void @__nyk_gc_init(ptr)
-declare void @__nyk_abi_3()
+declare void @__nyk_abi_4()
+
+"#;
+
+/// Reading and writing `t.name` where the runtime has tables. A table starts
+/// with its entries (`Fields` in crates/nyk_rt/src/fields.rs): a pointer to
+/// them, their number and, at byte 32, whether the table is frozen. An entry is
+/// a key and a value that is never nil. `site` is a variable of the place in
+/// the program that reads or writes the field: the position it last found it at.
+/// If the key there is `name` itself, the field exists, so no metamethod has a
+/// say in it; anything else is the runtime's to do, which updates `site`.
+const FIELD_HELPERS: &str = r#"; Fields of tables, at the position they were last found at
+%NykEntry = type { %NykVal, %NykVal }
+
+define internal %NykVal @__nyk_get_field_slow(i8 zeroext %tag, i64 %raw, ptr %name, ptr %site) noinline {
+  %out = alloca %NykVal
+  call void @__nyk_field_get(ptr %out, i8 zeroext %tag, i64 %raw, ptr %name, ptr %site)
+  %v = load %NykVal, ptr %out
+  ret %NykVal %v
+}
+
+; The entry of table `raw` that holds `name`, or null when `t` is no table or
+; its entry at the remembered position is another one.
+define internal ptr @__nyk_field_entry(i8 %tag, i64 %raw, ptr %name, ptr %site) alwaysinline {
+entry:
+  %is_table = icmp eq i8 %tag, 5
+  br i1 %is_table, label %table, label %miss, !prof !0
+table:
+  %t = inttoptr i64 %raw to ptr
+  %len_p = getelementptr inbounds i8, ptr %t, i64 8
+  %len = load i32, ptr %len_p
+  %pos = load i32, ptr %site
+  %in = icmp ult i32 %pos, %len
+  br i1 %in, label %compare, label %miss, !prof !0
+compare:
+  %entries = load ptr, ptr %t
+  %i = zext i32 %pos to i64
+  %e = getelementptr inbounds %NykEntry, ptr %entries, i64 %i
+  %k_tag = load i8, ptr %e
+  %k_p = getelementptr inbounds i8, ptr %e, i64 8
+  %k = load ptr, ptr %k_p
+  %is_str = icmp eq i8 %k_tag, 4
+  %is_name = icmp eq ptr %k, %name
+  %hit = and i1 %is_str, %is_name
+  br i1 %hit, label %found, label %miss, !prof !0
+found:
+  ret ptr %e
+miss:
+  ret ptr null
+}
+
+define internal %NykVal @__nyk_get_field(%NykVal %t, ptr %name, ptr %site) alwaysinline {
+entry:
+  %tag = extractvalue %NykVal %t, 0
+  %raw = extractvalue %NykVal %t, 1
+  %e = call ptr @__nyk_field_entry(i8 %tag, i64 %raw, ptr %name, ptr %site)
+  %hit = icmp ne ptr %e, null
+  br i1 %hit, label %fast, label %slow, !prof !0
+fast:
+  %v_p = getelementptr inbounds i8, ptr %e, i64 16
+  %fv = load %NykVal, ptr %v_p
+  br label %done
+slow:
+  %sv = call %NykVal @__nyk_get_field_slow(i8 zeroext %tag, i64 %raw, ptr %name, ptr %site)
+  br label %done
+done:
+  %v = phi %NykVal [ %fv, %fast ], [ %sv, %slow ]
+  ret %NykVal %v
+}
+
+define internal void @__nyk_set_field(%NykVal %t, ptr %name, ptr %site, %NykVal %v) alwaysinline {
+entry:
+  %tag = extractvalue %NykVal %t, 0
+  %raw = extractvalue %NykVal %t, 1
+  %v_tag = extractvalue %NykVal %v, 0
+  %v_raw = extractvalue %NykVal %v, 1
+  %e = call ptr @__nyk_field_entry(i8 %tag, i64 %raw, ptr %name, ptr %site)
+  %hit = icmp ne ptr %e, null
+  br i1 %hit, label %writable, label %slow, !prof !0
+writable:
+  %t_p = inttoptr i64 %raw to ptr
+  %frozen_p = getelementptr inbounds i8, ptr %t_p, i64 32
+  %frozen = load i8, ptr %frozen_p
+  %thawed = icmp eq i8 %frozen, 0
+  %kept = icmp ne i8 %v_tag, 0
+  %plain = and i1 %thawed, %kept
+  br i1 %plain, label %fast, label %slow, !prof !0
+fast:
+  %v_p = getelementptr inbounds i8, ptr %e, i64 16
+  store %NykVal %v, ptr %v_p
+  ret void
+slow:
+  call void @__nyk_field_set(i8 zeroext %tag, i64 %raw, ptr %name, ptr %site, i8 zeroext %v_tag, i64 %v_raw)
+  ret void
+}
+
+!0 = !{!"branch_weights", i32 1000, i32 1}
 
 "#;
 
@@ -228,6 +326,15 @@ define internal void @__nyk_table_get(ptr %out, i8 zeroext %t_tag, i64 %t_raw, i
 }
 
 define internal void @__nyk_table_set(i8 zeroext %t_tag, i64 %t_raw, i8 zeroext %k_tag, i64 %k_raw, i8 zeroext %v_tag, i64 %v_raw) {
+  ret void
+}
+
+define internal void @__nyk_field_get(ptr %out, i8 zeroext %t_tag, i64 %t_raw, ptr %name, ptr %site) {
+  store %NykVal zeroinitializer, ptr %out
+  ret void
+}
+
+define internal void @__nyk_field_set(i8 zeroext %t_tag, i64 %t_raw, ptr %name, ptr %site, i8 zeroext %v_tag, i64 %v_raw) {
   ret void
 }
 
@@ -533,7 +640,7 @@ define internal void @__nyk_finish() {
   ret void
 }
 
-define internal void @__nyk_abi_3() {
+define internal void @__nyk_abi_4() {
   ret void
 }
 
@@ -612,6 +719,9 @@ declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)
         RuntimeMode::Builtin => BUILTIN_RUNTIME,
         RuntimeMode::Extern => EXTERN_DECLS,
     });
+    if mode == RuntimeMode::Extern {
+        out.push_str(FIELD_HELPERS);
+    }
     // `print` writes each value with `__nyk_print_one`: inline with printf
     // for the built-in runtime, through libnyk_rt otherwise, which formats
     // every value (floats, functions, buffers) as the VM does.

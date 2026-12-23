@@ -8,6 +8,8 @@
 //! (a missing or unknown field, a replaced `__call`, fields behind a
 //! metatable, instances with a finalizer) is left to it.
 
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
 use crate::{NykVal, TAG_INT, TAG_NIL, TAG_TABLE, Table, args, call_value, first, gc};
 
 // `FieldKind` in `src/parser/stmt.rs`. A required field, 0, is for `__call`
@@ -32,6 +34,25 @@ fn field(table: &Table, name: &'static std::ffi::CStr) -> NykVal {
     table.get(NykVal::static_str(name))
 }
 
+/// [`field`] for a name that is nearly always at the same position, which
+/// `site` remembers.
+///
+/// # Safety
+///
+/// `table` must be a table of this runtime that nothing else refers to.
+unsafe fn field_at(
+    table: *mut Table,
+    name: &'static std::ffi::CStr,
+    site: &'static AtomicU32,
+) -> NykVal {
+    let mut at = site.load(Relaxed);
+    // SAFETY: guaranteed by the caller.
+    let fields = unsafe { &mut (*table).hash };
+    let val = fields.find_name(NykVal::static_str(name), &mut at);
+    site.store(at, Relaxed);
+    val.copied().unwrap_or(NykVal::NIL)
+}
+
 fn is_same(a: NykVal, b: NykVal) -> bool {
     a.tag == b.tag && a.raw == b.raw
 }
@@ -40,15 +61,20 @@ fn is_same(a: NykVal, b: NykVal) -> bool {
 /// that is not a plain construction of a struct. `owned` says that nothing
 /// else has `given`, so it can become the instance.
 pub(crate) fn construct(structure: NykVal, given: NykVal, owned: bool) -> Option<NykVal> {
-    // SAFETY: nothing is written before these references are last used.
+    static STRUCT: AtomicU32 = AtomicU32::new(0);
+    static CALL: AtomicU32 = AtomicU32::new(0);
+    // SAFETY: the metatable's fields are read before any reference is made,
+    // and nothing is written before those are last used.
     let (target, fields, source) = unsafe {
+        let meta = table(structure)?.meta?;
+        let description = field_at(meta, c"__struct", &STRUCT);
+        let of_call = field_at(meta, c"__call", &CALL);
         let target = table(structure)?;
-        let meta = &*target.meta?;
-        let description = table(field(meta, c"__struct"))?;
+        let description = table(description)?;
         let [of, call, fields @ ..] = description.array.as_slice() else {
             return None;
         };
-        if !is_same(*of, structure) || !is_same(*call, field(meta, c"__call")) {
+        if !is_same(*of, structure) || !is_same(*call, of_call) {
             return None;
         }
         (target, fields, table(given)?)

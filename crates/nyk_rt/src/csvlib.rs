@@ -295,7 +295,7 @@ pub(crate) fn encode(args: &[NykVal]) -> Res {
                 if row.tag == TAG_TABLE {
                     // SAFETY: table values come from this runtime.
                     let t = unsafe { &*(row.raw as usize as *const Table) };
-                    for &(k, _) in t.hash.values() {
+                    for (k, _) in t.hash.iter() {
                         if let Some(b) = bytes_of(k) {
                             names.insert(String::from_utf8_lossy(b).into_owned());
                         }

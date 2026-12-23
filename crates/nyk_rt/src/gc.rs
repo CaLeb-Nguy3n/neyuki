@@ -59,9 +59,11 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::ptr::NonNull;
 
 use num_bigint::BigInt;
 
+use crate::fields::{Entry, Fields};
 use crate::{
     NykVal, TAG_BIGINT, TAG_BUFFER, TAG_FN, TAG_ITER_SNAPSHOT, TAG_STRING, TAG_TABLE, Table,
     corolib, is_callable, metamethod,
@@ -368,18 +370,24 @@ impl Heap {
         self.release_chunks();
     }
 
-    /// Gives chunks with no block in use back to the system, but for one:
-    /// the program is likely to need it again.
+    /// Gives chunks with no block in use back to the system, but for what the
+    /// program allocates until the next collection (see [`set_limit`]): it
+    /// would have to ask for it again, page by page.
     fn release_chunks(&mut self) {
-        if self.spare.len() < 2 * CHUNK_BLOCKS {
+        let blocks = self.in_use.len().max(MIN_DEBT / BLOCK);
+        if self.spare.len() < blocks + CHUNK_BLOCKS {
             return;
         }
-        let mut kept = false;
+        let mut keep = blocks.div_ceil(CHUNK_BLOCKS);
         let mut released = Vec::new();
         self.chunks.retain(|&chunk| {
             let first = chunk as usize / BLOCK;
             let used = (first..first + CHUNK_BLOCKS).any(|n| self.in_use.contains(&n));
-            if used || !std::mem::replace(&mut kept, true) {
+            if used {
+                return true;
+            }
+            if keep > 0 {
+                keep -= 1;
                 return true;
             }
             released.push(chunk as usize);
@@ -529,6 +537,37 @@ pub(crate) fn new_table(table: Table) -> *mut Table {
     let ptr = ptr.cast::<Table>();
     // SAFETY: there is room for a table, and cells are aligned to 16.
     unsafe { ptr.write(table) };
+    ptr
+}
+
+/// The most entries of a new table that go in its own object.
+const MAX_IN_PLACE: usize = 32;
+
+/// A new, empty table with room for `array_cap` array elements and
+/// `fields_cap` other entries, which follow the table in its object.
+pub(crate) fn new_table_sized(array_cap: usize, fields_cap: usize) -> *mut Table {
+    let array = Vec::with_capacity(array_cap);
+    if fields_cap > MAX_IN_PLACE {
+        return new_table(Table {
+            array,
+            hash: Fields::with_capacity(fields_cap),
+            ..Table::default()
+        });
+    }
+    grew(array_cap * size_of::<NykVal>());
+    let size = size_of::<Table>() + fields_cap * size_of::<Entry>();
+    let ptr = new_object(size, TABLE).0.cast::<Table>();
+    // SAFETY: there is room for a table and the entries, which need no more
+    // alignment than the table. Objects never move and the table goes with
+    // its object, so the entries stay valid as long as it does.
+    unsafe {
+        let entries = NonNull::new_unchecked(ptr.add(1).cast::<Entry>());
+        ptr.write(Table {
+            array,
+            hash: Fields::in_place(entries, fields_cap),
+            ..Table::default()
+        });
+    }
     ptr
 }
 
@@ -827,9 +866,9 @@ impl Marker {
         let (weak_keys, weak_values) = self.mode(table);
         if !weak_keys && !weak_values {
             self.mark_all(&table.array);
-            for (key, val) in table.hash.values() {
-                self.mark(*key);
-                self.mark(*val);
+            for (key, val) in table.hash.iter() {
+                self.mark(key);
+                self.mark(val);
             }
             return;
         }
@@ -846,7 +885,7 @@ impl Marker {
                 self.mark(val);
             }
         }
-        for &(key, val) in table.hash.values() {
+        for (key, val) in table.hash.iter() {
             if !weak_keys || strong(key) {
                 self.mark(key);
                 if !weak_values || strong(val) {
@@ -882,7 +921,7 @@ impl Marker {
                 // SAFETY: a marked table.
                 let table = unsafe { &*self.weak_keys[i] };
                 let (_, weak_values) = self.mode(table);
-                for &(key, val) in table.hash.values() {
+                for (key, val) in table.hash.iter() {
                     if self.is_live(key)
                         && (!weak_values || !matches!(val.tag, TAG_TABLE | TAG_BUFFER))
                     {
@@ -911,7 +950,7 @@ impl Marker {
             if cleared {
                 table.trim();
             }
-            table.hash.retain(|_, (_, val)| self.is_live(*val));
+            table.hash.retain(|_, val| self.is_live(val));
         }
     }
 
@@ -920,7 +959,7 @@ impl Marker {
         for &ptr in &self.weak_keys {
             // SAFETY: as above.
             let table = unsafe { &mut *ptr };
-            table.hash.retain(|_, (key, _)| self.is_live(*key));
+            table.hash.retain(|key, _| self.is_live(key));
         }
     }
 }
@@ -1260,7 +1299,8 @@ mod tests {
             });
             assert!(heap().chunks.len() > 15);
             collect().unwrap();
-            assert!(heap().chunks.len() <= 3, "{}", heap().chunks.len());
+            // Enough for the next `MIN_DEBT` bytes stays.
+            assert!(heap().chunks.len() <= 6, "{}", heap().chunks.len());
             // What is left is still in order.
             for _ in 0..1000 {
                 new_string(&[b'y'; 4000]);

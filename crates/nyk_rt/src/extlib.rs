@@ -816,7 +816,7 @@ unsafe extern "C" fn api_new_table(array_hint: usize, field_hint: usize) -> ExtV
     api_value(|s| {
         let table = Table {
             array: Vec::with_capacity(array_hint.min(1 << 16)),
-            hash: crate::hash::with_capacity(field_hint.min(1 << 16)),
+            hash: crate::fields::Fields::with_capacity(field_hint.min(1 << 16)),
             ..Table::default()
         };
         Ok(s.new_handle(table_of(table)))
