@@ -29,6 +29,7 @@ local function new_builder(keep_locals: boolean)
         parent_scopes = {},
         upvalues = {},
         loops = {},
+        value_targets = {},
         named_labels = {},
         functions = {},
     }, Builder)
@@ -164,8 +165,69 @@ end
 
 local MULTI = { Call = true, MethodCall = true, Vararg = true }
 
+local is_value_block
+
 local function is_multi_value(expr): boolean
-    return MULTI[expr.kind.tag] == true
+    return MULTI[expr.kind.tag] == true and not is_value_block(expr)
+end
+
+-- `error(message)`. With a level it would name another function once the
+-- call around it is gone.
+local function is_raise(expr): boolean
+    local k = expr.kind
+    return k.tag == "Call" and #k.args == 1
+        and k.callee.kind.tag == "Variable" and k.callee.kind.name == "error"
+end
+
+-- Whether `body` has only statements that mean the same in the enclosing
+-- function, and each `return` gives exactly one value.
+local function is_simple(body: {any}): boolean
+    for _, stmt in ipairs(body) do
+        local k = stmt.kind
+        local t = k.tag
+        local ok = false
+        if t == "Local" then
+            ok = not k.is_global
+        elseif t == "Block" then
+            ok = is_simple(k.body)
+        elseif t == "If" then
+            ok = is_simple(k.then_branch) and (k.else_branch == nil or is_simple(k.else_branch))
+        elseif t == "Return" then
+            ok = #k.values == 1 and not is_multi_value(k.values[1])
+        elseif t == "Expr" then
+            ok = is_raise(k.expr)
+        end
+        if not ok then return false end
+    end
+    return true
+end
+
+-- Whether `body` cannot run off its end, which would give no value.
+local function always_ends(body: {any}): boolean
+    if #body == 0 then return false end
+    local k = body[#body].kind
+    local t = k.tag
+    if t == "Return" or t == "Expr" then return true end
+    if t == "Block" then return always_ends(k.body) end
+    return t == "If" and k.else_branch != nil
+        and always_ends(k.then_branch) and always_ends(k.else_branch)
+end
+
+-- Whether `expr` is `(function(params) body end)(args)` where the body only
+-- picks a value: what the parser builds for `if` and `match` expressions and
+-- `?.` chains. It is lowered to branches in the enclosing function instead
+-- of a closure and a call.
+is_value_block = function(expr): boolean
+    local k = expr.kind
+    if k.tag != "Call" or k.callee.kind.tag != "Function" then return false end
+    local params, body = k.callee.kind.params, k.callee.kind.body
+    if #params != #k.args then return false end
+    -- A variadic block is passed the enclosing function's own `...`, so
+    -- `...` means the same inside and outside of it.
+    for i, p in ipairs(params) do
+        if p.variadic and k.args[i].kind.tag != "Vararg" then return false end
+    end
+    return is_simple(body) and always_ends(body)
 end
 
 local function last_spreads(args: {any}): boolean
@@ -460,6 +522,37 @@ function Builder:lower_table(entries: {any}, dst: int)
     end
 end
 
+-- Lowers a value block in place: every `return` assigns `dst` and jumps to
+-- the end of the block.
+function Builder:lower_value_block(k, dst: int)
+    local line = self.current_line
+    local fn = k.callee.kind
+    local bound = {}
+    for i, p in ipairs(fn.params) do
+        if not p.variadic then
+            local l = self:alloc_local("Var", p.name)
+            self:lower_expr(k.args[i], l)
+            table.insert(bound, { name = p.name, id = l })
+        end
+    end
+    -- Bound only now: the arguments belong to the scope outside.
+    self:enter_scope()
+    for _, b in ipairs(bound) do
+        self:bind_local(b.name, b.id)
+    end
+    local join_bb = self:alloc_bb()
+    table.insert(self.value_targets, { dst = dst, join_bb = join_bb })
+    for _, s in ipairs(fn.body) do
+        self:lower_stmt(s)
+    end
+    table.remove(self.value_targets)
+    self:exit_scope()
+    -- Reached only when `error` returns, which it does not.
+    self:emit_use(dst, const(NIL))
+    self:finish_and_switch({ k = "Goto", target = join_bb }, join_bb)
+    self.current_line = line
+end
+
 function Builder:lower_expr(expr, target: int?): int
     local k = expr.kind
     local t = k.tag
@@ -468,6 +561,10 @@ function Builder:lower_expr(expr, target: int?): int
         return self:lower_expr(k.expr, target)
     end
     local dst = target ?? self:alloc_temp()
+    if is_value_block(expr) then
+        self:lower_value_block(k, dst)
+        return dst
+    end
     if t == "Literal" then
         self:emit_use(dst, const(Mir.from_literal(k.lit)))
     elseif t == "Vararg" then
@@ -837,7 +934,7 @@ function Builder:lower_stmt(stmt)
         local state = self:alloc_temp()
         local ctrl = self:alloc_temp()
         local source = k.source.kind
-        if source.tag == "Call" then
+        if source.tag == "Call" and not is_value_block(k.source) then
             local callee_local = self:lower_expr(source.callee, base)
             local arg_ops = {}
             for i, a in ipairs(source.args) do
@@ -897,6 +994,13 @@ function Builder:lower_stmt(stmt)
     elseif t == "Return" then
         local exprs = k.values
         local n = #exprs
+        local value_target = self.value_targets[#self.value_targets]
+        if value_target != nil then
+            self:lower_expr(exprs[1], value_target.dst)
+            local dead = self:alloc_bb()
+            self:finish_and_switch({ k = "Goto", target = value_target.join_bb }, dead)
+            return
+        end
         if n > 0 and is_multi_value(exprs[n]) then
             local values = {}
             for i = 1, n - 1 do

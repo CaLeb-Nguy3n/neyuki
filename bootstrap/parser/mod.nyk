@@ -49,6 +49,8 @@ export type Parser = {
     depth: int,
     span_pool: SpanPool,
     attribute_pool: AttributePool,
+    -- The fields of each `struct` declaration, by the id of its statement.
+    structs: {any},
     errors: {any},
     recovering: boolean,
     statements_count: int,
@@ -88,6 +90,7 @@ local function make(tokens: {any}, lex_error: string?): Parser
         depth = 0,
         span_pool = SpanM.pool(),
         attribute_pool = Attr.pool(),
+        structs = {},
         errors = {},
         recovering = false,
         statements_count = 0,

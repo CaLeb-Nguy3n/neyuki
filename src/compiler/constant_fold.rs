@@ -924,9 +924,7 @@ pub fn fold_stmt(stmt: Stmt) -> Option<Stmt> {
 }
 
 // Optimize entire program statements with fixpoint convergence
-pub fn fold_program(stmts: Vec<Stmt>) -> Vec<Stmt> {
-    // `if` and `match` expressions run as plain branches when they can.
-    let mut stmts = super::inline_value_blocks::inline_value_blocks(stmts);
+pub fn fold_program(mut stmts: Vec<Stmt>) -> Vec<Stmt> {
     const MAX_FOLD_ROUNDS: usize = 16;
     for _ in 0..MAX_FOLD_ROUNDS {
         let mut shadowed = HashSet::new();

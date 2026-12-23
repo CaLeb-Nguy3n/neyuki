@@ -14,6 +14,7 @@ bytecode, byte for byte.
 | `compiler/mod.nyk` | `compile_program` in `src/compiler/mod.rs` (the pipeline) |
 | `compiler/normalize.nyk` | the AST depth check and normalization |
 | `compiler/import_all.nyk` | `--!importall` |
+| `compiler/struct_literals.nyk` | building struct literals in place |
 | `compiler/constant_fold.nyk` | the constant folder |
 | `compiler/hir.nyk`, `compiler/thir.nyk` | HIR and THIR lowering |
 | `compiler/mir/` | MIR lowering, the MIR optimizer and MIR to IR |

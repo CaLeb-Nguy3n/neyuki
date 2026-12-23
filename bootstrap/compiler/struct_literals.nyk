@@ -1,0 +1,486 @@
+-- Builds struct literals in place, ported from
+-- `src/compiler/struct_literals.rs`, which explains when that is possible:
+--
+--     V { x = a, y = 1 }
+--         =>  (function(__field_1)
+--                 if __field_1 == nil then return (V({ x = __field_1, y = 1 })) end
+--                 return (setmetatable({ x = __field_1, y = 1 }, V))
+--             end)(a)
+--
+-- MIR lowering turns that function into branches of the enclosing one.
+
+local Ast = require("ast/mod")
+
+local Expr, Stmt = Ast.Expr, Ast.Stmt
+local AssignTarget, InterpPart = Ast.AssignTarget, Ast.InterpPart
+local BinOp = Ast.BinOp
+local ExprM, StmtM, NodeId = Ast.expr, Ast.stmt, Ast.node_id
+
+local StructLiterals = {}
+
+-- The program being rewritten. `declared` has the fields of each struct
+-- declaration by statement id, `names` what `collect_names` found, and
+-- `structs` the fields of the structs in scope by name.
+local declared, names, structs
+
+local build_block
+local rewrite_expr
+local build
+
+local function rewrite_list(exprs: {any}): {any}
+    local out = {}
+    for i, e in ipairs(exprs) do
+        out[i] = rewrite_expr(e)
+    end
+    return out
+end
+
+local function rewrite_target(t)
+    local v = t.__variant
+    if v == "Member" then return AssignTarget.Member(rewrite_expr(t.object), t.field) end
+    if v == "Index" then return AssignTarget.Index(rewrite_expr(t.object), rewrite_expr(t.index)) end
+    return t
+end
+
+-- Rewrites the literals nested in an expression.
+local function rewrite_children(expr)
+    local v = expr.__variant
+    if v == "Literal" or v == "Variable" or v == "Vararg" then
+        return expr
+    elseif v == "Interp" then
+        local parts = {}
+        for i, p in ipairs(expr.parts) do
+            if p.__variant == "Expr" then
+                parts[i] = InterpPart.Expr(rewrite_expr(p.expr))
+            else
+                parts[i] = p
+            end
+        end
+        return Expr.Interp(parts, expr.id)
+    elseif v == "Member" then
+        return Expr.Member(rewrite_expr(expr.object), expr.field, expr.id)
+    elseif v == "Index" then
+        return Expr.Index(rewrite_expr(expr.object), rewrite_expr(expr.index), expr.id)
+    elseif v == "Call" then
+        return Expr.Call(rewrite_expr(expr.callee), rewrite_list(expr.args), expr.id)
+    elseif v == "MethodCall" then
+        return Expr.MethodCall(rewrite_expr(expr.object), expr.method, rewrite_list(expr.args), expr.id)
+    elseif v == "Function" then
+        return Expr.Function(expr.params, build_block(expr.body), expr.id)
+    elseif v == "Unary" then
+        return Expr.Unary(expr.op, rewrite_expr(expr.expr), expr.id)
+    elseif v == "Paren" then
+        return Expr.Paren(rewrite_expr(expr.expr), expr.id)
+    elseif v == "Binary" then
+        return Expr.Binary(rewrite_expr(expr.left), expr.op, rewrite_expr(expr.right), expr.id)
+    end
+    local entries = {}
+    for i, e in ipairs(expr.entries) do
+        local computed = nil
+        if e.computed != nil then computed = rewrite_expr(e.computed) end
+        entries[i] = { key = e.key, computed = computed, value = rewrite_expr(e.value) }
+    end
+    return Expr.Table(entries, expr.id)
+end
+
+rewrite_expr = function(expr)
+    local rewritten = rewrite_children(expr)
+    return build(rewritten) ?? rewritten
+end
+
+-- Rewrites the blocks and function bodies nested in `stmt`.
+local function descend(stmt)
+    local v = stmt.__variant
+    if v == "Local" then
+        local init = nil
+        if stmt.initializer != nil then init = rewrite_expr(stmt.initializer) end
+        return Stmt.Local(stmt.name, stmt.is_const, stmt.is_global, stmt.type_name, init, stmt.id)
+    elseif v == "LocalMany" then
+        return Stmt.LocalMany(stmt.names, stmt.is_const, stmt.is_global, rewrite_list(stmt.initializers), stmt.id)
+    elseif v == "Assign" then
+        return Stmt.Assign(rewrite_target(stmt.target), rewrite_expr(stmt.value), stmt.is_const, stmt.id)
+    elseif v == "AssignMany" then
+        local targets = {}
+        for i, t in ipairs(stmt.targets) do
+            targets[i] = rewrite_target(t)
+        end
+        return Stmt.AssignMany(targets, rewrite_list(stmt.values), stmt.id)
+    elseif v == "Increment" then
+        return Stmt.Increment(rewrite_target(stmt.target), stmt.amount, stmt.id)
+    elseif v == "Function" then
+        return Stmt.Function(
+            stmt.name,
+            stmt.is_const,
+            stmt.is_global,
+            stmt.params,
+            stmt.return_type,
+            build_block(stmt.body),
+            stmt.id
+        )
+    elseif v == "If" then
+        local d = stmt.data
+        local condition = rewrite_expr(d.condition)
+        local then_branch = build_block(d.then_branch)
+        local else_ifs = {}
+        for i, b in ipairs(d.else_if_branches) do
+            else_ifs[i] = { condition = rewrite_expr(b.condition), body = build_block(b.body) }
+        end
+        local else_b = nil
+        if d.else_branch != nil then else_b = build_block(d.else_branch) end
+        return StmtM.if_stmt(condition, then_branch, else_ifs, else_b, stmt.id)
+    elseif v == "For" then
+        return Stmt.For(stmt.vars, rewrite_expr(stmt.source), build_block(stmt.body), stmt.id)
+    elseif v == "NumericFor" then
+        local d = stmt.data
+        local start = rewrite_expr(d.start)
+        local finish = rewrite_expr(d["end"])
+        local step = nil
+        if d.step != nil then step = rewrite_expr(d.step) end
+        return StmtM.numeric_for(d.var, start, finish, step, build_block(d.body), stmt.id)
+    elseif v == "While" then
+        return Stmt.While(rewrite_expr(stmt.condition), build_block(stmt.body), stmt.id)
+    elseif v == "Repeat" then
+        local body = build_block(stmt.body)
+        return Stmt.Repeat(body, rewrite_expr(stmt.condition), stmt.id)
+    elseif v == "Return" then
+        return Stmt.Return(rewrite_list(stmt.values), stmt.id)
+    elseif v == "Expr" then
+        return Stmt.Expr(rewrite_expr(stmt.expr), stmt.id)
+    end
+    return stmt
+end
+
+-- Names -----------------------------------------------------------------------
+--
+-- `hooks.stmt` and `hooks.expr` see every node.
+
+local walk_expr
+local walk_stmt
+
+local function walk_target(t, hooks)
+    local v = t.__variant
+    if v == "Member" then
+        walk_expr(t.object, hooks)
+    elseif v == "Index" then
+        walk_expr(t.object, hooks)
+        walk_expr(t.index, hooks)
+    end
+end
+
+local function walk_block(stmts, hooks)
+    for _, s in ipairs(stmts) do
+        walk_stmt(s, hooks)
+    end
+end
+
+walk_expr = function(expr, hooks)
+    hooks.expr(expr)
+    local v = expr.__variant
+    if v == "Interp" then
+        for _, p in ipairs(expr.parts) do
+            if p.__variant == "Expr" then walk_expr(p.expr, hooks) end
+        end
+    elseif v == "Member" or v == "Unary" or v == "Paren" then
+        walk_expr(v == "Member" and expr.object or expr.expr, hooks)
+    elseif v == "Index" then
+        walk_expr(expr.object, hooks)
+        walk_expr(expr.index, hooks)
+    elseif v == "Call" then
+        walk_expr(expr.callee, hooks)
+        for _, a in ipairs(expr.args) do walk_expr(a, hooks) end
+    elseif v == "MethodCall" then
+        walk_expr(expr.object, hooks)
+        for _, a in ipairs(expr.args) do walk_expr(a, hooks) end
+    elseif v == "Function" then
+        walk_block(expr.body, hooks)
+    elseif v == "Binary" then
+        walk_expr(expr.left, hooks)
+        walk_expr(expr.right, hooks)
+    elseif v == "Table" then
+        for _, e in ipairs(expr.entries) do
+            if e.computed != nil then walk_expr(e.computed, hooks) end
+            walk_expr(e.value, hooks)
+        end
+    end
+end
+
+walk_stmt = function(stmt, hooks)
+    hooks.stmt(stmt)
+    local v = stmt.__variant
+    if v == "Local" then
+        if stmt.initializer != nil then walk_expr(stmt.initializer, hooks) end
+    elseif v == "LocalMany" then
+        for _, e in ipairs(stmt.initializers) do walk_expr(e, hooks) end
+    elseif v == "Assign" then
+        walk_target(stmt.target, hooks)
+        walk_expr(stmt.value, hooks)
+    elseif v == "AssignMany" then
+        for _, t in ipairs(stmt.targets) do walk_target(t, hooks) end
+        for _, e in ipairs(stmt.values) do walk_expr(e, hooks) end
+    elseif v == "Increment" then
+        walk_target(stmt.target, hooks)
+    elseif v == "Function" then
+        walk_block(stmt.body, hooks)
+    elseif v == "If" then
+        local d = stmt.data
+        walk_expr(d.condition, hooks)
+        walk_block(d.then_branch, hooks)
+        for _, b in ipairs(d.else_if_branches) do
+            walk_expr(b.condition, hooks)
+            walk_block(b.body, hooks)
+        end
+        if d.else_branch != nil then walk_block(d.else_branch, hooks) end
+    elseif v == "For" then
+        walk_expr(stmt.source, hooks)
+        walk_block(stmt.body, hooks)
+    elseif v == "NumericFor" then
+        local d = stmt.data
+        walk_expr(d.start, hooks)
+        walk_expr(d["end"], hooks)
+        if d.step != nil then walk_expr(d.step, hooks) end
+        walk_block(d.body, hooks)
+    elseif v == "While" then
+        walk_expr(stmt.condition, hooks)
+        walk_block(stmt.body, hooks)
+    elseif v == "Repeat" then
+        walk_block(stmt.body, hooks)
+        walk_expr(stmt.condition, hooks)
+    elseif v == "Return" then
+        for _, e in ipairs(stmt.values) do walk_expr(e, hooks) end
+    elseif v == "Expr" then
+        walk_expr(stmt.expr, hooks)
+    end
+end
+
+-- How often each name is declared or assigned in the program, and the names
+-- whose metatable the program touches.
+local function collect_names(stmts: {any})
+    local bound, metatable_used = {}, {}
+    local function bind(name: string)
+        bound[name] = (bound[name] ?? 0) + 1
+    end
+    local function bind_target(target)
+        if target.__variant == "Variable" then bind(target.name) end
+    end
+    local hooks = {}
+    hooks.stmt = function(stmt)
+        local v = stmt.__variant
+        if v == "Local" then
+            bind(stmt.name)
+        elseif v == "LocalMany" then
+            for _, n in ipairs(stmt.names) do bind(n) end
+        elseif v == "Assign" or v == "Increment" then
+            bind_target(stmt.target)
+        elseif v == "AssignMany" then
+            for _, t in ipairs(stmt.targets) do bind_target(t) end
+        elseif v == "Function" then
+            if stmt.name != nil then bind(stmt.name) end
+            for _, p in ipairs(stmt.params) do bind(p.name) end
+        elseif v == "For" then
+            for _, n in ipairs(stmt.vars) do bind(n) end
+        elseif v == "NumericFor" then
+            bind(stmt.data.var)
+        end
+    end
+    hooks.expr = function(expr)
+        local v = expr.__variant
+        if v == "Function" then
+            for _, p in ipairs(expr.params) do bind(p.name) end
+        elseif v == "Call" then
+            local callee, first = expr.callee, expr.args[1]
+            local name = nil
+            if callee.__variant == "Variable" then
+                name = callee.name
+            elseif callee.__variant == "Member" then
+                name = callee.field
+            end
+            if (name == "setmetatable" or name == "getmetatable")
+                and first != nil and first.__variant == "Variable" then
+                metatable_used[first.name] = true
+            end
+        end
+    end
+    walk_block(stmts, hooks)
+    return { bound = bound, metatable_used = metatable_used }
+end
+
+-- Building ---------------------------------------------------------------------
+
+local function variable(name: string)
+    return Expr.Variable(name, NodeId.next())
+end
+
+local function binary(left, op, right)
+    return Expr.Binary(left, op, right, NodeId.next())
+end
+
+local function call(name: string, args: {any})
+    return Expr.Call(variable(name), args, NodeId.next())
+end
+
+local function first_value(expr)
+    return Expr.Paren(expr, NodeId.next())
+end
+
+local function return_first(expr)
+    return Stmt.Return({ first_value(expr) }, NodeId.next())
+end
+
+local function is_nil_literal(expr): boolean
+    return expr.__variant == "Literal" and expr.value.__variant == "Nil"
+end
+
+-- Whether `expr` is certain not to be `nil`.
+local function is_never_nil(expr): boolean
+    local v = expr.__variant
+    if v == "Literal" then return not is_nil_literal(expr) end
+    return v == "Table" or v == "Function"
+end
+
+-- A copy of `expr` when it reads no variable and calls nothing: literals and
+-- tables of them. It can be evaluated anywhere. Nil otherwise.
+local function self_contained(expr)
+    local v = expr.__variant
+    if v == "Literal" then
+        return Expr.Literal(expr.value, NodeId.next())
+    elseif v == "Unary" and expr.op.__variant == "Neg" and expr.expr.__variant == "Literal" then
+        local number = expr.expr.value.__variant
+        if number == "Int" or number == "Float" then
+            return Expr.Unary(expr.op, self_contained(expr.expr), NodeId.next())
+        end
+    elseif v == "Table" then
+        local entries = {}
+        for i, e in ipairs(expr.entries) do
+            if e.computed != nil then return nil end
+            local value = self_contained(e.value)
+            if value == nil then return nil end
+            entries[i] = { key = e.key, computed = nil, value = value }
+        end
+        return Expr.Table(entries, NodeId.next())
+    end
+    return nil
+end
+
+-- The fields of the struct `stmt` declares, or nil. The declaration is a
+-- call that is given one function per default.
+local function struct_of(stmt): {any}?
+    if stmt.__variant != "Local" then return nil end
+    local decl = declared[stmt.id]
+    if decl == nil or names.bound[stmt.name] != 1 or names.metatable_used[stmt.name] then
+        return nil
+    end
+    local thunks = stmt.initializer.args
+    local next_thunk = 1
+    local fields = {}
+    for i, f in ipairs(decl) do
+        local default = nil
+        if f.has_default then
+            default = self_contained(thunks[next_thunk].body[1].values[1])
+            next_thunk += 1
+        end
+        fields[i] = { name = f.name, optional = f.optional, has_default = f.has_default, default = default }
+    end
+    return fields
+end
+
+-- The instance a struct literal builds, or nil to leave `expr` alone.
+build = function(expr)
+    if expr.__variant != "Call" or expr.callee.__variant != "Variable" then return nil end
+    if #expr.args != 1 or expr.args[1].__variant != "Table" then return nil end
+    local name = expr.callee.name
+    local fields = structs[name]
+    if fields == nil then return nil end
+
+    local by_name = {}
+    for i, f in ipairs(fields) do
+        by_name[f.name] = i
+    end
+    local values, params, given = {}, {}, {}
+    local missing = nil
+    for _, entry in ipairs(expr.args[1].entries) do
+        if entry.key == nil then return nil end
+        local index = by_name[entry.key]
+        if index == nil or values[index] != nil then return nil end
+        local field = fields[index]
+        local needs_value = field.has_default or not field.optional
+        if entry.value.__variant == "Literal" then
+            if needs_value and is_nil_literal(entry.value) then return nil end
+            values[index] = entry.value
+        else
+            local param = `__field_{#params + 1}`
+            if needs_value and not is_never_nil(entry.value) then
+                local is_nil = binary(variable(param), BinOp.Eq, ExprM.nil_())
+                if missing == nil then
+                    missing = is_nil
+                else
+                    missing = binary(missing, BinOp.Or, is_nil)
+                end
+            end
+            values[index] = variable(param)
+            table.insert(params, ExprM.param(param, nil, false))
+            table.insert(given, entry.value)
+        end
+    end
+
+    -- Every field is set, in the order of the declaration, as the
+    -- constructor does.
+    local built = {}
+    for i, field in ipairs(fields) do
+        local value = values[i]
+        if value == nil then
+            if field.has_default then
+                if field.default == nil then return nil end
+                value = self_contained(field.default)
+            elseif field.optional then
+                value = ExprM.nil_()
+            else
+                return nil
+            end
+        end
+        built[i] = { key = field.name, computed = nil, value = value }
+    end
+
+    local body = {}
+    if missing != nil then
+        local original = call(name, { Expr.Table(built, NodeId.next()) })
+        table.insert(body, StmtM.if_stmt(missing, { return_first(original) }, {}, nil, NodeId.next()))
+    end
+    local instance = call("setmetatable", { Expr.Table(built, NodeId.next()), variable(name) })
+    if #params == 0 then
+        return first_value(instance)
+    end
+    table.insert(body, return_first(instance))
+    return Expr.Call(Expr.Function(params, body, NodeId.next()), given, expr.id)
+end
+
+-- Rewrites a block. The structs it declares are known from their
+-- declaration to the end of the block.
+build_block = function(stmts: {any}): {any}
+    local out = {}
+    local added = {}
+    for i, s in ipairs(stmts) do
+        local stmt = descend(s)
+        out[i] = stmt
+        local fields = struct_of(stmt)
+        if fields != nil then
+            structs[stmt.name] = fields
+            table.insert(added, stmt.name)
+        end
+    end
+    for _, name in ipairs(added) do
+        structs[name] = nil
+    end
+    return out
+end
+
+-- Rewrites the struct literals in `stmts`. `decls` has the fields of each
+-- struct the parser saw, by the id of its statement.
+function StructLiterals.build_struct_literals(stmts: {any}, decls): {any}
+    if next(decls) == nil then return stmts end
+    declared, structs = decls, {}
+    names = collect_names(stmts)
+    if names.bound["setmetatable"] != nil then return stmts end
+    return build_block(stmts)
+end
+
+return StructLiterals

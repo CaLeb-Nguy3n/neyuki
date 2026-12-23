@@ -23,6 +23,90 @@ struct LoopContext {
     continue_bb: BasicBlockId,
 }
 
+/// `(function(params) body end)(args)` where the body only picks a value: what
+/// the parser builds for `if` and `match` expressions and `?.` chains. It is
+/// lowered to branches in the enclosing function instead of a closure and a
+/// call.
+struct ValueBlock<'e> {
+    params: &'e [ThirParam],
+    args: &'e [ThirExpr],
+    body: &'e [ThirStmt],
+}
+
+impl<'e> ValueBlock<'e> {
+    fn of(expr: &'e ThirExpr) -> Option<Self> {
+        let ThirExprKind::Call { callee, args } = &expr.kind else {
+            return None;
+        };
+        let ThirExprKind::Function { params, body, .. } = &callee.kind else {
+            return None;
+        };
+        // A variadic block is passed the enclosing function's own `...`, so
+        // `...` means the same inside and outside of it.
+        let same_args = params.len() == args.len()
+            && params
+                .iter()
+                .zip(args)
+                .all(|(p, a)| !p.variadic || matches!(a.kind, ThirExprKind::Vararg));
+        (same_args && Self::is_simple(body) && Self::always_ends(body)).then_some(Self {
+            params,
+            args,
+            body,
+        })
+    }
+
+    /// Whether `body` has only statements that mean the same in the enclosing
+    /// function, and each `return` gives exactly one value.
+    fn is_simple(body: &[ThirStmt]) -> bool {
+        body.iter().all(|stmt| match &stmt.kind {
+            ThirStmtKind::Local { is_global, .. } => !is_global,
+            ThirStmtKind::Block(body) => Self::is_simple(body),
+            ThirStmtKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                Self::is_simple(then_branch)
+                    && else_branch.as_ref().is_none_or(|b| Self::is_simple(b))
+            }
+            ThirStmtKind::Return(values) => {
+                values.len() == 1 && !MirBuilder::is_multi_value(&values[0])
+            }
+            ThirStmtKind::Expr(e) => Self::is_raise(e),
+            _ => false,
+        })
+    }
+
+    /// Whether `body` cannot run off its end, which would give no value.
+    fn always_ends(body: &[ThirStmt]) -> bool {
+        body.last().is_some_and(|stmt| match &stmt.kind {
+            ThirStmtKind::Return(_) | ThirStmtKind::Expr(_) => true,
+            ThirStmtKind::Block(body) => Self::always_ends(body),
+            ThirStmtKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => Self::always_ends(then_branch) && Self::always_ends(else_branch),
+            _ => false,
+        })
+    }
+
+    /// `error(message)`. With a level it would name another function once the
+    /// call around it is gone.
+    fn is_raise(expr: &ThirExpr) -> bool {
+        matches!(&expr.kind, ThirExprKind::Call { callee, args }
+            if args.len() == 1
+                && matches!(&callee.kind, ThirExprKind::Variable { name, .. } if name == "error"))
+    }
+}
+
+/// Where a `return` inside the [`ValueBlock`] being lowered goes.
+#[derive(Clone, Copy)]
+struct ValueTarget {
+    dst: LocalId,
+    join_bb: BasicBlockId,
+}
+
 struct MirBuilder<'a> {
     module_thir: &'a ThirModule,
     keep_locals: bool,
@@ -35,6 +119,7 @@ struct MirBuilder<'a> {
     parent_scopes: Vec<Vec<HashMap<String, LocalId>>>,
     upvalues: Vec<MirUpvalue>,
     loops: Vec<LoopContext>,
+    value_targets: Vec<ValueTarget>,
     named_labels: HashMap<String, BasicBlockId>,
     functions: Vec<MirBody>,
 }
@@ -58,6 +143,7 @@ impl<'a> MirBuilder<'a> {
             parent_scopes: Vec::new(),
             upvalues: Vec::new(),
             loops: Vec::new(),
+            value_targets: Vec::new(),
             named_labels: HashMap::new(),
             functions: Vec::new(),
         }
@@ -222,7 +308,7 @@ impl<'a> MirBuilder<'a> {
         matches!(
             expr.kind,
             ThirExprKind::Call { .. } | ThirExprKind::MethodCall { .. } | ThirExprKind::Vararg
-        )
+        ) && ValueBlock::of(expr).is_none()
     }
 
     fn last_spreads(args: &[ThirExpr]) -> bool {
@@ -456,12 +542,48 @@ impl<'a> MirBuilder<'a> {
         }
     }
 
+    /// Lowers a [`ValueBlock`] in place: every `return` assigns `dst` and jumps
+    /// to the end of the block.
+    fn lower_value_block(&mut self, block: &ValueBlock, dst: LocalId) {
+        let line = self.current_line;
+        let mut bound = Vec::with_capacity(block.params.len());
+        for (param, arg) in block.params.iter().zip(block.args) {
+            if !param.variadic {
+                let ty = self.binding_type(param.binding, &param.ty);
+                let local =
+                    self.alloc_local(LocalKind::Var, Some(param.name.clone()), ty, param.binding);
+                self.lower_expr(arg, Some(local));
+                bound.push((param.name.clone(), local));
+            }
+        }
+        // Bound only now: the arguments belong to the scope outside.
+        self.enter_scope();
+        for (name, local) in bound {
+            self.bind_local(name, local);
+        }
+        let join_bb = self.alloc_bb();
+        self.value_targets.push(ValueTarget { dst, join_bb });
+        for stmt in block.body {
+            self.lower_stmt(stmt);
+        }
+        self.value_targets.pop();
+        self.exit_scope();
+        // Reached only when `error` returns, which it does not.
+        self.emit_assign(dst, Rvalue::Use(Operand::Constant(MirConst::Nil)));
+        self.finish_and_switch(TerminatorKind::Goto(join_bb), join_bb);
+        self.current_line = line;
+    }
+
     fn lower_expr(&mut self, expr: &ThirExpr, target: Option<LocalId>) -> LocalId {
         // Lowered as a single value, which keeps only the first result.
         if let ThirExprKind::Paren(inner) = &expr.kind {
             return self.lower_expr(inner, target);
         }
         let dst = target.unwrap_or_else(|| self.alloc_temp(expr.ty.clone()));
+        if let Some(block) = ValueBlock::of(expr) {
+            self.lower_value_block(&block, dst);
+            return dst;
+        }
         match &expr.kind {
             ThirExprKind::Literal(lit) => {
                 self.emit_assign(
@@ -1392,7 +1514,7 @@ impl<'a> MirBuilder<'a> {
                 let ctrl = self.alloc_temp(NeyukiType::Any);
 
                 match &source.kind {
-                    ThirExprKind::Call { callee, args } => {
+                    ThirExprKind::Call { callee, args } if ValueBlock::of(source).is_none() => {
                         let callee_local = self.lower_expr(callee, Some(base));
                         let arg_ops: Vec<Operand> = args
                             .iter()
@@ -1486,6 +1608,12 @@ impl<'a> MirBuilder<'a> {
                 }
             }
             ThirStmtKind::Return(exprs) => {
+                if let Some(ValueTarget { dst, join_bb }) = self.value_targets.last().copied() {
+                    self.lower_expr(&exprs[0], Some(dst));
+                    let dead = self.alloc_bb();
+                    self.finish_and_switch(TerminatorKind::Goto(join_bb), dead);
+                    return;
+                }
                 if let Some((last, fixed)) = exprs.split_last()
                     && Self::is_multi_value(last)
                 {

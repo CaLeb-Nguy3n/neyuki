@@ -1,0 +1,157 @@
+-- `if` and `match` expressions and `?.` chains are branches of the function
+-- around them wherever they stand, and struct literals are built in place.
+-- Neither may change what a program does.
+
+local function count(...) return select("#", ...) end
+local function same(...) return ... end
+
+local log = {}
+local function note(name, value)
+    log[#log + 1] = name
+    return value
+end
+local function logged()
+    local text = table.concat(log, ",")
+    log = {}
+    return text
+end
+
+-- Every position gives the value of the branch taken
+local yes, no = true, false
+local typed: number = if yes then 1 else 2
+const fixed = if no then 1 else 2
+local sum = 10
+sum += if yes then 5 else 6
+assert(typed == 1 and fixed == 2 and sum == 15, "declarations and assignments")
+local a, b, c = if yes then 1 else 2, if no then 1 else 2
+assert(a == 1 and b == 2 and c == nil, "one value each in a list")
+a, b = if yes then b else a, if yes then a else b
+assert(a == 2 and b == 1, "a swap reads both before it writes")
+local t = { if yes then 1 else 2, k = if no then 1 else 2, if yes then same(7, 8) else 0 }
+assert(#t == 2 and t[1] == 1 and t[2] == 7 and t.k == 2, "table entries")
+t[if yes then "p" else "q"] = if no then 0 else 9
+assert(t.p == 9, "an index and the value stored there")
+assert(same(if no then 1 else same(3, 4)) == 3, "an argument")
+assert(count(if yes then same(1, 2) else 0) == 1, "a last argument is one value")
+assert(count(if yes then nil else 0) == 1, "even when it is nil")
+assert(count((nil)?.x) == 1, "and so is a chain on nil")
+local text = `<{if yes then "in" else "out"}>`
+assert(text == "<in>", "interpolation")
+local v = 3
+local v = if v > 2 then v * 2 else v
+assert(v == 6, "a local may read the one it hides")
+local n = 0
+while if n < 3 then true else false do n += 1 end
+assert(n == 3, "a loop condition")
+n = 0
+repeat local done = n >= 2 n += 1 until if done then true else false
+assert(n == 3, "a repeat condition sees the body's locals")
+for i = if yes then 2 else 0, if no then 0 else 3 do n += i end
+assert(n == 8, "loop bounds")
+n = 0
+for x in if yes then coroutine.wrap(function() coroutine.yield(4) end) else nil do n += x end
+assert(n == 4, "a loop source")
+
+-- Order and laziness
+local r = same(note("a", 1), if note("c", yes) then note("t", 2) else note("e", 3), note("z", 4))
+assert(logged() == "a,c,t,z", "one branch runs, between its neighbours")
+local before = 1
+local function bump() before += 1 return before end
+assert(before + (if bump() == 2 then 10 else 0) + before == 13, "a call in the condition changes a captured local")
+
+-- Nesting
+local function grade(x)
+    return "g" .. (if x > 8 then "a" elseif x > 5 then (if x > 7 then "b" else "c") else match x { case 1: "one", default: "f" })
+end
+assert(grade(9) .. grade(8) .. grade(6) .. grade(1) .. grade(2) == "gagbgcgonegf", "nested branches")
+
+-- `...` is the enclosing function's
+local function first(flag, ...)
+    return count(if flag then ... else 0), (if flag then ... else 0), (({ ... })?.[2])
+end
+local c1, c2, c3 = first(true, 5, 6)
+assert(c1 == 1 and c2 == 5 and c3 == 6, "varargs inside a branch")
+
+-- A closure made in a branch keeps the variables of its own iteration
+local fns = {}
+for i = 1, 3 do
+    fns[i] = same(match i * 10 { case x if x > 10: function() x += 1 return x end, default: function() return i end })
+end
+assert(fns[1]() == 1 and fns[2]() == 21 and fns[2]() == 22 and fns[3]() == 31, "captured pattern names")
+
+-- `return`, `break` and `continue` of the code around still work
+local function find(list, want)
+    for i, x in ipairs(list) do
+        if (if x == nil then false else x == want) then return if i > 1 then i else "first" end
+    end
+end
+assert(find({ 4, 5 }, 5) == 2 and find({ 4 }, 4) == "first" and find({}, 1) == nil, "return around a value")
+
+-- Errors
+local ok, err = try(function() return same(match 5 { case 1: "one" }) end)
+assert(not ok and tostring(err):find("no case of the match expression", 1, true), "no case matched")
+ok, err = try(function() local q = {} return same(q?.a.b) end)
+assert(not ok, "only the receiver of ?. may be nil")
+
+-- Optional chains
+local deep = { a = { b = { c = 5 }, get = function(self, k) return self[k] end } }
+assert(same(deep?.a?.b.c) == 5 and same(deep?.x?.b.c) == nil, "chains")
+assert(deep.a?:get("b").c == 5 and deep.x?:get(note("arg", "b")) == nil, "method chains")
+assert(logged() == "", "a nil receiver skips the arguments")
+assert(deep?.[if yes then "a" else "b"]?.b.c == 5, "a branch inside a chain")
+
+-- Struct literals -----------------------------------------------------------
+
+local made = 0
+local function serial() made += 1 return made end
+struct P {
+    x: number,
+    y: number = 7,
+    z: number = -1,
+    note: string?,
+    tags: {string} = {},
+}
+struct Q { id: number = serial(), v: any }
+
+local p = P { y = note("y", 2), x = note("x", 1) }
+assert(logged() == "y,x", "values run in the order they are written")
+assert(tostring(p):find("P { x = 1, y = 2, z = -1, tags = ", 1, true) == 1, tostring(p))
+local keys = {}
+for k, _ in pairs(P { note = same("n"), y = same(1), x = same(3) }) do keys[#keys + 1] = k end
+local by_new = {}
+for k, _ in pairs(P.new(3, 1, nil, "n")) do by_new[#by_new + 1] = k end
+assert(table.concat(keys, ",") == table.concat(by_new, ","), "both constructors set the fields in one order")
+assert(P.is(p) and getmetatable(p) == P, "it is an instance")
+assert((P { x = same(1), y = same(nil) }).y == 7, "a nil value takes the default")
+assert((P { x = same(1), y = nil }).y == 7, "so does a literal nil")
+assert((P { x = same(1), note = same(nil) }).note == nil, "an optional field may be nil")
+assert((Q { v = same(false), id = 0 }).v == false, "false is a value")
+assert((P { x = 1 }).tags != (P { x = 1 }).tags, "a table default is new each time")
+assert((Q { v = 1 }).id == 1 and (Q { v = 1 }).id == 2, "a computed default runs each time")
+assert((Q { v = 1, id = same(nil) }).id == 3 and (Q { v = 1, id = same(9) }).id == 9 and made == 3, "and only when needed")
+ok, err = try(function() return P { x = same(nil), y = note("y", 1) } end)
+assert(not ok and tostring(err):find("missing field 'x' of struct P", 1, true), tostring(err))
+assert(logged() == "y", "every value runs once before the error")
+ok = try(function() p["other"] = 1 end)
+assert(not ok, "instances stay sealed")
+assert(count(P { x = 1 }) == 1 and count(P { x = same(1) }) == 1, "one value")
+local nest = Q { v = P { x = P { x = same(4) }, y = 1 } }
+assert(nest.v.x.x == 4, "literals nest")
+
+-- A replaced `new` or `__call` is respected
+struct R { x: number }
+R.new = function() return "other" end
+assert((R { x = same(1) }).x == 1, "a literal does not go through new")
+struct S { x: number }
+setmetatable(S, { __call = function(_, f) return f.x + 1 end })
+assert(S { x = same(1) } == 2, "a struct with another __call uses it")
+
+-- A name that means something else is not the struct
+local function build(T) return T { x = 1 } end
+assert(build(function(f) return f.x end) == 1, "a parameter")
+do
+    struct T { x: number }
+    assert((T { x = same(1) }).x == 1)
+end
+
+print("[pass] value blocks")

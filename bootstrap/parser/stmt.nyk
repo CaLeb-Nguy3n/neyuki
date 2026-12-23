@@ -460,7 +460,9 @@ local function parse_struct(parser, exported: boolean, at: int)
     parser:expect_symbol_or_recover("}")
 
     local initializer = lower_struct(parser, name_tok.value, fields, defaults)
-    return Stmt.Local(name_tok.value, true, false, nil, initializer, NodeId.next())
+    local id = NodeId.next()
+    parser.structs[id] = fields
+    return Stmt.Local(name_tok.value, true, false, nil, initializer, id)
 end
 
 -- Statements --------------------------------------------------------------

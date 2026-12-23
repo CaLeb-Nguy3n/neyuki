@@ -4204,3 +4204,12 @@ bounded("cycles")
         run.stderr
     );
 }
+
+#[test]
+fn value_blocks_and_struct_literals_match_the_vm() {
+    check_extern_case(
+        "value_blocks",
+        include_str!("value_blocks.nyk"),
+        Expect::SameAsVm,
+    );
+}

@@ -9,6 +9,7 @@
 local Parser = require("parser/mod")
 local NormalizeM = require("compiler/normalize")
 local ImportAllM = require("compiler/import_all")
+local StructLiterals = require("compiler/struct_literals")
 local FoldM = require("compiler/constant_fold")
 local HirM = require("compiler/hir")
 local ThirM = require("compiler/thir")
@@ -30,11 +31,14 @@ local function render_errors(chunk: string, errors: {any}): string
     return table.concat(lines, "\n")
 end
 
--- Parses `source` into statements and their start lines, or returns nil
--- and the rendered syntax errors.
+-- Parses `source` into statements, their start lines and the structs they
+-- declare, or returns nil and the rendered syntax errors.
 function CompilerM.parse(source: string, chunk: string)
+    local structs = {}
     local ok, stmts, spans, _attrs, errors = pcall(function()
-        return Parser.new(source):parse_program_with_recovery()
+        local parser = Parser.new(source)
+        structs = parser.structs
+        return parser:parse_program_with_recovery()
     end)
     if not ok then
         return nil, `{chunk}:1:1: {tostring(stmts)}`
@@ -56,12 +60,13 @@ function CompilerM.parse(source: string, chunk: string)
     if #errors > 0 then
         return nil, render_errors(chunk, errors)
     end
-    return stmts, spans:start_lines()
+    return stmts, spans:start_lines(), structs
 end
 
 -- Compiles parsed statements to a `Proto` at "O0" or "O1".
-function CompilerM.lower(stmts: {any}, lines, opt_level: string)
+function CompilerM.lower(stmts: {any}, lines, structs, opt_level: string)
     if opt_level == "O1" then
+        stmts = StructLiterals.build_struct_literals(stmts, structs)
         stmts = FoldM.fold_program(stmts)
     end
     local hir = HirM.lower_ast(stmts, lines, opt_level)
@@ -79,9 +84,9 @@ end
 -- Compiles `source` to a `Proto` whose source is `chunk`, or returns nil
 -- and an error message.
 function CompilerM.compile_program(source: string, chunk: string, opt_level: string)
-    local stmts, lines = CompilerM.parse(source, chunk)
+    local stmts, lines, structs = CompilerM.parse(source, chunk)
     if stmts == nil then return nil, lines end
-    local proto, err = CompilerM.lower(stmts, lines, opt_level)
+    local proto, err = CompilerM.lower(stmts, lines, structs, opt_level)
     if proto == nil then return nil, err end
     ProtoM.set_source(proto, chunk)
     return proto

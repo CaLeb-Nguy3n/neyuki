@@ -245,7 +245,7 @@ Only a `nil` receiver stops the chain, not `false`, and only what follows the `?
 
 A chain is not a place to assign to: `a?.b = 1` and `a?.b++` are syntax errors.
 
-It is lowered like an `if` expression, to a function called on the spot that returns `nil` when its receiver is `nil`.
+It is compiled like an `if` expression, to a branch that gives `nil` when its receiver is `nil`.
 
 ## Control flow
 
@@ -396,7 +396,7 @@ An `if` expression has one expression in each branch and no `end`. The `else` is
 
 A `match` expression takes the same patterns and guards as the statement, and each case has one expression, which ends at the next line or at a `,`. Both `match x { ... }` and `match x ... end` work. A value that fits no case and has no `default` is a runtime error (`no case of the match expression on line N matched`) instead of `nil`. `neyuki lint` reports the same unreachable and non-exhaustive cases as for the statement. A name `match` that is followed by something other than a subject (`match = 1`, `match(x)`) is still an ordinary name.
 
-The type of either is the union of the types of its branches. They are lowered to an `if` statement in a function that is called on the spot, so `return`, `break` and `continue` cannot be used inside them, and a literal condition (`if true then a else b`) is folded to its branch.
+The type of either is the union of the types of its branches. Their branches are expressions, so `return`, `break` and `continue` cannot be used inside them, and a literal condition (`if true then a else b`) is folded to its branch. They are compiled to plain branches wherever they are written, with no function call, so they cost the same as the `if` statement that assigns a variable.
 
 ## Functions
 
@@ -496,7 +496,7 @@ end
 
 A struct is scoped like any local: one declared in a block hides an outer struct of the same name, and its type does too. `export struct Name { ... }` is allowed at the top level of a file and marks the struct as a type of the module for tooling, like `export type`; the module still has to return the struct (`return { Vector = Vector }`) for others to use it. `struct` is a keyword only at the start of `struct <Name> {`; `local struct = 1` and `struct(x)` mean what they always did.
 
-A struct is a table underneath, so it works the same on the VM and in native builds. The declaration is lowered to a table that is also the metatable of its instances, with `__index` set to itself, a `__newindex` that refuses undeclared fields, `__tostring`, `new`, `is` and a `__call` that reads the table passed to it. A declared layout is also what a future native backend can use to keep fields in slots instead of hashed keys; nothing relies on it yet.
+A struct is a table underneath, so it works the same on the VM and in native builds. The declaration is lowered to a table that is also the metatable of its instances, with `__index` set to itself, a `__newindex` that refuses undeclared fields, `__tostring`, `new`, `is` and a `__call` that reads the table passed to it. A literal `Name { ... }` in the file that declares the struct is built directly, without that call, when its fields are written out and every field it leaves out is optional or has a default made only of literals and tables; `Name.new(...)`, `Name(t)` and structs from other modules go through the constructor. The result is the same either way. A declared layout is also what a future native backend can use to keep fields in slots instead of hashed keys; nothing relies on it yet.
 
 ### Metatables
 

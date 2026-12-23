@@ -5,10 +5,10 @@ pub mod builtins_folding;
 pub mod constant_fold;
 pub mod cost_model;
 pub mod hir;
-pub mod inline_value_blocks;
 pub mod ir;
 pub mod llvm;
 pub mod mir;
+pub mod struct_literals;
 pub mod thir;
 pub mod value_tracking;
 
@@ -236,7 +236,12 @@ pub fn compile_program(source: &str, chunk: &str, options: Options) -> Result<Pr
             Some(&parsed.matches),
         )?;
     }
-    let mut proto = lower(&parsed.stmts, Some(parsed.lines), options)?;
+    let mut proto = lower(
+        &parsed.stmts,
+        Some(parsed.lines),
+        Some(&parsed.matches),
+        options,
+    )?;
     proto.set_source(Rc::from(chunk));
     Ok(proto)
 }
@@ -316,24 +321,38 @@ fn check(
 /// Checks and compiles statements (without line information).
 pub fn try_compile_to_proto(statements: &[Stmt]) -> Result<Proto, String> {
     check(statements, "", "<anon>", None, None, None)?;
-    lower(statements, None, Options::RUN)
+    lower(statements, None, None, Options::RUN)
 }
 
 /// Compiles statements without checking them.
 pub fn compile_bundled_to_proto(statements: &[Stmt]) -> Result<Proto, String> {
-    lower(statements, None, Options::UNCHECKED)
+    lower(statements, None, None, Options::UNCHECKED)
+}
+
+/// The tree the later stages lower: at `-O1`, `statements` with struct
+/// literals built in place and constants folded. `matches` says which locals
+/// are structs; without it none are known.
+fn optimize_ast(
+    mut stmts: Vec<Stmt>,
+    matches: Option<&crate::ast::matching::MatchPool>,
+    opt_level: OptLevel,
+) -> Vec<Stmt> {
+    if opt_level != OptLevel::O1 {
+        return stmts;
+    }
+    if let Some(matches) = matches {
+        struct_literals::build_struct_literals(&mut stmts, matches);
+    }
+    fold_program(stmts)
 }
 
 fn lower(
     statements: &[Stmt],
     lines: Option<Rc<HashMap<NodeId, u32>>>,
+    matches: Option<&crate::ast::matching::MatchPool>,
     options: Options,
 ) -> Result<Proto, String> {
-    let stmts = if options.opt_level == OptLevel::O1 {
-        fold_program(statements.to_vec())
-    } else {
-        statements.to_vec()
-    };
+    let stmts = optimize_ast(statements.to_vec(), matches, options.opt_level);
     let hir_module = hir::lower_ast(&stmts, lines.as_deref(), options.opt_level);
     let thir_module = thir::lower_hir_to_thir(&hir_module);
     let mut mir_program = mir::lower_thir_to_mir(&thir_module, options.keep_locals);
@@ -350,11 +369,7 @@ fn lower(
 
 /// Dumps the HIR representation of `statements` under explicit `options`.
 pub fn dump_hir_with_options(statements: &[Stmt], options: Options) -> String {
-    let stmts = if options.opt_level == OptLevel::O1 {
-        fold_program(statements.to_vec())
-    } else {
-        statements.to_vec()
-    };
+    let stmts = optimize_ast(statements.to_vec(), None, options.opt_level);
     let hir_module = hir::lower_ast(&stmts, None, options.opt_level);
     hir::dump_hir(&hir_module)
 }
@@ -362,11 +377,7 @@ pub fn dump_hir_with_options(statements: &[Stmt], options: Options) -> String {
 /// Parses `source` and dumps its HIR with resolved source line numbers.
 pub fn dump_hir_source_with_options(source: &str, options: Options) -> Result<String, String> {
     let parsed = parse(source)?;
-    let stmts = if options.opt_level == OptLevel::O1 {
-        fold_program(parsed.stmts)
-    } else {
-        parsed.stmts
-    };
+    let stmts = optimize_ast(parsed.stmts, Some(&parsed.matches), options.opt_level);
     let hir_module = hir::lower_ast(&stmts, Some(parsed.lines.as_ref()), options.opt_level);
     Ok(hir::dump_hir(&hir_module))
 }
@@ -374,11 +385,7 @@ pub fn dump_hir_source_with_options(source: &str, options: Options) -> Result<St
 /// Parses `source` and dumps its typed HIR (THIR) with bindings and inferred types.
 pub fn dump_thir_source_with_options(source: &str, options: Options) -> Result<String, String> {
     let parsed = parse(source)?;
-    let stmts = if options.opt_level == OptLevel::O1 {
-        fold_program(parsed.stmts)
-    } else {
-        parsed.stmts
-    };
+    let stmts = optimize_ast(parsed.stmts, Some(&parsed.matches), options.opt_level);
     let hir_module = hir::lower_ast(&stmts, Some(parsed.lines.as_ref()), options.opt_level);
     let thir_module = thir::lower_hir_to_thir(&hir_module);
     Ok(thir::dump_thir(&thir_module))
@@ -387,11 +394,7 @@ pub fn dump_thir_source_with_options(source: &str, options: Options) -> Result<S
 /// Parses `source` and dumps its CFG-based MIR after MIR optimization for `options.opt_level`.
 pub fn dump_mir_source_with_options(source: &str, options: Options) -> Result<String, String> {
     let parsed = parse(source)?;
-    let stmts = if options.opt_level == OptLevel::O1 {
-        fold_program(parsed.stmts)
-    } else {
-        parsed.stmts
-    };
+    let stmts = optimize_ast(parsed.stmts, Some(&parsed.matches), options.opt_level);
     let hir_module = hir::lower_ast(&stmts, Some(parsed.lines.as_ref()), options.opt_level);
     let thir_module = thir::lower_hir_to_thir(&hir_module);
     let mut mir_program = mir::lower_thir_to_mir(&thir_module, options.keep_locals);
@@ -417,11 +420,7 @@ pub fn compile_source_to_mir(
             Some(&parsed.matches),
         )?;
     }
-    let stmts = if options.opt_level == OptLevel::O1 {
-        fold_program(parsed.stmts)
-    } else {
-        parsed.stmts
-    };
+    let stmts = optimize_ast(parsed.stmts, Some(&parsed.matches), options.opt_level);
     let hir_module = hir::lower_ast(&stmts, Some(parsed.lines.as_ref()), options.opt_level);
     let thir_module = thir::lower_hir_to_thir(&hir_module);
     let mut mir_program = mir::lower_thir_to_mir(&thir_module, options.keep_locals);
@@ -453,11 +452,7 @@ pub fn dump_ir(statements: &[Stmt]) -> String {
 
 /// The IR of a program before and after optimization under explicit `options`.
 pub fn dump_ir_with_options(statements: &[Stmt], options: Options) -> String {
-    let stmts = if options.opt_level == OptLevel::O1 {
-        fold_program(statements.to_vec())
-    } else {
-        statements.to_vec()
-    };
+    let stmts = optimize_ast(statements.to_vec(), None, options.opt_level);
     let hir_module = hir::lower_ast(&stmts, None, options.opt_level);
     let thir_module = thir::lower_hir_to_thir(&hir_module);
     let mut mir_program = mir::lower_thir_to_mir(&thir_module, options.keep_locals);
