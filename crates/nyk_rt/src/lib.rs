@@ -100,6 +100,7 @@ mod jsonlib;
 mod mathlib;
 mod netlib;
 mod oslib;
+mod single_instance;
 mod stdlib;
 mod strlib;
 mod tablelib;

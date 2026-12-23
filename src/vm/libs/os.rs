@@ -13,6 +13,7 @@ use jiff::{SignedDuration, Timestamp, Zoned, civil};
 use crate::vm::machine::VM;
 use crate::vm::value::{Value, ValueView, VmTable};
 
+mod single_instance;
 mod storage;
 
 fn os_clock(_vm: &mut VM, _args: &[Value]) -> Result<Vec<Value>, String> {
@@ -194,6 +195,10 @@ static SCRIPT_ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new(
 /// `os.args`. Only the first call has an effect.
 pub fn set_script_args(args: Vec<String>) {
     let _ = SCRIPT_ARGS.set(args);
+}
+
+pub(super) fn script_args() -> Vec<String> {
+    SCRIPT_ARGS.get().cloned().unwrap_or_default()
 }
 
 /// The script's command-line arguments as a new list of strings.
@@ -448,6 +453,10 @@ pub fn create_os_lib() -> Value {
     table.set_str(
         "spawn",
         crate::native!("os.spawn", crate::vm::libs::net::os_spawn),
+    );
+    table.set_str(
+        "singleInstance",
+        crate::native!("os.singleInstance", single_instance::os_single_instance),
     );
     table.set_str(
         "dataDir",

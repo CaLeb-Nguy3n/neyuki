@@ -2,9 +2,10 @@
 //! messages (`src/vm/libs/os.rs` and `src/vm/libs/os/storage.rs`).
 //!
 //! A native executable has no sandbox, so nothing here asks for a
-//! permission, and no task scheduler, so `os.run` and `os.sleep` block the
-//! program. `os.spawn`, `os.protect` and `os.unprotect` (process streams
-//! and the OS keychain) are not available yet: calling them is an error.
+//! permission. `os.run` and `os.sleep` block the program, while `os.spawn` and
+//! `os.singleInstance` offload waits to the background worker pool. `os.protect`
+//! and `os.unprotect` (the OS keychain) are not available yet: calling them is
+//! an error.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -421,7 +422,7 @@ enum DirKind {
 
 /// Rejects app names that would not stay a single directory below the base,
 /// as the VM does.
-fn check_app_name(name: &str) -> Result<(), String> {
+pub(crate) fn check_app_name(name: &str) -> Result<(), String> {
     let bad = |why: &str| Err(format!("appName {}, got '{}'", why, name.escape_debug()));
     if name.is_empty() {
         return Err("appName must not be empty".to_string());
@@ -532,6 +533,10 @@ pub(crate) fn cache_dir(args: &[NykVal]) -> Res {
 
 pub(crate) fn spawn(args: &[NykVal]) -> Res {
     crate::netlib::os_spawn(args)
+}
+
+pub(crate) fn single_instance(args: &[NykVal]) -> Res {
+    crate::single_instance::os_single_instance(args)
 }
 
 pub(crate) fn protect(_args: &[NykVal]) -> Res {
