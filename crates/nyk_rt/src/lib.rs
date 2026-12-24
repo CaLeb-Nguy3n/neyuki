@@ -13,7 +13,8 @@
 //! `buffer`, `os`, `coroutine`, `task`, `bit`, `utf8` and `json` libraries (see
 //! `stdlib.rs`), the natives that the bundled `@neyuki/io`, `@neyuki/fs`,
 //! `@neyuki/net`, `@neyuki/crypto`, `@neyuki/http`, `@neyuki/toml`,
-//! `@neyuki/csv` and `@neyuki/yaml` modules are written on, assets embedded in
+//! `@neyuki/csv`, `@neyuki/yaml` and `@neyuki/ffi` modules are written on,
+//! assets embedded in
 //! the executable (see `fslib.rs`), `require` of the modules the program was
 //! built with and of native packages (see `extlib.rs`) work.
 //!
@@ -93,6 +94,7 @@ mod corolib;
 mod cryptolib;
 mod csvlib;
 mod extlib;
+mod ffilib;
 mod fields;
 mod fslib;
 mod gc;
@@ -694,7 +696,7 @@ fn native_require(args: &[NykVal]) -> Cow<'_, [NykVal]> {
             "cannot find module '{}': it is not compiled into this executable (a native build \
              has the modules that require() names with a constant string or a constant start, \
              the native packages it requires, the math, string, table, buffer, os, \
-             coroutine, task, bit, utf8 and json libraries, @neyuki/io, @neyuki/fs, @neyuki/net, @neyuki/crypto, @neyuki/http, @neyuki/toml, @neyuki/csv and @neyuki/yaml, but no other \
+             coroutine, task, bit, utf8 and json libraries, @neyuki/io, @neyuki/fs, @neyuki/net, @neyuki/crypto, @neyuki/http, @neyuki/toml, @neyuki/csv, @neyuki/yaml and @neyuki/ffi, but no other \
              standard library modules yet)",
             String::from_utf8_lossy(name_bytes)
         ));

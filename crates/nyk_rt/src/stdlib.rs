@@ -3,9 +3,9 @@
 //! libraries, which are globals and what `require("math")`
 //! or `require("@neyuki/math")` return, as in the VM; and the natives
 //! (`__io_*`, `__fs_*`, `__net_*`, `__crypto_*`, `__http_*`, `__toml_*`,
-//! `__csv_*`, `__yaml_*`) that the bundled `lib/*.nyk` modules are written on,
-//! which the compiler builds in like any other module when a script requires
-//! them.
+//! `__csv_*`, `__yaml_*`, `__ffi_*`) that the bundled `lib/*.nyk` modules are
+//! written on, which the compiler builds in like any other module when a script
+//! requires them.
 //!
 //! Every function here is a native (tag `TAG_NATIVE`) whose index follows
 //! the core builtins (see `native_entry`). A library is a frozen table of
@@ -18,8 +18,8 @@ use std::collections::HashMap;
 use crate::args::{set_field, table_of};
 use crate::{Func, NATIVES, NativeEntry, NykVal, Table};
 use crate::{
-    bitlib, bufferlib, corolib, cryptolib, csvlib, fslib, httplib, iolib, jsonlib, mathlib, netlib,
-    oslib, single_instance, strlib, tablelib, tasklib, tomllib, utf8lib, yamllib,
+    bitlib, bufferlib, corolib, cryptolib, csvlib, ffilib, fslib, httplib, iolib, jsonlib, mathlib,
+    netlib, oslib, single_instance, strlib, tablelib, tasklib, tomllib, utf8lib, yamllib,
 };
 
 /// A library function: `"<lib>.<name>"` goes into that library's table.
@@ -297,6 +297,22 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     intrinsic!("__yaml_decode_all", yamllib::decode_all),
     intrinsic!("__yaml_encode", yamllib::encode),
     intrinsic!("__yaml_null", yamllib::null),
+    // @neyuki/ffi
+    intrinsic!("__ffi_open", ffilib::open),
+    intrinsic!("__ffi_call", ffilib::call),
+    intrinsic!("__ffi_close", ffilib::close),
+    intrinsic!("__ffi_load_extension", ffilib::load_extension),
+    intrinsic!("__ffi_ext_call", ffilib::ext_call),
+    intrinsic!("__ffi_target", ffilib::target),
+    intrinsic!("__ffi_alloc", ffilib::alloc),
+    intrinsic!("__ffi_free", ffilib::free),
+    intrinsic!("__ffi_read", ffilib::read),
+    intrinsic!("__ffi_write", ffilib::write),
+    intrinsic!("__ffi_read_cstring", ffilib::read_cstring),
+    intrinsic!("__ffi_read_unsafe", ffilib::read_unsafe),
+    intrinsic!("__ffi_write_unsafe", ffilib::write_unsafe),
+    intrinsic!("__ffi_read_cstring_unsafe", ffilib::read_cstring_unsafe),
+    intrinsic!("__ffi_sizeof", ffilib::sizeof),
 ];
 
 static NET_NATIVES: &[NativeEntry] = &[

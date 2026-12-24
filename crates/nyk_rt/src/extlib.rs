@@ -152,6 +152,8 @@ struct NativeLib {
     package: String,
     file_name: String,
     data: &'static [u8],
+    /// Its slot in `Registry::closed` and owner id in `Registry::services`.
+    lib_id: usize,
     /// Its module table, once loaded.
     module: Option<NykVal>,
 }
@@ -170,7 +172,8 @@ struct Registry {
     by_name: HashMap<Vec<u8>, usize>,
     fns: Vec<BoundFn>,
     closed: Vec<bool>,
-    services: HashMap<Vec<u8>, usize>,
+    /// Service name -> `(owning lib_id, vtable ptr)`.
+    services: HashMap<Vec<u8>, (usize, usize)>,
     waker: Option<(WakeFn, *mut c_void)>,
 }
 
@@ -211,13 +214,15 @@ pub unsafe extern "C-unwind" fn __nyk_native_module(
         {
             Some(index) => index,
             None => {
+                let lib_id = r.closed.len();
+                r.closed.push(false);
                 r.libs.push(NativeLib {
                     package,
                     file_name: file,
                     data,
+                    lib_id,
                     module: None,
                 });
-                r.closed.push(false);
                 r.libs.len() - 1
             }
         };
@@ -233,11 +238,16 @@ pub(crate) fn require(name: &[u8]) -> Option<NykVal> {
     if let Some(module) = REGISTRY.with_borrow(|r| r.libs[index].module) {
         return Some(module);
     }
-    let (package, file_name, data) = REGISTRY.with_borrow(|r| {
+    let (package, file_name, data, lib_id) = REGISTRY.with_borrow(|r| {
         let lib = &r.libs[index];
-        (lib.package.clone(), lib.file_name.clone(), lib.data)
+        (
+            lib.package.clone(),
+            lib.file_name.clone(),
+            lib.data,
+            lib.lib_id,
+        )
     });
-    let module = load(index, &file_name, data).unwrap_or_else(|err| {
+    let module = load(lib_id, &file_name, data).unwrap_or_else(|err| {
         fail(&format!(
             "cannot load {}'s native library: {}",
             package, err
@@ -386,9 +396,12 @@ fn load(index: usize, file_name: &str, data: &[u8]) -> Result<NykVal, String> {
     run_init(index, init)
 }
 
-/// Runs an extension's init function and builds the table of what it
-/// registered: one function per export and `close`, frozen.
-fn run_init(index: usize, init: InitFn) -> Result<NykVal, String> {
+/// Runs an extension's init function and registers its services and exports.
+/// When `existing_lib_id` is `None`, allocates a fresh slot in `closed`.
+fn init_exports(
+    existing_lib_id: Option<usize>,
+    init: InitFn,
+) -> Result<(usize, Vec<(String, usize)>), String> {
     let mut ctx = RegisterContext {
         exports: Vec::new(),
         services: Vec::new(),
@@ -404,26 +417,64 @@ fn run_init(index: usize, init: InitFn) -> Result<NykVal, String> {
             status
         ));
     }
-    let mut table = Table::default();
-    REGISTRY.with_borrow_mut(|r| {
+    let mut exports = Vec::with_capacity(ctx.exports.len());
+    let lib_id = REGISTRY.with_borrow_mut(|r| {
+        let lib_id = existing_lib_id.unwrap_or_else(|| {
+            let id = r.closed.len();
+            r.closed.push(false);
+            id
+        });
         for (name, ptr) in ctx.services {
-            r.services.insert(name, ptr as usize);
+            r.services.insert(name, (lib_id, ptr as usize));
         }
         for (name, func, user_data) in ctx.exports {
             r.fns.push(BoundFn {
                 func,
                 user_data,
-                lib: index,
+                lib: lib_id,
             });
-            let id = r.fns.len() - 1;
-            // A string key is never nil or NaN.
-            let _ = table.set(
-                NykVal::string(name.as_bytes()),
-                function(ext_trampoline, id),
-            );
+            exports.push((name, r.fns.len() - 1));
         }
+        lib_id
     });
-    set_field(&mut table, c"close", function(close_trampoline, index));
+    Ok((lib_id, exports))
+}
+
+/// Loads a native extension from `path` for `ffi.loadExtension`, returning its
+/// `extlib` library id and `(export_name, fn_id)` pairs.
+pub(crate) fn load_from_path(path: &Path) -> Result<(usize, Vec<(String, usize)>), String> {
+    let init = open_init(path)?;
+    init_exports(None, init)
+}
+
+/// Marks extension `lib_id` closed and forgets its services, returning whether
+/// it was still open. Its code stays mapped until process exit.
+pub(crate) fn close_lib(lib_id: usize) -> bool {
+    REGISTRY.with_borrow_mut(|r| {
+        let Some(slot) = r.closed.get_mut(lib_id) else {
+            return false;
+        };
+        let was_open = !std::mem::replace(slot, true);
+        if was_open {
+            r.services.retain(|_, (owner, _)| *owner != lib_id);
+        }
+        was_open
+    })
+}
+
+/// Runs an extension's init function and builds the table of what it
+/// registered: one function per export and `close`, frozen.
+fn run_init(lib_id: usize, init: InitFn) -> Result<NykVal, String> {
+    let (lib_id, exports) = init_exports(Some(lib_id), init)?;
+    let mut table = Table::default();
+    for (name, id) in exports {
+        // A string key is never nil or NaN.
+        let _ = table.set(
+            NykVal::string(name.as_bytes()),
+            function(ext_trampoline, id),
+        );
+    }
+    set_field(&mut table, c"close", function(close_trampoline, lib_id));
     table.frozen = true;
     Ok(table_of(table))
 }
@@ -478,21 +529,20 @@ unsafe extern "C-unwind" fn ext_trampoline(
     set_results(&results)
 }
 
-/// `lib.close(self)`: later calls into the library fail. Its code stays
-/// loaded, as on the VM. Returns whether it was open.
+/// `lib.close(self)`: later calls into the library fail and its services are
+/// forgotten. Its code stays loaded, as on the VM. Returns whether it was open.
 unsafe extern "C-unwind" fn close_trampoline(
     env: *const *mut NykVal,
     _args: *const NykVal,
     _argc: u32,
 ) -> u32 {
     // SAFETY: made by `function`.
-    let index = unsafe { closure_id(env) };
-    let was_open = REGISTRY.with_borrow_mut(|r| !std::mem::replace(&mut r.closed[index], true));
-    set_results(&[NykVal::bool(was_open)])
+    let lib_id = unsafe { closure_id(env) };
+    set_results(&[NykVal::bool(close_lib(lib_id))])
 }
 
 /// Calls extension function `id` with `args`.
-fn call_ext(id: usize, args: &[NykVal]) -> Result<Vec<NykVal>, String> {
+pub(crate) fn call_ext(id: usize, args: &[NykVal]) -> Result<Vec<NykVal>, String> {
     let bound = REGISTRY.with_borrow(|r| {
         let bound = *r.fns.get(id).ok_or("invalid extension function")?;
         if r.closed[bound.lib] {
@@ -1034,7 +1084,7 @@ unsafe extern "C" fn api_lookup_service(name_ptr: *const u8, name_len: usize) ->
     REGISTRY.with_borrow(|r| {
         r.services
             .get(name)
-            .map_or(std::ptr::null(), |&p| p as *const c_void)
+            .map_or(std::ptr::null(), |&(_, p)| p as *const c_void)
     })
 }
 
@@ -1240,17 +1290,19 @@ mod tests {
 
     #[test]
     fn an_extension_registers_calls_back_and_returns_values() {
-        REGISTRY.with_borrow_mut(|r| {
+        let lib_id = REGISTRY.with_borrow_mut(|r| {
+            let lib_id = r.closed.len();
+            r.closed.push(false);
             r.libs.push(NativeLib {
                 package: "@t/ext".into(),
                 file_name: "t".into(),
                 data: &[],
+                lib_id,
                 module: None,
             });
-            r.closed.push(false);
+            lib_id
         });
-        let index = REGISTRY.with_borrow(|r| r.libs.len() - 1);
-        let module = run_init(index, init).expect("init");
+        let module = run_init(lib_id, init).expect("init");
         // SAFETY: the name is registered.
         assert!(!unsafe { api_lookup_service(b"svc".as_ptr(), 3) }.is_null());
 
@@ -1281,11 +1333,13 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("invalid extension handle"), "{}", err);
-        // Closing makes later calls fail.
+        // Closing makes later calls fail and forgets its services.
         let close = field(module, "close");
         assert_eq!(call_value(close, &[module]), [NykVal::bool(true)]);
         assert_eq!(call_value(close, &[module]), [NykVal::bool(false)]);
-        let id = REGISTRY.with_borrow(|r| r.fns.iter().position(|f| f.lib == index).unwrap());
+        // SAFETY: checking that the closed library's service is gone.
+        assert!(unsafe { api_lookup_service(b"svc".as_ptr(), 3) }.is_null());
+        let id = REGISTRY.with_borrow(|r| r.fns.iter().position(|f| f.lib == lib_id).unwrap());
         assert_eq!(call_ext(id, &[]).unwrap_err(), "native extension is closed");
     }
 

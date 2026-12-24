@@ -4309,3 +4309,151 @@ fn value_blocks_and_struct_literals_match_the_vm() {
         Expect::SameAsVm,
     );
 }
+
+#[test]
+fn ffi_matches_the_vm() {
+    let extra = r#"
+local ffi = require("@neyuki/ffi")
+
+-- BigInt u64 round-trip and raw/unsafe helpers on a live allocation.
+local p = ffi.alloc(24)
+ffi.write(p, "u64", 18446744073709551610, 0)
+print(ffi.read(p, "u64", 0))
+ffi.writeUnsafe(p, "i32", -321, 8)
+print(ffi.readUnsafe(p, "i32", 8))
+ffi.write(p, "u8", 111, 16)
+ffi.write(p, "u8", 107, 17)
+ffi.write(p, "u8", 0, 18)
+print(ffi.readCStringUnsafe(p + 16))
+print(ffi.readCString(nil), ffi.readCString(0))
+ffi.free(p)
+
+-- Error parity
+local function err(...) print(select(2, pcall(...))) end
+err(ffi.sizeof, "void")
+err(ffi.sizeof, "nope")
+err(ffi.alloc, 0)
+
+-- Windows C runtime symbols (msvcrt.dll)
+if (os.getenv("OS") != nil) then
+    local c = ffi.open("msvcrt.dll", {
+        strlen = { args = { "string" }, returns = "usize" },
+        abs = { args = { "i32" }, returns = "i32" },
+        ldexp = { args = { "f64", "i32" }, returns = "f64" },
+    })
+    print(c.strlen("neyuki"), c.abs(-77), c.ldexp(0.75, 4))
+    print(c:close(), c:close())
+    err(c.abs, 1)
+end
+"#;
+    let source = format!("{}\n{}", include_str!("ffi.nyk"), extra);
+    check_extern_case("ffi", &source, Expect::SameAsVm);
+}
+
+#[cfg(unix)]
+#[test]
+fn ffi_open_and_load_extension_match_the_vm() {
+    let Some(clang) = clang() else {
+        return;
+    };
+    if llvm_tool("opt").is_none() {
+        return;
+    }
+    let dir = scratch_dir("ffi_dynamic");
+    let ext = if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    };
+    let build_so = |name: &str| {
+        let out_path = dir.join(format!("lib{name}.{ext}"));
+        let out = Command::new(&clang)
+            .args(["-shared", "-fPIC", "-O1", "-o"])
+            .arg(&out_path)
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/native")
+                    .join(format!("{name}.c")),
+            )
+            .output()
+            .expect("run clang");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out_path
+    };
+    let demo_c = build_so("demo_c");
+    let demo_ext = build_so("demo_ext");
+    let script = dir.join("main.nyk");
+    std::fs::write(
+        &script,
+        format!(
+            r#"
+local ffi = require("@neyuki/ffi")
+local c = ffi.open({:?}, {{
+    mix = {{ args = {{ "i32", "f64", "i64", "f32", "u8", "f64" }}, returns = "f64" }},
+    scale = {{ args = {{ "f32", "i32" }}, returns = "f32" }},
+    sum8 = {{ args = {{ "i64", "i64", "i64", "i64", "i64", "i64" }}, returns = "i64" }},
+    fsum8 = {{ args = {{ "f64", "f64", "f64", "f64", "f64", "f64", "f64", "f64" }}, returns = "f64" }},
+    neg8 = {{ args = {{ "i8" }}, returns = "i8" }},
+    wrap16 = {{ args = {{ "u32" }}, returns = "u16" }},
+    minus_one = {{ returns = "i32" }},
+    is_even = {{ args = {{ "i32" }}, returns = "bool" }},
+}})
+print(c.mix(1, 2.0, 3, 4.0, 5, 6.0), c.scale(1.5, 4), c.sum8(1, 2, 3, 4, 5, 6), c.fsum8(1, 2, 3, 4, 5, 6, 7, 8))
+print(c.neg8(5), c.wrap16(65537), c.minus_one(), c.is_even(4), c.is_even(3))
+print(c:close(), c:close(), select(2, pcall(c.minus_one)))
+
+local ext = ffi.loadExtension({:?})
+print(ext.greet("native"))
+print(ext.stats({{ 4, 1.5, 9 }}))
+local doubled = ext.map({{ 1, 2, 3 }}, function(x) return x * 2 end)
+print(#doubled, doubled[1], doubled[2], doubled[3])
+local ok, err = pcall(ext.map, {{ 1 }}, function() error("nope") end)
+print(ok, string.find(tostring(err), "nope") != nil)
+local buf = buffer.fromstring("abc")
+print(ext.reverse(buf) == buf, buffer.tostring(buf))
+print(ext.readable("main.nyk"))
+local again = ext.map({{ 5 }}, function(x) ext:close() return x end)
+print(again[1], pcall(ext.greet, "late"))
+"#,
+            demo_c.display().to_string(),
+            demo_ext.display().to_string(),
+        ),
+    )
+    .expect("write script");
+
+    let vm: Run = neyuki().arg(&script).output().expect("run vm").into();
+    let exe = dir.join("app");
+    let build: Run = neyuki()
+        .args(["build", "--native", "--summary", "none"])
+        .arg(&script)
+        .arg("-o")
+        .arg(&exe)
+        .env("NEYUKI_CLANG", &clang)
+        .env("NEYUKI_RT_LIB", nyk_rt())
+        .output()
+        .expect("run neyuki build")
+        .into();
+    assert!(build.success, "{}", build.stderr);
+    assert!(!build.stderr.contains("warning"), "{}", build.stderr);
+    let native: Run = Command::new(&exe)
+        .current_dir(&dir)
+        .output()
+        .expect("run executable")
+        .into();
+    let stressed: Run = Command::new(&exe)
+        .current_dir(&dir)
+        .env("NEYUKI_GC_STRESS", "1")
+        .output()
+        .expect("run executable under gc stress")
+        .into();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(vm.success, "vm: {}", vm.stderr);
+    assert!(native.success, "native: {}", native.stderr);
+    assert!(stressed.success, "stressed: {}", stressed.stderr);
+    assert_eq!(vm.stdout, native.stdout);
+    assert_eq!(vm.stdout, stressed.stdout);
+}
