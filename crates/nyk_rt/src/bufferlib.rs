@@ -160,14 +160,13 @@ fn read_int(args: &[NykVal], size: usize, signed: bool) -> Res {
         raw[..size].copy_from_slice(&b[r]);
     }
     let unsigned = u64::from_le_bytes(raw);
-    let shift = 64 - size * 8;
     let value = if signed {
-        ((unsigned << shift) as i64) >> shift
+        let shift = 64 - size * 8;
+        NykVal::int(((unsigned << shift) as i64) >> shift)
     } else {
-        // `readu64` past `i64::MAX` would be a bignum on the VM; it wraps here.
-        unsigned as i64
+        bigint::unsigned(unsigned)
     };
-    Ok(vec![NykVal::int(value)])
+    Ok(vec![value])
 }
 
 fn write_int(args: &[NykVal], size: usize) -> Res {
@@ -412,4 +411,34 @@ pub(crate) fn frombase64(args: &[NykVal]) -> Res {
         .or_else(|_| URL_SAFE_NO_PAD.decode(s.trim()))
         .map_err(|_| invalid())?;
     Ok(vec![new_buffer(data)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readu64_above_i64_max_returns_bigint() {
+        let max_u64 = new_buffer(vec![0xff; 8]);
+        let val = readu64(&[max_u64, NykVal::int(0)]).expect("readu64")[0];
+        assert_eq!(val.tag, TAG_BIGINT);
+        assert_eq!(
+            bigint::of(val).expect("bigint").to_string(),
+            "18446744073709551615"
+        );
+
+        let hi_bit = new_buffer(vec![0x80, 0, 0, 0, 0, 0, 0, 0]);
+        let be = [hi_bit, NykVal::int(0), NykVal::bool(true)];
+        let val = readu64(&be).expect("readu64 be")[0];
+        assert_eq!(val.tag, TAG_BIGINT);
+        assert_eq!(
+            bigint::of(val).expect("bigint").to_string(),
+            "9223372036854775808"
+        );
+
+        let max_i64 = new_buffer(i64::MAX.to_le_bytes().to_vec());
+        let val = readu64(&[max_i64, NykVal::int(0)]).expect("readu64 i64::MAX")[0];
+        assert_eq!(val.tag, TAG_INT);
+        assert_eq!(val.raw, i64::MAX);
+    }
 }
