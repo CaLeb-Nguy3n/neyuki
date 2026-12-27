@@ -1,5 +1,41 @@
 //! Tokens and the tokenizer interface.
 
+pub use crate::parser::tokenizer::{DocComment, TokenizerEngine};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token {
+    pub kind: &'static str,
+    pub value: String,
+    pub line: usize,
+    pub col: usize,
+}
+
+pub struct Lexer {
+    src: String,
+}
+
+impl Lexer {
+    pub fn new(source: &str) -> Self {
+        Self {
+            src: source.to_owned(),
+        }
+    }
+
+    pub fn tokenize(&mut self) -> Result<Vec<Token>, String> {
+        let mut engine = TokenizerEngine::new(&self.src);
+        engine.tokenize()
+    }
+
+    pub fn tokenize_with_comments(&mut self) -> Result<(Vec<Token>, Vec<DocComment>), String> {
+        let mut engine = TokenizerEngine::new(&self.src);
+        engine.tokenize_with_comments()
+    }
+}
+
+pub fn is_keyword(word: &str) -> bool {
+    crate::parser::tokenizer::WordEngine::is_keyword(word)
+}
+
 #[cfg(test)]
 mod tests {
     use super::Lexer;
@@ -69,40 +105,4 @@ mod tests {
         let tokens = Lexer::new(r#""\u{1F600}\x41""#).tokenize().unwrap();
         assert_eq!(tokens[0].value, "\u{1F600}A");
     }
-}
-
-pub use crate::parser::tokenizer::{DocComment, TokenizerEngine};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Token {
-    pub kind: &'static str,
-    pub value: String,
-    pub line: usize,
-    pub col: usize,
-}
-
-pub struct Lexer {
-    src: String,
-}
-
-impl Lexer {
-    pub fn new(source: &str) -> Self {
-        Self {
-            src: source.to_owned(),
-        }
-    }
-
-    pub fn tokenize(&mut self) -> Result<Vec<Token>, String> {
-        let mut engine = TokenizerEngine::new(&self.src);
-        engine.tokenize()
-    }
-
-    pub fn tokenize_with_comments(&mut self) -> Result<(Vec<Token>, Vec<DocComment>), String> {
-        let mut engine = TokenizerEngine::new(&self.src);
-        engine.tokenize_with_comments()
-    }
-}
-
-pub fn is_keyword(word: &str) -> bool {
-    crate::parser::tokenizer::WordEngine::is_keyword(word)
 }
