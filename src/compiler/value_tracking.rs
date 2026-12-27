@@ -1,7 +1,7 @@
 //! Dataflow over IR tracking what each variable is known to hold.
 
-use num_bigint::BigInt;
-use num_traits::ToPrimitive;
+use num_bigint::{BigInt, Sign};
+use num_traits::{ToPrimitive, Zero};
 use std::collections::VecDeque;
 
 use crate::compiler::ir::block::ControlFlowGraph;
@@ -9,6 +9,7 @@ use crate::compiler::ir::inst::IrInst;
 use crate::compiler::ir::types::{IrBinaryOp, IrConstant, IrLabel, IrUnaryOp, IrVar};
 use crate::sema::types::NeyukiType;
 use crate::vm::hash::{FxHashMap, new_map, new_set};
+use crate::vm::ops::{MAX_INT_BITS, pow_result_bits};
 
 /// The value lattice for dataflow analysis and abstract interpretation.
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +35,40 @@ impl TrackedValue {
 
     pub fn is_bottom(&self) -> bool {
         matches!(self, Self::Bottom)
+    }
+
+    pub(crate) fn is_known_int(&self) -> bool {
+        matches!(
+            self,
+            Self::Const(IrConstant::Int(_)) | Self::Range { .. } | Self::KnownType(NeyukiType::Int)
+        )
+    }
+
+    pub(crate) fn is_known_float(&self) -> bool {
+        matches!(
+            self,
+            Self::Const(IrConstant::Float(_)) | Self::KnownType(NeyukiType::Float)
+        )
+    }
+
+    pub(crate) fn is_known_number(&self) -> bool {
+        self.is_known_int()
+            || self.is_known_float()
+            || matches!(self, Self::KnownType(NeyukiType::Number))
+    }
+
+    pub(crate) fn is_known_bool(&self) -> bool {
+        matches!(
+            self,
+            Self::Const(IrConstant::Bool(_)) | Self::KnownType(NeyukiType::Boolean)
+        )
+    }
+
+    pub(crate) fn is_known_string(&self) -> bool {
+        matches!(
+            self,
+            Self::Const(IrConstant::String(_)) | Self::KnownType(NeyukiType::String)
+        )
     }
 
     pub fn as_const(&self) -> Option<&IrConstant> {
@@ -123,7 +158,10 @@ impl TrackedValue {
                         max: (*max).max(i),
                     }
                 } else {
-                    Self::KnownType(NeyukiType::Number)
+                    match NeyukiType::Int.lub(&constant_type(c)) {
+                        NeyukiType::Any => Self::Bottom,
+                        ty => Self::KnownType(ty),
+                    }
                 }
             }
             (Self::NonNil, Self::NonNil) => Self::NonNil,
@@ -263,10 +301,23 @@ pub fn eval_binop(op: IrBinaryOp, lhs: &TrackedValue, rhs: &TrackedValue) -> Tra
         | IrBinaryOp::Shl
         | IrBinaryOp::Shr
         | IrBinaryOp::LShl
-        | IrBinaryOp::LShr
-        | IrBinaryOp::IDiv
-        | IrBinaryOp::Mod => TrackedValue::KnownType(NeyukiType::Int),
-        IrBinaryOp::Div => TrackedValue::KnownType(NeyukiType::Float),
+        | IrBinaryOp::LShr => TrackedValue::KnownType(NeyukiType::Int),
+        IrBinaryOp::IDiv | IrBinaryOp::Mod => {
+            if lhs.is_known_int() && rhs.is_known_int() {
+                TrackedValue::KnownType(NeyukiType::Int)
+            } else if lhs.is_known_number() && rhs.is_known_number() {
+                if lhs.is_known_float() || rhs.is_known_float() {
+                    TrackedValue::KnownType(NeyukiType::Float)
+                } else {
+                    TrackedValue::KnownType(NeyukiType::Number)
+                }
+            } else {
+                TrackedValue::Bottom
+            }
+        }
+        IrBinaryOp::Div if lhs.is_known_number() && rhs.is_known_number() => {
+            TrackedValue::KnownType(NeyukiType::Float)
+        }
         _ => TrackedValue::Bottom,
     }
 }
@@ -289,15 +340,29 @@ pub fn eval_unop(op: IrUnaryOp, src: &TrackedValue) -> TrackedValue {
         }
         IrUnaryOp::Neg => {
             if let Some((min, max)) = src.as_range() {
-                TrackedValue::Range {
-                    min: -max,
-                    max: -min,
+                if let (Some(lo), Some(hi)) = (max.checked_neg(), min.checked_neg()) {
+                    TrackedValue::Range { min: lo, max: hi }
+                } else {
+                    TrackedValue::KnownType(NeyukiType::Int)
                 }
-            } else {
+            } else if src.is_known_int() {
+                TrackedValue::KnownType(NeyukiType::Int)
+            } else if src.is_known_float() {
+                TrackedValue::KnownType(NeyukiType::Float)
+            } else if src.is_known_number() {
                 TrackedValue::KnownType(NeyukiType::Number)
+            } else {
+                TrackedValue::Bottom
             }
         }
-        IrUnaryOp::Len | IrUnaryOp::BitNot => TrackedValue::KnownType(NeyukiType::Int),
+        IrUnaryOp::Len => {
+            if src.is_known_string() || matches!(src, TrackedValue::KnownType(NeyukiType::Buffer)) {
+                TrackedValue::KnownType(NeyukiType::Int)
+            } else {
+                TrackedValue::Bottom
+            }
+        }
+        IrUnaryOp::BitNot => TrackedValue::KnownType(NeyukiType::Int),
     }
 }
 
@@ -317,23 +382,50 @@ fn concats_natively(v: &TrackedValue) -> bool {
     }
 }
 
+fn int_fold_fits(op: IrBinaryOp, a: &BigInt, b: &BigInt) -> bool {
+    match op {
+        IrBinaryOp::Add | IrBinaryOp::Sub => a.bits().max(b.bits()) < MAX_INT_BITS,
+        IrBinaryOp::Mul => a.bits().saturating_add(b.bits()) <= MAX_INT_BITS,
+        IrBinaryOp::Pow => match b.to_u64() {
+            Some(exp) => pow_result_bits(a, exp) <= MAX_INT_BITS,
+            None => false,
+        },
+        IrBinaryOp::Shl | IrBinaryOp::Shr => {
+            let widens = (op == IrBinaryOp::Shl) == (b.sign() != Sign::Minus);
+            if !widens || a.is_zero() {
+                true
+            } else {
+                a.bits()
+                    .saturating_add(b.magnitude().to_u64().unwrap_or(u64::MAX))
+                    <= MAX_INT_BITS
+            }
+        }
+        _ => true,
+    }
+}
+
 fn fold_const_binop(op: IrBinaryOp, lhs: &IrConstant, rhs: &IrConstant) -> Option<IrConstant> {
     match (lhs, rhs) {
-        (IrConstant::Int(a), IrConstant::Int(b)) => match op {
-            IrBinaryOp::Add => Some(IrConstant::Int(a + b)),
-            IrBinaryOp::Sub => Some(IrConstant::Int(a - b)),
-            IrBinaryOp::Mul => Some(IrConstant::Int(a * b)),
-            IrBinaryOp::Eq => Some(IrConstant::Bool(a == b)),
-            IrBinaryOp::Ne => Some(IrConstant::Bool(a != b)),
-            IrBinaryOp::Lt => Some(IrConstant::Bool(a < b)),
-            IrBinaryOp::Le => Some(IrConstant::Bool(a <= b)),
-            IrBinaryOp::Gt => Some(IrConstant::Bool(a > b)),
-            IrBinaryOp::Ge => Some(IrConstant::Bool(a >= b)),
-            IrBinaryOp::BitAnd => Some(IrConstant::Int(a & b)),
-            IrBinaryOp::BitOr => Some(IrConstant::Int(a | b)),
-            IrBinaryOp::BitXor => Some(IrConstant::Int(a ^ b)),
-            _ => None,
-        },
+        (IrConstant::Int(a), IrConstant::Int(b)) => {
+            if !int_fold_fits(op, a, b) {
+                return None;
+            }
+            match op {
+                IrBinaryOp::Add => Some(IrConstant::Int(a + b)),
+                IrBinaryOp::Sub => Some(IrConstant::Int(a - b)),
+                IrBinaryOp::Mul => Some(IrConstant::Int(a * b)),
+                IrBinaryOp::Eq => Some(IrConstant::Bool(a == b)),
+                IrBinaryOp::Ne => Some(IrConstant::Bool(a != b)),
+                IrBinaryOp::Lt => Some(IrConstant::Bool(a < b)),
+                IrBinaryOp::Le => Some(IrConstant::Bool(a <= b)),
+                IrBinaryOp::Gt => Some(IrConstant::Bool(a > b)),
+                IrBinaryOp::Ge => Some(IrConstant::Bool(a >= b)),
+                IrBinaryOp::BitAnd => Some(IrConstant::Int(a & b)),
+                IrBinaryOp::BitOr => Some(IrConstant::Int(a | b)),
+                IrBinaryOp::BitXor => Some(IrConstant::Int(a ^ b)),
+                _ => None,
+            }
+        }
         (IrConstant::Float(a), IrConstant::Float(b)) => match op {
             IrBinaryOp::Add => Some(IrConstant::Float(a + b)),
             IrBinaryOp::Sub => Some(IrConstant::Float(a - b)),
@@ -440,10 +532,13 @@ impl ValueTracker {
                         state = pred_out.clone();
                         first = false;
                     } else {
-                        for (var, val) in pred_out {
-                            let curr = state.entry(*var).or_insert(TrackedValue::Top);
-                            *curr = curr.join(val);
-                        }
+                        state.retain(|var, curr| match pred_out.get(var) {
+                            Some(val) => {
+                                *curr = curr.join(val);
+                                !curr.is_bottom()
+                            }
+                            None => false,
+                        });
                     }
                 }
             }
@@ -505,9 +600,8 @@ impl ValueTracker {
                     IrInst::Phi { dst, incoming } => {
                         let mut phi_val = TrackedValue::Top;
                         for (from_label, from_var) in incoming {
-                            if let Some(pred_out) = self.block_out.get(from_label)
-                                && let Some(v) = pred_out.get(from_var)
-                            {
+                            if let Some(pred_out) = self.block_out.get(from_label) {
+                                let v = pred_out.get(from_var).unwrap_or(&TrackedValue::Bottom);
                                 phi_val = phi_val.join(v);
                             }
                         }
@@ -816,6 +910,208 @@ mod tests {
                 dst: v_cond,
                 val: IrConstant::Bool(true),
             }
+        );
+    }
+
+    #[test]
+    fn join_range_with_non_int_const_preserves_soundness() {
+        let range = TrackedValue::Range { min: 1, max: 5 };
+
+        let with_nil = range.join(&TrackedValue::Const(IrConstant::Nil));
+        assert_eq!(
+            with_nil,
+            TrackedValue::KnownType(NeyukiType::Optional(Box::new(NeyukiType::Int)))
+        );
+        assert!(!with_nil.is_non_nil());
+        assert_eq!(with_nil.is_truthy(), None);
+
+        let with_bool = range.join(&TrackedValue::Const(IrConstant::Bool(false)));
+        assert_eq!(with_bool.is_truthy(), None);
+        assert!(!with_bool.is_known_number());
+
+        let with_str = range.join(&TrackedValue::Const(IrConstant::String("x".to_string())));
+        assert_eq!(with_str.is_truthy(), None);
+        assert!(!with_str.is_known_number());
+
+        let with_float = range.join(&TrackedValue::Const(IrConstant::Float(1.5)));
+        assert_eq!(with_float, TrackedValue::KnownType(NeyukiType::Number));
+
+        let big = BigInt::from(1u8) << 100;
+        let with_big = range.join(&TrackedValue::Const(IrConstant::Int(big)));
+        assert_eq!(with_big, TrackedValue::KnownType(NeyukiType::Int));
+    }
+
+    #[test]
+    fn eval_unop_and_binop_require_known_operands_for_types() {
+        assert_eq!(
+            eval_unop(IrUnaryOp::Len, &TrackedValue::Bottom),
+            TrackedValue::Bottom
+        );
+        assert_eq!(
+            eval_unop(IrUnaryOp::Len, &TrackedValue::KnownType(NeyukiType::Table)),
+            TrackedValue::Bottom
+        );
+        assert_eq!(
+            eval_unop(IrUnaryOp::Len, &TrackedValue::KnownType(NeyukiType::String)),
+            TrackedValue::KnownType(NeyukiType::Int)
+        );
+        assert_eq!(
+            eval_unop(IrUnaryOp::Len, &TrackedValue::KnownType(NeyukiType::Buffer)),
+            TrackedValue::KnownType(NeyukiType::Int)
+        );
+
+        assert_eq!(
+            eval_unop(IrUnaryOp::Neg, &TrackedValue::Bottom),
+            TrackedValue::Bottom
+        );
+        assert_eq!(
+            eval_unop(IrUnaryOp::Neg, &TrackedValue::KnownType(NeyukiType::Table)),
+            TrackedValue::Bottom
+        );
+        assert_eq!(
+            eval_unop(IrUnaryOp::Neg, &TrackedValue::KnownType(NeyukiType::Int)),
+            TrackedValue::KnownType(NeyukiType::Int)
+        );
+        assert_eq!(
+            eval_unop(IrUnaryOp::Neg, &TrackedValue::KnownType(NeyukiType::Float)),
+            TrackedValue::KnownType(NeyukiType::Float)
+        );
+        assert_eq!(
+            eval_unop(IrUnaryOp::Neg, &TrackedValue::KnownType(NeyukiType::Number)),
+            TrackedValue::KnownType(NeyukiType::Number)
+        );
+
+        assert_eq!(
+            eval_binop(
+                IrBinaryOp::Div,
+                &TrackedValue::Bottom,
+                &TrackedValue::KnownType(NeyukiType::Int),
+            ),
+            TrackedValue::Bottom
+        );
+        assert_eq!(
+            eval_binop(
+                IrBinaryOp::Div,
+                &TrackedValue::KnownType(NeyukiType::Int),
+                &TrackedValue::KnownType(NeyukiType::Int),
+            ),
+            TrackedValue::KnownType(NeyukiType::Float)
+        );
+
+        for op in [IrBinaryOp::IDiv, IrBinaryOp::Mod] {
+            assert_eq!(
+                eval_binop(
+                    op,
+                    &TrackedValue::KnownType(NeyukiType::Int),
+                    &TrackedValue::KnownType(NeyukiType::Int),
+                ),
+                TrackedValue::KnownType(NeyukiType::Int)
+            );
+            assert_eq!(
+                eval_binop(
+                    op,
+                    &TrackedValue::KnownType(NeyukiType::Int),
+                    &TrackedValue::KnownType(NeyukiType::Float),
+                ),
+                TrackedValue::KnownType(NeyukiType::Float)
+            );
+            assert_eq!(
+                eval_binop(
+                    op,
+                    &TrackedValue::KnownType(NeyukiType::Float),
+                    &TrackedValue::KnownType(NeyukiType::Number),
+                ),
+                TrackedValue::KnownType(NeyukiType::Float)
+            );
+            assert_eq!(
+                eval_binop(
+                    op,
+                    &TrackedValue::KnownType(NeyukiType::Int),
+                    &TrackedValue::KnownType(NeyukiType::Number),
+                ),
+                TrackedValue::KnownType(NeyukiType::Number)
+            );
+            assert_eq!(
+                eval_binop(
+                    op,
+                    &TrackedValue::Bottom,
+                    &TrackedValue::KnownType(NeyukiType::Int),
+                ),
+                TrackedValue::Bottom
+            );
+        }
+    }
+
+    #[test]
+    fn eval_unop_neg_i64_min_range_falls_back_to_int() {
+        let r = TrackedValue::Range {
+            min: i64::MIN,
+            max: 5,
+        };
+        assert_eq!(
+            eval_unop(IrUnaryOp::Neg, &r),
+            TrackedValue::KnownType(NeyukiType::Int)
+        );
+        assert_eq!(
+            eval_unop(IrUnaryOp::Neg, &TrackedValue::Range { min: -5, max: 10 }),
+            TrackedValue::Range { min: -10, max: 5 }
+        );
+    }
+
+    #[test]
+    fn fold_const_binop_respects_max_int_bits() {
+        let huge = TrackedValue::Const(IrConstant::Int(BigInt::from(1u8) << 600_000));
+        assert!(
+            eval_binop(IrBinaryOp::Mul, &huge, &huge)
+                .as_const()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn value_tracker_partial_def_join_becomes_unknown() {
+        let mut cfg = ControlFlowGraph::new(IrLabel(0));
+        let mut entry = BasicBlock::new(IrLabel(0));
+        entry.successors = vec![IrLabel(1), IrLabel(2)];
+
+        let mut b1 = BasicBlock::new(IrLabel(1));
+        b1.predecessors = vec![IrLabel(0)];
+        b1.successors = vec![IrLabel(3)];
+        b1.add_instruction(IrInst::LoadConst {
+            dst: IrVar(1),
+            val: IrConstant::Int(BigInt::from(1)),
+        });
+        b1.add_instruction(IrInst::LoadConst {
+            dst: IrVar(3),
+            val: IrConstant::Int(BigInt::from(10)),
+        });
+
+        let mut b2 = BasicBlock::new(IrLabel(2));
+        b2.predecessors = vec![IrLabel(0)];
+        b2.successors = vec![IrLabel(3)];
+        b2.add_instruction(IrInst::LoadConst {
+            dst: IrVar(2),
+            val: IrConstant::Int(BigInt::from(2)),
+        });
+        b2.add_instruction(IrInst::LoadConst {
+            dst: IrVar(3),
+            val: IrConstant::Int(BigInt::from(20)),
+        });
+
+        let mut merge = BasicBlock::new(IrLabel(3));
+        merge.predecessors = vec![IrLabel(1), IrLabel(2)];
+
+        cfg.blocks.extend([entry, b1, b2, merge]);
+
+        let mut tracker = ValueTracker::new();
+        tracker.analyze(&cfg);
+
+        let merge_in = &tracker.block_in[&IrLabel(3)];
+        assert!(merge_in.get(&IrVar(1)).is_none_or(TrackedValue::is_bottom));
+        assert!(merge_in.get(&IrVar(2)).is_none_or(TrackedValue::is_bottom));
+        assert_eq!(
+            merge_in.get(&IrVar(3)),
+            Some(&TrackedValue::Range { min: 10, max: 20 })
         );
     }
 }

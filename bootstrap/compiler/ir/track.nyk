@@ -18,6 +18,8 @@ local TrackM = {}
 
 local BOTTOM = { t = "Bottom" }
 local I64_MIN, I64_MAX = IntM.I64_MIN, IntM.I64_MAX
+local MAX_INT_BITS = IntM.MAX_INT_BITS
+local bits = IntM.bits
 
 local function const_v(c)
     return { t = "Const", c = c }
@@ -66,16 +68,50 @@ local function checked(n: int): int?
     return n
 end
 
--- `i64` negation wraps at the minimum in release builds.
-local function wrapping_neg(n: int): int
-    if n == I64_MIN then return I64_MIN end
-    return -n
+local function is_known_int(v): boolean
+    return (v.t == "Const" and v.c.c == "Int") or v.t == "Range" or (v.t == "Type" and v.ty == "Int")
+end
+
+local function is_known_float(v): boolean
+    return (v.t == "Const" and v.c.c == "Float") or (v.t == "Type" and v.ty == "Float")
+end
+
+local function is_known_number(v): boolean
+    return is_known_int(v) or is_known_float(v) or (v.t == "Type" and v.ty == "Number")
+end
+
+local function is_known_bool(v): boolean
+    return (v.t == "Const" and v.c.c == "Bool") or (v.t == "Type" and v.ty == "Boolean")
+end
+
+local function is_known_string(v): boolean
+    return (v.t == "Const" and v.c.c == "String") or (v.t == "Type" and v.ty == "String")
+end
+
+local function int_fold_fits(op: string, a: int, b: int): boolean
+    if op == "Add" or op == "Sub" then
+        return math.max(bits(a), bits(b)) < MAX_INT_BITS
+    elseif op == "Mul" then
+        return bits(a) + bits(b) <= MAX_INT_BITS
+    elseif op == "Pow" then
+        local exp = IntM.to_u64(b)
+        if exp == nil then return false end
+        return IntM.pow_result_bits(a, exp) <= MAX_INT_BITS
+    elseif op == "Shl" or op == "Shr" then
+        local widens = (op == "Shl") == (b >= 0)
+        if not widens or a == 0 then return true end
+        local mag = b < 0 and -b or b
+        local shift = IntM.to_u64(mag) ?? IntM.U64_MAX
+        return math.min(bits(a) + shift, IntM.U64_MAX) <= MAX_INT_BITS
+    end
+    return true
 end
 
 local function fold_const_binop(op: string, l, r)
     local lc, rc = l.c, r.c
     if lc == "Int" and rc == "Int" then
         local a, b = l.v, r.v
+        if not int_fold_fits(op, a, b) then return nil end
         if op == "Add" then return Mir.int(a + b) end
         if op == "Sub" then return Mir.int(a - b) end
         if op == "Mul" then return Mir.int(a * b) end
@@ -154,8 +190,6 @@ local INT_RESULTS = {
     Shr = true,
     LShl = true,
     LShr = true,
-    IDiv = true,
-    Mod = true,
 }
 
 local function range_binop(op: string, min1: int, max1: int, min2: int, max2: int)
@@ -210,7 +244,18 @@ function TrackM.eval_binop(op: string, lhs, rhs)
         return BOTTOM
     end
     if INT_RESULTS[op] then return TYPES.Int end
-    if op == "Div" then return TYPES.Float end
+    if op == "IDiv" or op == "Mod" then
+        if is_known_int(lhs) and is_known_int(rhs) then return TYPES.Int end
+        if is_known_number(lhs) and is_known_number(rhs) then
+            if is_known_float(lhs) or is_known_float(rhs) then return TYPES.Float end
+            return TYPES.Number
+        end
+        return BOTTOM
+    end
+    if op == "Div" then
+        if is_known_number(lhs) and is_known_number(rhs) then return TYPES.Float end
+        return BOTTOM
+    end
     return BOTTOM
 end
 
@@ -225,8 +270,18 @@ function TrackM.eval_unop(op: string, src)
         return TYPES.Boolean
     elseif op == "Neg" then
         local min, max = as_range(src)
-        if min != nil then return range(wrapping_neg(max), wrapping_neg(min)) end
-        return TYPES.Number
+        if min != nil then
+            local lo, hi = checked(-max), checked(-min)
+            if lo != nil and hi != nil then return range(lo, hi) end
+            return TYPES.Int
+        end
+        if is_known_int(src) then return TYPES.Int end
+        if is_known_float(src) then return TYPES.Float end
+        if is_known_number(src) then return TYPES.Number end
+        return BOTTOM
+    elseif op == "Len" then
+        if is_known_string(src) then return TYPES.Int end
+        return BOTTOM
     end
     return TYPES.Int
 end
@@ -312,23 +367,6 @@ end
 
 -- Strength reduction -----------------------------------------------------------
 
-local function is_known_int(v): boolean
-    return (v.t == "Const" and v.c.c == "Int") or v.t == "Range" or (v.t == "Type" and v.ty == "Int")
-end
-
-local function is_known_number(v): boolean
-    return is_known_int(v) or (v.t == "Const" and v.c.c == "Float")
-    or (v.t == "Type" and (v.ty == "Float" or v.ty == "Number"))
-end
-
-local function is_known_bool(v): boolean
-    return (v.t == "Const" and v.c.c == "Bool") or (v.t == "Type" and v.ty == "Boolean")
-end
-
-local function is_known_string(v): boolean
-    return (v.t == "Const" and v.c.c == "String") or (v.t == "Type" and v.ty == "String")
-end
-
 local function int_const_is(v, n: int): boolean
     return v.t == "Const" and v.c.c == "Int" and v.c.v == n
 end
@@ -384,7 +422,7 @@ local function rewrite_binop(dst: int, op: string, lhs: int, rhs: int, l, r)
         if int_const_is(r, 0) and l_int then return move(dst, lhs) end
         if int_const_is(l, 0) and r_int then return move(dst, rhs) end
         if lhs == rhs and l_int then return load(dst, ZERO) end
-    elseif op == "Shl" or op == "Shr" or op == "LShl" or op == "LShr" then
+    elseif op == "Shl" or op == "Shr" then
         if int_const_is(r, 0) and l_int then return move(dst, lhs) end
     elseif op == "Concat" then
         if is_empty_string(r) and is_known_string(l) then return move(dst, lhs) end
@@ -414,12 +452,15 @@ function TrackM.strength_reduction(cfg, captured): boolean
         local state = {}
         -- origins[v] = { uop, inner } when v was computed as `uop inner`.
         local origins = {}
-        local function forget_def(d: int)
-            state[d] = nil
+        local function invalidate_origins(d: int)
             origins[d] = nil
             for v, o in pairs(origins) do
                 if o[2] == d then origins[v] = nil end
             end
+        end
+        local function forget_def(d: int)
+            state[d] = nil
+            invalidate_origins(d)
         end
         local function forget_captured_all()
             if has_captured then
@@ -432,13 +473,19 @@ function TrackM.strength_reduction(cfg, captured): boolean
             local op = inst.op
             if op == "LoadConst" then
                 state[inst.dst] = const_v(inst.val)
-                origins[inst.dst] = nil
+                invalidate_origins(inst.dst)
             elseif op == "LoadNil" then
                 state[inst.dst] = const_v(Mir.NIL)
-                origins[inst.dst] = nil
+                invalidate_origins(inst.dst)
             elseif op == "Move" then
-                state[inst.dst] = state[inst.src] ?? BOTTOM
-                origins[inst.dst] = origins[inst.src]
+                local dst, src = inst.dst, inst.src
+                state[dst] = value_of(state, captured, src)
+                if dst != src then
+                    invalidate_origins(dst)
+                    if not captured[src] then
+                        origins[dst] = origins[src]
+                    end
+                end
             elseif op == "BinOp" then
                 local dst, lhs, rhs = inst.dst, inst.lhs, inst.rhs
                 local l = value_of(state, captured, lhs)
@@ -457,12 +504,12 @@ function TrackM.strength_reduction(cfg, captured): boolean
                     else
                         state[dst] = res
                     end
-                    origins[dst] = nil
+                    invalidate_origins(dst)
                     insts[i] = rewritten
                 else
                     forget_captured_all()
                     state[dst] = res
-                    origins[dst] = nil
+                    invalidate_origins(dst)
                 end
             elseif op == "UnOp" then
                 local dst, src, uop = inst.dst, inst.src, inst.uop
@@ -478,12 +525,15 @@ function TrackM.strength_reduction(cfg, captured): boolean
                 if inner != nil then
                     changed = true
                     state[dst] = state[inner] ?? res
-                    origins[dst] = nil
+                    invalidate_origins(dst)
                     insts[i] = move(dst, inner)
                 else
                     if uop != "Not" then forget_captured_all() end
                     state[dst] = res
-                    origins[dst] = { uop, src }
+                    invalidate_origins(dst)
+                    if dst != src then
+                        origins[dst] = { uop, src }
+                    end
                 end
             elseif SIDE_EFFECTS[op] then
                 forget_captured_all()
