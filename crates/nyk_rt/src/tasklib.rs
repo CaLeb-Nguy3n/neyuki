@@ -32,12 +32,17 @@ use crate::{NykVal, Table, background, corolib, fail, is_callable};
 
 type Res = Result<Vec<NykVal>, String>;
 
+/// Called from a worker thread after it queued a completion, to wake a
+/// native extension that is blocked in its own event loop.
+pub(crate) type Waker = Arc<dyn Fn() + Send + Sync>;
+
 /// Shared completion queue that background workers push into and the
 /// scheduler drains on the main thread.
 #[derive(Default)]
 pub(crate) struct Inbox {
     done: Mutex<VecDeque<background::Completion>>,
     wake: Condvar,
+    waker: Mutex<Option<Waker>>,
 }
 
 impl Inbox {
@@ -47,6 +52,26 @@ impl Inbox {
             .unwrap_or_else(|e| e.into_inner())
             .push_back(completion);
         self.wake.notify_all();
+        let waker = self.waker.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(wake) = waker {
+            wake();
+        }
+    }
+
+    fn set_waker(&self, waker: Waker) {
+        *self.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(waker);
+    }
+
+    #[cfg(test)]
+    fn clear_waker(&self) {
+        *self.waker.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn has_waker(&self) -> bool {
+        self.waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     fn drain(&self) -> Vec<background::Completion> {
@@ -327,6 +352,33 @@ pub(crate) fn cancel(args: &[NykVal]) -> Res {
     Ok(Vec::new())
 }
 
+/// Installs the function worker threads call after queuing a completion,
+/// replacing any earlier one.
+pub(crate) fn set_waker(waker: Waker) {
+    SCHEDULER.with_borrow(|s| s.inbox.set_waker(waker));
+}
+
+/// Clears the installed waker, for tests sharing the thread-local scheduler.
+#[cfg(test)]
+pub(crate) fn clear_waker() {
+    SCHEDULER.with_borrow(|s| s.inbox.clear_waker());
+}
+
+/// Removes a test job id and drains any pending completions from the shared
+/// thread-local scheduler.
+#[cfg(test)]
+pub(crate) fn cancel_waiting(id: u64) {
+    SCHEDULER.with_borrow_mut(|s| {
+        s.waiting.remove(&id);
+        let _ = s.inbox.drain();
+    });
+}
+
+/// Whether a waker is installed.
+pub(crate) fn has_waker() -> bool {
+    SCHEDULER.with_borrow(|s| s.inbox.has_waker())
+}
+
 /// The running task's thread, if an extension called right here may park
 /// it: inside a coroutine started by the task library, and not under a
 /// native that called back into the program.
@@ -513,7 +565,10 @@ fn run_until(until: Option<Instant>) {
             None => Duration::from_millis(200),
         };
         if polling {
-            let cap = if has_waiting {
+            if has_waiting && !inbox.is_empty() {
+                continue;
+            }
+            let cap = if has_waiting && !inbox.has_waker() {
                 wait.min(Duration::from_millis(10))
             } else {
                 wait
@@ -533,16 +588,26 @@ pub(crate) fn run_for(budget: Duration) {
     run_pass(Some(budget));
 }
 
+/// How often a caller that cannot sleep on the completion queue and has no
+/// waker installed should look for finished background work.
+const COMPLETION_POLL: Duration = Duration::from_millis(20);
+
 /// When the next task is due: now if one is ready or deferred, otherwise
 /// the earliest sleeper or poller deadline, or `None` when no task is
-/// waiting (`api->next_due`).
+/// waiting (`api->next_due`). While background work is outstanding and no
+/// waker is installed, it is at most `COMPLETION_POLL` away.
 pub(crate) fn next_due() -> Option<Instant> {
     SCHEDULER.with_borrow(|s| {
+        let now = Instant::now();
         if !s.deferred.is_empty() || !s.ready.is_empty() || !s.inbox.is_empty() {
-            Some(Instant::now())
-        } else {
-            s.earliest_deadline()
+            return Some(now);
         }
+        let sleeper = s.earliest_deadline();
+        if s.waiting.is_empty() || s.inbox.has_waker() {
+            return sleeper;
+        }
+        let poll = now + COMPLETION_POLL;
+        Some(sleeper.map_or(poll, |d| d.min(poll)))
     })
 }
 
@@ -556,5 +621,48 @@ pub extern "C-unwind" fn __nyk_finish() {
         0 => {}
         1 => fail("a task raised an error"),
         n => fail(&format!("{} tasks raised an error", n)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn next_due_and_waker_track_background_work() {
+        clear_waker();
+        let (id, inbox) = expect_completion(NykVal::NIL);
+
+        // Without a waker, `next_due` returns a bounded polling deadline.
+        let before = Instant::now();
+        let due = next_due().expect("waiting job should produce a poll deadline");
+        assert!(due <= before + COMPLETION_POLL + Duration::from_millis(5));
+
+        // Installing a waker suppresses polling until a completion arrives.
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_bg = wakes.clone();
+        set_waker(Arc::new(move || {
+            wakes_bg.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert!(has_waker());
+        assert!(next_due().is_none());
+
+        // Pushing a completion from a worker thread invokes the waker and
+        // makes `next_due` immediately ready.
+        std::thread::spawn(move || {
+            inbox.push(background::Completion {
+                id,
+                finish: Box::new(|| Ok(Vec::new())),
+            });
+        })
+        .join()
+        .expect("worker thread");
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(next_due().is_some());
+
+        cancel_waiting(id);
+        clear_waker();
     }
 }

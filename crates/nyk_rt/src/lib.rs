@@ -712,6 +712,26 @@ fn native_require(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     MODULES.with_borrow_mut(|modules| {
         modules.state.insert(closure, ModuleState::Loading(pending));
     });
+    /// Drops the `Loading` marker if the module chunk unwinds with an error,
+    /// so a later `require` runs it again instead of returning the empty
+    /// placeholder table.
+    struct LoadingGuard {
+        closure: usize,
+        committed: bool,
+    }
+    impl Drop for LoadingGuard {
+        fn drop(&mut self) {
+            if !self.committed {
+                MODULES.with_borrow_mut(|modules| {
+                    modules.state.remove(&self.closure);
+                });
+            }
+        }
+    }
+    let mut guard = LoadingGuard {
+        closure,
+        committed: false,
+    };
     // SAFETY: word 0 of a closure object is its code, a generated function.
     let code = unsafe { *(closure as *const *const c_void) };
     // SAFETY: a generated function has the signature of `ModuleChunk`.
@@ -728,6 +748,7 @@ fn native_require(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     MODULES.with_borrow_mut(|modules| {
         modules.state.insert(closure, ModuleState::Done(val));
     });
+    guard.committed = true;
     Cow::Owned(vec![val])
 }
 
@@ -2123,7 +2144,7 @@ fn native_rawset(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     Cow::Owned(vec![tbl])
 }
 
-/// `rawlen(v)`: raw length of a table or string.
+/// `rawlen(v)`: raw length of a table, string, or buffer.
 fn native_rawlen(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     let Some(&val) = args.first() else {
         fail("rawlen expects 1 argument");
@@ -2133,6 +2154,8 @@ fn native_rawlen(args: &[NykVal]) -> Cow<'_, [NykVal]> {
         TAG_TABLE => unsafe { &*(val.raw as usize as *const Table) }.array.len() as i64,
         // SAFETY: string values come from the program.
         TAG_STRING => unsafe { val.str_bytes() }.len() as i64,
+        // SAFETY: `val` is a buffer of this runtime.
+        TAG_BUFFER => unsafe { bufferlib::bytes(val) }.len() as i64,
         _ => fail("rawlen expects table, string, or buffer"),
     };
     Cow::Owned(vec![NykVal::int(len)])

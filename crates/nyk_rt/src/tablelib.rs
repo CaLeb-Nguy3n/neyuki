@@ -313,7 +313,29 @@ fn default_before(a: NykVal, b: NykVal) -> Result<bool, String> {
 pub(crate) fn sort(args: &[NykVal]) -> Res {
     let t = writable(args, "t")?;
     // Taken out while comparators run, so they may touch the table freely.
-    let mut items = std::mem::take(&mut t.array);
+    let items = std::mem::take(&mut t.array);
+    let table_ptr = arg(args, 0).raw as usize as *mut Table;
+    /// Puts `items` back into `table` even if a comparator unwinds, unless the
+    /// comparator froze `table` while the sort was running.
+    struct Restore {
+        table: *mut Table,
+        items: Vec<NykVal>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: the arguments keep the table alive and nothing else holds
+            // a reference to it when the guard drops.
+            let t = unsafe { &mut *self.table };
+            if !t.frozen {
+                t.array = std::mem::take(&mut self.items);
+            }
+        }
+    }
+    let mut guard = Restore {
+        table: table_ptr,
+        items,
+    };
+    let items = &mut guard.items;
     let cmp = arg(args, 1);
     let result = if cmp.tag == TAG_NIL {
         if items.iter().all(|v| v.tag == TAG_INT) {
@@ -323,13 +345,14 @@ pub(crate) fn sort(args: &[NykVal]) -> Res {
             items.sort_unstable_by(|a, b| bytes_of(*a).cmp(&bytes_of(*b)));
             Ok(())
         } else {
-            merge_sort(&mut items, default_before)
+            merge_sort(items, default_before)
         }
     } else {
         // The table does not hold the items meanwhile, and sorting moves
         // them between two vectors.
-        gc::with_roots(&items.clone(), || {
-            merge_sort(&mut items, |a, b| {
+        let roots = items.clone();
+        gc::with_roots(&roots, || {
+            merge_sort(items, |a, b| {
                 Ok(call_value(cmp, &[a, b])
                     .first()
                     .is_some_and(|v| v.is_truthy()))
@@ -337,8 +360,11 @@ pub(crate) fn sort(args: &[NykVal]) -> Res {
         })
     };
     // SAFETY: the arguments keep the table; nothing else holds a borrow.
-    let t = unsafe { &mut *(arg(args, 0).raw as usize as *mut Table) };
-    t.array = items;
+    let frozen = unsafe { &*table_ptr }.frozen;
+    drop(guard);
+    if frozen {
+        return Err("attempted to mutate a frozen table".to_string());
+    }
     result.map(|_| Vec::new())
 }
 
