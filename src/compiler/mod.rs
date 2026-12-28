@@ -240,6 +240,67 @@ pub fn compile_program(source: &str, chunk: &str, options: Options) -> Result<Pr
     Ok(proto)
 }
 
+fn parse_repl_expr(source: &str) -> Option<(Stmt, crate::ast::span::SpanPool)> {
+    let mut parser = Parser::new(source);
+    if parser.lex_error.is_some() || parser.is_eof() {
+        return None;
+    }
+    let first = parser.peek();
+    let can_start = match first.kind {
+        "name" | "number" | "string" | "interp" => true,
+        "keyword" => matches!(
+            first.value.as_str(),
+            "true" | "false" | "nil" | "not" | "function" | "if" | "match"
+        ),
+        "symbol" => matches!(first.value.as_str(), "(" | "{" | "-" | "#" | "~" | "..."),
+        _ => false,
+    };
+    if !can_start {
+        return None;
+    }
+    let start = parser.current_loc();
+    let expr = parser.parse_expr().ok()?;
+    parser.consume_semicolon_if_any();
+    if !parser.is_eof() {
+        return None;
+    }
+    let ret = Stmt::Return {
+        id: NodeId::next(),
+        values: vec![expr],
+    };
+    parser.record_span(ret.node_id(), start);
+    let spans = std::mem::take(parser.span_pool_mut());
+    Some((ret, spans))
+}
+
+/// Whether `source` parses completely as a single expression.
+pub(crate) fn is_complete_repl_expr(source: &str) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        parse_repl_expr(source).is_some()
+    }))
+    .unwrap_or(false)
+}
+
+/// If `source` is a single complete expression, compiles it as `return <expr>`
+/// so the REPL prints its value while preserving line numbers and rejecting
+/// multi-statement chunks or leading statement keywords.
+pub(crate) fn compile_repl_expr(
+    source: &str,
+    chunk: &str,
+    options: Options,
+) -> Option<Result<Proto, String>> {
+    let (ret, spans) = parse_repl_expr(source)?;
+    let mut stmts = vec![ret];
+    if let Err((_, err)) = finalize_parsed_stmts(&mut stmts, source, &spans, true) {
+        return Some(Err(err));
+    }
+    let lines = Rc::new(spans.start_lines());
+    Some(lower(&stmts, Some(lines), options).map(|mut proto| {
+        proto.set_source(Rc::from(chunk));
+        proto
+    }))
+}
+
 fn parse_or_render_syntax_errors(source: &str, chunk: &str) -> Result<Parsed, String> {
     let recovered = parse_with_recovery(source);
     if recovered.errors.is_empty() {

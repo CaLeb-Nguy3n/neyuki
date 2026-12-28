@@ -905,6 +905,7 @@ pub fn parse_function(
     is_const: bool,
     is_global: bool,
 ) -> Result<Stmt, String> {
+    let fn_line = parser.peek().line;
     parser.expect_keyword("function")?;
 
     let name = if parser.peek().kind == "name" {
@@ -955,7 +956,11 @@ pub fn parse_function(
         None
     };
 
+    let body_braced = parser.check_symbol("{");
     let body = with_prologue(prologue, parse_body(parser, None)?);
+    if body_braced {
+        parser.braced_fn_lines.push(fn_line);
+    }
     Ok(Stmt::Function {
         id: NodeId::next(),
         name,
@@ -1325,7 +1330,9 @@ pub fn parse_body(parser: &mut Parser, opener: Option<&str>) -> Result<Vec<Stmt>
 
 /// Parses `{ statements }`.
 pub fn parse_brace_block(parser: &mut Parser) -> Result<Vec<Stmt>, String> {
+    let open = parser.pos;
     parser.expect_symbol("{")?;
+    parser.brace_block_opens.push(open);
     let body = parse_block_until(parser, "}")?;
     parser.expect_symbol_or_recover("}")?;
     Ok(body)
@@ -1710,7 +1717,11 @@ pub fn parse_enum(parser: &mut Parser, exported: bool) -> Result<Stmt, String> {
     let mut table_entries = Vec::new();
     let mut variants = Vec::new();
     // `enum E { A, B }` closes with `}`, `enum E A B end` with `end`.
+    let brace_at = parser.pos;
     let braced = parser.match_symbol("{");
+    if braced {
+        parser.brace_block_opens.push(brace_at);
+    }
     let close = if braced { "}" } else { "end" };
 
     while !at_block_end(parser, close) && !parser.is_eof() {
@@ -2076,6 +2087,7 @@ fn parse_case_body(parser: &mut Parser, close: &str, as_expr: bool) -> Result<Ve
 
 fn parse_match_inner(parser: &mut Parser, as_expr: bool) -> Result<Stmt, String> {
     let match_start = parser.current_loc();
+    let match_line = parser.peek().line;
     parser.expect_word("match")?;
     let target_expr = parse_header_expr(parser)?;
     let match_span = Span::new(match_start, parser.current_loc());
@@ -2088,7 +2100,12 @@ fn parse_match_inner(parser: &mut Parser, as_expr: bool) -> Result<Stmt, String>
     let mut cases: Vec<(Expr, Vec<Stmt>)> = Vec::new();
     let mut default_body: Option<Vec<Stmt>> = None;
     // `match x { case ... }` closes with `}`, `match x case ... end` with `end`.
+    let brace_at = parser.pos;
     let braced = parser.match_symbol("{");
+    if braced {
+        parser.brace_block_opens.push(brace_at);
+        parser.match_braces.push(brace_at);
+    }
     let close = if braced { "}" } else { "end" };
 
     while !at_block_end(parser, close) && !parser.is_eof() {
@@ -2173,7 +2190,11 @@ fn parse_match_inner(parser: &mut Parser, as_expr: bool) -> Result<Stmt, String>
     if braced {
         parser.expect_symbol_or_recover("}")?;
     } else {
+        let end_line = parser.peek().line;
         parser.expect_keyword_or_recover("end")?;
+        if end_line > match_line {
+            parser.unbraced_match_lines.push(match_line);
+        }
     }
 
     // A value no case fits is a bug when the cases are variants of an enum, so

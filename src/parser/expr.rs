@@ -110,6 +110,7 @@ pub fn parse_prefix_inner(parser: &mut Parser) -> Result<Expr, String> {
                 next_val
             ));
         }
+        let fn_line = parser.peek().line;
         parser.expect_keyword("function")?;
         parser.expect_symbol("(")?;
         let params = parse_param_list(parser)?;
@@ -117,7 +118,11 @@ pub fn parse_prefix_inner(parser: &mut Parser) -> Result<Expr, String> {
         if parser.match_symbol(":") {
             read_type_annotation(parser);
         }
+        let body_braced = parser.check_symbol("{");
         let body = parse_body(parser, None)?;
+        if body_braced {
+            parser.braced_fn_lines.push(fn_line);
+        }
         let body = if prologue.is_empty() {
             body
         } else {
