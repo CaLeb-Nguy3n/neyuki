@@ -560,6 +560,10 @@ const TERMINATED: &str = "debugging terminated";
 fn run_program(vm: &mut VM, path: &str) -> Result<(), String> {
     let source =
         std::fs::read_to_string(path).map_err(|e| format!("failed to read {}: {}", path, e))?;
+    vm.script_dir = std::path::Path::new(path)
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf);
     // Inlining would remove the very calls breakpoints and steps stop at.
     let proto = crate::compiler::compile_program(&source, path, crate::compiler::Options::DEBUG)?;
     vm.execute_program(proto).map(|_| ())
@@ -910,5 +914,126 @@ mod tests {
                 rendered
             );
         }
+    }
+
+    #[test]
+    fn multi_file_require_breakpoint_and_locals() {
+        let dir = std::env::temp_dir().join(format!("neyuki_dap_multi_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main_path = dir.join("main.nyk");
+        let helper_path = dir.join("helper.nyk");
+        std::fs::write(
+            &main_path,
+            "local h = require(\"helper\")\nlocal res = h.double(21)\nprint(res)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &helper_path,
+            "local M = {}\nfunction M.double(n)\n  local doubled = n * 2\n  return doubled\nend\nreturn M\n",
+        )
+        .unwrap();
+        let main_json = main_path.to_string_lossy().replace('\\', "\\\\");
+        let helper_json = helper_path.to_string_lossy().replace('\\', "\\\\");
+
+        let messages = converse(&[
+            r#"{"seq":1,"type":"request","command":"initialize","arguments":{}}"#.to_string(),
+            format!(
+                r#"{{"seq":2,"type":"request","command":"launch","arguments":{{"program":"{}"}}}}"#,
+                main_json
+            ),
+            format!(
+                r#"{{"seq":3,"type":"request","command":"setBreakpoints","arguments":{{"source":{{"path":"{}"}},"breakpoints":[{{"line":4}}]}}}}"#,
+                helper_json
+            ),
+            r#"{"seq":4,"type":"request","command":"configurationDone"}"#.to_string(),
+            r#"{"seq":5,"type":"request","command":"stackTrace","arguments":{"threadId":1}}"#
+                .to_string(),
+            r#"{"seq":6,"type":"request","command":"scopes","arguments":{"frameId":1}}"#
+                .to_string(),
+            r#"{"seq":7,"type":"request","command":"variables","arguments":{"variablesReference":1}}"#
+                .to_string(),
+            r#"{"seq":8,"type":"request","command":"continue","arguments":{"threadId":1}}"#
+                .to_string(),
+        ]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let stops = find(&messages, "event", "stopped");
+        assert_eq!(stops.len(), 1, "expected breakpoint stop in helper.nyk");
+        let reason = stops[0]
+            .get("body")
+            .unwrap()
+            .get("reason")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert_eq!(reason, "breakpoint");
+        let trace = dap_json::render_json(find(&messages, "response", "stackTrace")[0]);
+        assert!(trace.contains("helper.nyk"), "{}", trace);
+        assert!(trace.contains("\"line\":4"), "{}", trace);
+        let vars = dap_json::render_json(find(&messages, "response", "variables")[0]);
+        assert!(
+            vars.contains("\"n\"") && vars.contains("\"doubled\""),
+            "{}",
+            vars
+        );
+        let output = dap_json::render_json(find(&messages, "event", "output")[0]);
+        assert!(output.contains("42\\n"), "{}", output);
+        assert!(!find(&messages, "event", "terminated").is_empty());
+    }
+
+    #[test]
+    fn step_after_function_breakpoint_stops_on_next_line() {
+        let path = script(
+            "func_step",
+            "local function work(x)\n  local a = x + 1\n  local b = a * 2\n  return b\nend\nprint(work(5))\n",
+        );
+        let messages = converse(&[
+            r#"{"seq":1,"type":"request","command":"initialize","arguments":{}}"#.to_string(),
+            format!(
+                r#"{{"seq":2,"type":"request","command":"launch","arguments":{{"program":"{}"}}}}"#,
+                path
+            ),
+            r#"{"seq":3,"type":"request","command":"setFunctionBreakpoints","arguments":{"breakpoints":[{"name":"work"}]}}"#
+                .to_string(),
+            r#"{"seq":4,"type":"request","command":"configurationDone"}"#.to_string(),
+            r#"{"seq":5,"type":"request","command":"next","arguments":{"threadId":1}}"#
+                .to_string(),
+            r#"{"seq":6,"type":"request","command":"stackTrace","arguments":{"threadId":1}}"#
+                .to_string(),
+            r#"{"seq":7,"type":"request","command":"next","arguments":{"threadId":1}}"#
+                .to_string(),
+            r#"{"seq":8,"type":"request","command":"stackTrace","arguments":{"threadId":1}}"#
+                .to_string(),
+            r#"{"seq":9,"type":"request","command":"scopes","arguments":{"frameId":1}}"#
+                .to_string(),
+            r#"{"seq":10,"type":"request","command":"variables","arguments":{"variablesReference":1}}"#
+                .to_string(),
+            r#"{"seq":11,"type":"request","command":"continue","arguments":{"threadId":1}}"#
+                .to_string(),
+        ]);
+        let stops = find(&messages, "event", "stopped");
+        assert_eq!(stops.len(), 3, "function breakpoint plus two steps");
+        let reasons: Vec<_> = stops
+            .iter()
+            .map(|m| {
+                m.get("body")
+                    .unwrap()
+                    .get("reason")
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(reasons, ["function breakpoint", "step", "step"]);
+        let trace1 = dap_json::render_json(find(&messages, "response", "stackTrace")[0]);
+        assert!(trace1.contains("\"line\":2"), "{}", trace1);
+        let trace2 = dap_json::render_json(find(&messages, "response", "stackTrace")[1]);
+        assert!(trace2.contains("\"line\":3"), "{}", trace2);
+        let vars = dap_json::render_json(find(&messages, "response", "variables")[0]);
+        assert!(vars.contains("\"a\""), "{}", vars);
+        let output = dap_json::render_json(find(&messages, "event", "output")[0]);
+        assert!(output.contains("12\\n"), "{}", output);
+        assert!(!find(&messages, "event", "terminated").is_empty());
     }
 }
