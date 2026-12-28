@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::ast::expr::{Expr, Param};
+use crate::ast::expr::{Expr, OPTIONAL_CHAIN_VALUE, Param};
 use crate::ast::literal::Literal;
 use crate::ast::op::{BinOp, UnOp};
 use crate::ast::stmt::{IfData, Stmt};
@@ -87,6 +87,24 @@ impl<'a> SemanticAnalyzer<'a> {
                 _ => NeyukiType::Any,
             },
             Expr::Call { callee, args, .. } => {
+                // Optional chaining (`a?.b`, `a?:m()`) desugars to an IIFE
+                // taking `__opt`; bind it to the non-nil base type.
+                if let Expr::Function { params, body, .. } = callee.as_ref()
+                    && let Some(first) = params.first()
+                    && first.name == OPTIONAL_CHAIN_VALUE
+                    && first.type_name.is_none()
+                    && !args.is_empty()
+                {
+                    let mut child_env = env.clone();
+                    let mut base_ty = self.infer_expr_with_env(&args[0], env).narrow_non_nil();
+                    if matches!(base_ty, NeyukiType::Any | NeyukiType::Never)
+                        && let Some((ty, _)) = self.declared_type_of(&args[0])
+                    {
+                        base_ty = crate::sema::strict::strip_optional(ty);
+                    }
+                    child_env.insert(OPTIONAL_CHAIN_VALUE.to_string(), base_ty);
+                    return self.infer_body_return_type_with_env(body, &child_env);
+                }
                 if !matches!(callee.as_ref(), Expr::Variable { name, .. } if env.contains_key(name))
                     && let Some(instance) = self.constructed_struct_type(callee)
                 {
@@ -166,7 +184,7 @@ impl<'a> SemanticAnalyzer<'a> {
                     }
                     let l_ty = self.infer_expr_with_env(left, env);
                     let r_ty = self.infer_expr_with_env(right, env);
-                    l_ty.lub(&r_ty)
+                    l_ty.narrow_truthy().lub(&r_ty)
                 }
                 BinOp::BitAnd
                 | BinOp::BitOr
@@ -534,6 +552,7 @@ fn extract_typeof_var(expr: &Expr) -> Option<&str> {
 
 fn collect_condition_constraints(cond: &Expr, out: &mut Vec<ConditionConstraint>) {
     match cond {
+        Expr::Paren { expr, .. } => collect_condition_constraints(expr, out),
         Expr::Variable { name, .. } => push_constraint(out, name, ConstraintKind::Truthy),
         Expr::Binary {
             left,

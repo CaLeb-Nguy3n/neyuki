@@ -85,7 +85,11 @@ impl<'a> SemanticAnalyzer<'a> {
                 .iter()
                 .for_each(|alt| self.unknown_struct_fields(alt, out)),
             Pattern::Struct { name, fields } => {
-                let known = self.struct_named(name);
+                let known = self.struct_named(name).or_else(|| {
+                    name.contains('.')
+                        .then(|| self.resolve_module_struct(name).map(|(_, info)| info.decl))
+                        .flatten()
+                });
                 for (field, sub) in fields {
                     if let Some(decl) = &known
                         && decl.field(field).is_none()
@@ -221,9 +225,18 @@ impl<'a> SemanticAnalyzer<'a> {
         self.diagnostics.push(diag);
     }
 
-    /// The enum declaration `name` refers to here.
-    fn enum_named(&self, name: &str) -> Option<&Rc<EnumDecl>> {
-        self.scope_mgr.lookup(name)?.enum_decl.as_ref()
+    /// The enum declaration `name` refers to here (local or `mod.Enum`).
+    fn enum_named(&self, name: &str) -> Option<Rc<EnumDecl>> {
+        if let Some(decl) = self
+            .scope_mgr
+            .lookup(name)
+            .and_then(|s| s.enum_decl.clone())
+        {
+            return Some(decl);
+        }
+        name.contains('.')
+            .then(|| self.resolve_module_enum(name).map(|(_, decl)| decl))
+            .flatten()
     }
 
     /// The enums the cases are about: the ones their patterns name, else the
