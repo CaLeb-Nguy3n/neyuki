@@ -69,6 +69,8 @@ end
 
 Runs a program, waits for it and returns `{ ok, code, stdout, stderr }`, where `ok` is true for exit code 0. A string runs through the system shell (`cmd /C` on Windows, `sh -c` elsewhere), so pipes and redirection work; a list runs its first element with the rest as arguments and no shell, so nothing needs quoting. `options` may hold `cwd` (the directory to run in), `env` (a table of variables to add or override), `stdin` (text to feed the program) and `capture` (default `true`; `false` lets the output go straight to the terminal). A program that cannot be started raises an error; one that fails just returns `ok = false`.
 
+Under restricted permissions, `cwd` requires `--allow-read` for that directory; with a restricted `--allow-run` allow-list only the list form is accepted and `env` blocks loader, shell and runtime-injection variables (such as `LD_*`, `PATH`, `BASH_ENV` and `GIT_SSH_COMMAND`).
+
 ```lua
 local result = os.run({ "git", "log", "--oneline", "-5" })
 if result.ok then print(result.stdout) else print("git failed: " .. result.stderr) end
@@ -80,7 +82,7 @@ os.run("cargo build --release", { cwd = "../engine", capture = false })
 
 Starts a program and returns at once instead of waiting for it, so its output can be streamed. `command` is a string for the system shell or a list that runs without one, as in `os.run`. `options` may hold `cwd`, `env`, `stdin`, `stdout` and `stderr` (each `"pipe"`, `"inherit"` (default) or `"null"`) and `showWindow` (Windows only; by default the program gets no console window). The `Process` has `pid`, `stdin`, `stdout` and `stderr` (connections as in `@neyuki/net`, present for the streams set to `"pipe"`), `p:wait()`, `p:kill()` and `p:isRunning()`.
 
-`p:wait()` suspends the task until the program ends and returns its exit code (-1 when a signal ended it). `p:kill()` ends the program and may be called on one that already ended. A program started with `os.spawn` is not stopped when the script ends.
+`p:wait()` suspends the task until the program ends and returns its exit code (-1 when a signal ended it). `p:kill()` ends the program and may be called on one that already ended. A program started with `os.spawn` is not stopped when the script ends. Sandbox checks on `command`, `cwd` and `env` are the same as for `os.run`.
 
 ```lua
 local p = os.spawn({ "git", "log", "--oneline" }, { stdout = "pipe" })
@@ -110,7 +112,7 @@ The directory where an app keeps the files it owns, created (with any missing pa
 | macOS | `~/Library/Application Support/<appName>` |
 | Linux and BSD | `$XDG_DATA_HOME/<appName>`, by default `~/.local/share/<appName>` |
 
-`appName` must be a single directory name: not empty, not `.` or `..`, and without path separators, control characters or any of `< > : " | ? *`, so a name that works on one platform works on all of them. `"com.example.notes"` and `"My Notes"` are fine.
+`appName` must be a single directory name: not empty, not `.` or `..`, and without path separators, control characters or any of `< > : " | ? *`, so a name that works on one platform works on all of them. `"com.example.notes"` and `"My Notes"` are fine. Under restricted permissions, `os.dataDir`, `os.configDir` and `os.cacheDir` check both `--allow-read` and `--allow-write` against the resolved directory before creating or returning it.
 
 ```lua
 local fs = require("@neyuki/fs")
@@ -144,7 +146,7 @@ local cookie = os.unprotect(fs.read(file))
 - On **Windows** it uses DPAPI (`CryptProtectData`) for the current user. No setup is needed.
 - On **macOS** and **Linux** it encrypts with AES-256-GCM under a random key that it creates on first use and keeps in the OS keychain (Keychain on macOS; the Secret Service, such as GNOME Keyring or KWallet, on Linux), filed under the service `neyuki` and the account `os.protect`. Where no keychain is reachable, as on a headless Linux server without a Secret Service, it raises an error saying so rather than storing the data unprotected.
 
-What this protects against: other users of the machine, and anyone who copies the file to another machine or reads it from a backup. What it does not: other programs running as the same user can unprotect the data too (on Windows any of them; on macOS the keychain may ask the user first), and so can anyone who signs in as the user. Every Neyuki script a user runs shares one key, so it does not keep one app's secrets from another. Deleting the keychain entry, or having an administrator reset the user's Windows password, makes existing blobs unreadable, so protect only what can be recovered another way (a session can be signed in to again).
+What this protects against: other users of the machine, and anyone who copies the file to another machine or reads it from a backup. What it does not: other programs running as the same user can unprotect the data too (on Windows any of them; on macOS the keychain may ask the user first), and so can anyone who signs in as the user. Every Neyuki script a user runs shares one key, so it does not keep one app's secrets from another. Deleting the keychain entry, or having an administrator reset the user's Windows password, makes existing blobs unreadable, so protect only what can be recovered another way (a session can be signed in to again). Because the OS secret store key cannot be scoped to a directory, `os.protect` and `os.unprotect` require unrestricted permissions (`--allow-all`).
 
 ## os.unprotect(blob: string): string
 

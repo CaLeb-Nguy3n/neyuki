@@ -17,6 +17,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 
 use crate::vm::libs::args::str_arg;
 use crate::vm::machine::VM;
+use crate::vm::permissions::PermissionScope;
 use crate::vm::value::Value;
 
 /// The operating-system families whose directory conventions differ.
@@ -154,30 +155,56 @@ pub(super) fn app_dir(
 
 /// Resolves the directory for the current platform and environment and
 /// creates it (with any missing parents) so the script can write into it
-/// straight away.
-fn ensure_dir(kind: DirKind, args: &[Value]) -> Result<Vec<Value>, String> {
+/// straight away. Under `--sandbox`, checks read and write permission before
+/// creating or disclosing the path.
+fn ensure_dir(vm: &VM, kind: DirKind, args: &[Value]) -> Result<Vec<Value>, String> {
     let app = str_arg(args, 0, "appName")?;
+    check_app_name(app)?;
+    if matches!(vm.permissions.write, PermissionScope::DenyAll) {
+        return Err(format!(
+            "permission denied: write access to app '{}' directory, run with --allow-write",
+            app
+        ));
+    }
+    if matches!(vm.permissions.read, PermissionScope::DenyAll) {
+        return Err(format!(
+            "permission denied: read access to app '{}' directory, run with --allow-read",
+            app
+        ));
+    }
     let path = app_dir(Platform::CURRENT, kind, app, &|name| {
         std::env::var(name).ok()
     })?;
+    if vm.permissions.check_write(&path).is_err() {
+        return Err(format!(
+            "permission denied: write access to app '{}' directory, run with --allow-write",
+            app
+        ));
+    }
+    if vm.permissions.check_read(&path).is_err() {
+        return Err(format!(
+            "permission denied: read access to app '{}' directory, run with --allow-read",
+            app
+        ));
+    }
     std::fs::create_dir_all(&path)
         .map_err(|err| format!("cannot create directory '{}': {}", path, err))?;
     Ok(vec![Value::string(path)])
 }
 
 /// `dataDir(appName)`: where an app keeps the files it owns.
-pub(super) fn os_data_dir(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
-    ensure_dir(DirKind::Data, args)
+pub(super) fn os_data_dir(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+    ensure_dir(vm, DirKind::Data, args)
 }
 
 /// `configDir(appName)`: where an app keeps its settings.
-pub(super) fn os_config_dir(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
-    ensure_dir(DirKind::Config, args)
+pub(super) fn os_config_dir(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+    ensure_dir(vm, DirKind::Config, args)
 }
 
 /// `cacheDir(appName)`: where an app keeps files it can rebuild.
-pub(super) fn os_cache_dir(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
-    ensure_dir(DirKind::Cache, args)
+pub(super) fn os_cache_dir(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+    ensure_dir(vm, DirKind::Cache, args)
 }
 
 // ---------------------------------------------------------------------------
@@ -231,7 +258,8 @@ fn unprotect_bytes(blob: &[u8], _account: &str) -> Result<Vec<u8>, String> {
 
 /// `protect(data)`: seals a string so only the current user on this machine
 /// can read it back with `unprotect`. Returns base64 text.
-pub(super) fn os_protect(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+pub(super) fn os_protect(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+    vm.permissions.check_secret_store("os.protect")?;
     let data = str_arg(args, 0, "data")?;
     #[cfg(windows)]
     let account = "";
@@ -242,7 +270,8 @@ pub(super) fn os_protect(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, Str
 }
 
 /// `unprotect(blob)`: the string `protect` sealed into `blob`.
-pub(super) fn os_unprotect(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+pub(super) fn os_unprotect(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+    vm.permissions.check_secret_store("os.unprotect")?;
     let blob = str_arg(args, 0, "blob")?;
     let blob = BASE64
         .decode(blob.trim())

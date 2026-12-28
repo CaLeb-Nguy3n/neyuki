@@ -3826,6 +3826,9 @@ fn op_eq(
     match vm.values_equal(base, a, b, unsafe { ip_of(vm, pc) }) {
         Ok(is_eq) => unsafe {
             let next_pc = if !is_eq {
+                if jump_if_false < 0 && vm.limits.is_tripped() && check_interrupt_tripped(vm, pc) {
+                    return STATUS_ERR;
+                }
                 pc.offset(jump_if_false as isize)
             } else {
                 pc
@@ -3863,6 +3866,9 @@ fn op_ne(
     match vm.values_equal(base, a, b, unsafe { ip_of(vm, pc) }) {
         Ok(is_eq) => unsafe {
             let next_pc = if is_eq {
+                if jump_if_false < 0 && vm.limits.is_tripped() && check_interrupt_tripped(vm, pc) {
+                    return STATUS_ERR;
+                }
                 pc.offset(jump_if_false as isize)
             } else {
                 pc
@@ -3985,6 +3991,9 @@ fn cold_cmp_slow(
     }
     unsafe {
         let next_pc = if res == 0 {
+            if jump_if_false < 0 && vm.limits.is_tripped() && check_interrupt_tripped(vm, pc) {
+                return STATUS_ERR;
+            }
             pc.offset(jump_if_false as isize)
         } else {
             pc
@@ -4105,6 +4114,9 @@ fn cold_cmp_k_slow(
     }
     unsafe {
         let next_pc = if res == 0 {
+            if jump_if_false < 0 && vm.limits.is_tripped() && check_interrupt_tripped(vm, pc) {
+                return STATUS_ERR;
+            }
             pc.offset(jump_if_false as isize)
         } else {
             pc
@@ -4224,6 +4236,9 @@ fn cold_cmp_imm_slow(
     }
     unsafe {
         let next_pc = if res == 0 {
+            if jump_if_false < 0 && vm.limits.is_tripped() && check_interrupt_tripped(vm, pc) {
+                return STATUS_ERR;
+            }
             pc.offset(jump_if_false as isize)
         } else {
             pc
@@ -4265,13 +4280,14 @@ macro_rules! def_cmp_quick_handlers {
                 let ra = &*regs.add(a as usize);
                 let rb = &*regs.add(b as usize);
                 if ra.is_inline_int() && rb.is_inline_int() {
-                    let next_pc =
-                        if !(ra.as_inline_int_unchecked() $op rb.as_inline_int_unchecked()) {
-                            pc.offset(jump_if_false as isize)
-                        } else {
-                            pc
-                        };
-                    dispatch!(vm, regs, next_pc, consts, dtbl);
+                    if !(ra.as_inline_int_unchecked() $op rb.as_inline_int_unchecked()) {
+                        if jump_if_false < 0 && vm.limits.is_tripped() {
+                            return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                        }
+                        let next_pc = pc.offset(jump_if_false as isize);
+                        dispatch!(vm, regs, next_pc, consts, dtbl);
+                    }
+                    dispatch!(vm, regs, pc, consts, dtbl);
                 }
                 (&*pc.sub(1)).set(AlignedExec(ExecInst::$var_deopt {
                     a,
@@ -4308,19 +4324,22 @@ macro_rules! def_cmp_quick_handlers {
                         b,
                         jump_if_false,
                     }));
-                    let next_pc =
-                        if !(ra.as_inline_int_unchecked() $op rb.as_inline_int_unchecked()) {
-                            pc.offset(jump_if_false as isize)
-                        } else {
-                            pc
-                        };
-                    dispatch!(vm, regs, next_pc, consts, dtbl);
+                    if !(ra.as_inline_int_unchecked() $op rb.as_inline_int_unchecked()) {
+                        if jump_if_false < 0 && vm.limits.is_tripped() {
+                            return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                        }
+                        let next_pc = pc.offset(jump_if_false as isize);
+                        dispatch!(vm, regs, next_pc, consts, dtbl);
+                    }
+                    dispatch!(vm, regs, pc, consts, dtbl);
                 } else if ra.is_float() && rb.is_float() {
-                    let next_pc = if ra.as_float_unchecked() $op rb.as_float_unchecked() {
-                        pc
-                    } else {
-                        pc.offset(jump_if_false as isize)
-                    };
+                    if ra.as_float_unchecked() $op rb.as_float_unchecked() {
+                        dispatch!(vm, regs, pc, consts, dtbl);
+                    }
+                    if jump_if_false < 0 && vm.limits.is_tripped() {
+                        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                    }
+                    let next_pc = pc.offset(jump_if_false as isize);
                     dispatch!(vm, regs, next_pc, consts, dtbl);
                 }
             }
@@ -4348,19 +4367,22 @@ macro_rules! def_cmp_quick_handlers {
                 let ra = &*regs.add(a as usize);
                 let rb = &*regs.add(b as usize);
                 if ra.is_inline_int() && rb.is_inline_int() {
-                    let next_pc =
-                        if !(ra.as_inline_int_unchecked() $op rb.as_inline_int_unchecked()) {
-                            pc.offset(jump_if_false as isize)
-                        } else {
-                            pc
-                        };
-                    dispatch!(vm, regs, next_pc, consts, dtbl);
+                    if !(ra.as_inline_int_unchecked() $op rb.as_inline_int_unchecked()) {
+                        if jump_if_false < 0 && vm.limits.is_tripped() {
+                            return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                        }
+                        let next_pc = pc.offset(jump_if_false as isize);
+                        dispatch!(vm, regs, next_pc, consts, dtbl);
+                    }
+                    dispatch!(vm, regs, pc, consts, dtbl);
                 } else if ra.is_float() && rb.is_float() {
-                    let next_pc = if ra.as_float_unchecked() $op rb.as_float_unchecked() {
-                        pc
-                    } else {
-                        pc.offset(jump_if_false as isize)
-                    };
+                    if ra.as_float_unchecked() $op rb.as_float_unchecked() {
+                        dispatch!(vm, regs, pc, consts, dtbl);
+                    }
+                    if jump_if_false < 0 && vm.limits.is_tripped() {
+                        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                    }
+                    let next_pc = pc.offset(jump_if_false as isize);
                     dispatch!(vm, regs, next_pc, consts, dtbl);
                 }
             }
@@ -4393,18 +4415,22 @@ fn op_gt(
         let ra = &*regs.add(a as usize);
         let rb = &*regs.add(b as usize);
         if ra.is_inline_int() && rb.is_inline_int() {
-            let next_pc = if !(ra.as_inline_int_unchecked() > rb.as_inline_int_unchecked()) {
-                pc.offset(jump_if_false as isize)
-            } else {
-                pc
-            };
-            dispatch!(vm, regs, next_pc, consts, dtbl);
+            if !(ra.as_inline_int_unchecked() > rb.as_inline_int_unchecked()) {
+                if jump_if_false < 0 && vm.limits.is_tripped() {
+                    return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                }
+                let next_pc = pc.offset(jump_if_false as isize);
+                dispatch!(vm, regs, next_pc, consts, dtbl);
+            }
+            dispatch!(vm, regs, pc, consts, dtbl);
         } else if ra.is_float() && rb.is_float() {
-            let next_pc = if ra.as_float_unchecked() > rb.as_float_unchecked() {
-                pc
-            } else {
-                pc.offset(jump_if_false as isize)
-            };
+            if ra.as_float_unchecked() > rb.as_float_unchecked() {
+                dispatch!(vm, regs, pc, consts, dtbl);
+            }
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
+            let next_pc = pc.offset(jump_if_false as isize);
             dispatch!(vm, regs, next_pc, consts, dtbl);
         }
     }
@@ -4433,18 +4459,22 @@ fn op_ge(
         let ra = &*regs.add(a as usize);
         let rb = &*regs.add(b as usize);
         if ra.is_inline_int() && rb.is_inline_int() {
-            let next_pc = if !(ra.as_inline_int_unchecked() >= rb.as_inline_int_unchecked()) {
-                pc.offset(jump_if_false as isize)
-            } else {
-                pc
-            };
-            dispatch!(vm, regs, next_pc, consts, dtbl);
+            if !(ra.as_inline_int_unchecked() >= rb.as_inline_int_unchecked()) {
+                if jump_if_false < 0 && vm.limits.is_tripped() {
+                    return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                }
+                let next_pc = pc.offset(jump_if_false as isize);
+                dispatch!(vm, regs, next_pc, consts, dtbl);
+            }
+            dispatch!(vm, regs, pc, consts, dtbl);
         } else if ra.is_float() && rb.is_float() {
-            let next_pc = if ra.as_float_unchecked() >= rb.as_float_unchecked() {
-                pc
-            } else {
-                pc.offset(jump_if_false as isize)
-            };
+            if ra.as_float_unchecked() >= rb.as_float_unchecked() {
+                dispatch!(vm, regs, pc, consts, dtbl);
+            }
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
+            let next_pc = pc.offset(jump_if_false as isize);
             dispatch!(vm, regs, next_pc, consts, dtbl);
         }
     }
@@ -4495,6 +4525,9 @@ fn cold_eq_k(
         Ok(eq) => unsafe {
             let take = if invert { eq } else { !eq };
             let next_pc = if take {
+                if jump_if_false < 0 && vm.limits.is_tripped() && check_interrupt_tripped(vm, pc) {
+                    return STATUS_ERR;
+                }
                 pc.offset(jump_if_false as isize)
             } else {
                 pc
@@ -4532,12 +4565,14 @@ fn op_eq_int_k(
         let ra = &*regs.add(a as usize);
         let rb = &*consts.add(k as usize);
         if ra.is_inline_int() && rb.is_inline_int() {
-            let next_pc = if ra.as_inline_int_unchecked() != rb.as_inline_int_unchecked() {
-                pc.offset(jump_if_false as isize)
-            } else {
-                pc
-            };
-            dispatch!(vm, regs, next_pc, consts, dtbl);
+            if ra.as_inline_int_unchecked() != rb.as_inline_int_unchecked() {
+                if jump_if_false < 0 && vm.limits.is_tripped() {
+                    return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                }
+                let next_pc = pc.offset(jump_if_false as isize);
+                dispatch!(vm, regs, next_pc, consts, dtbl);
+            }
+            dispatch!(vm, regs, pc, consts, dtbl);
         }
         (&*pc.sub(1)).set(AlignedExec(ExecInst::EqKGeneric {
             a,
@@ -4574,12 +4609,14 @@ fn op_eq_k(
                 k,
                 jump_if_false,
             }));
-            let next_pc = if ra.as_inline_int_unchecked() != rb.as_inline_int_unchecked() {
-                pc.offset(jump_if_false as isize)
-            } else {
-                pc
-            };
-            dispatch!(vm, regs, next_pc, consts, dtbl);
+            if ra.as_inline_int_unchecked() != rb.as_inline_int_unchecked() {
+                if jump_if_false < 0 && vm.limits.is_tripped() {
+                    return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                }
+                let next_pc = pc.offset(jump_if_false as isize);
+                dispatch!(vm, regs, next_pc, consts, dtbl);
+            }
+            dispatch!(vm, regs, pc, consts, dtbl);
         }
     }
     cold_eq_k(vm, regs, pc, consts, dtbl, raw)
@@ -4653,13 +4690,14 @@ macro_rules! def_cmp_k_quick_handlers {
                 let ra = &*regs.add(a as usize);
                 let rb = &*consts.add(k as usize);
                 if ra.is_inline_int() && rb.is_inline_int() {
-                    let next_pc =
-                        if !(ra.as_inline_int_unchecked() $op rb.as_inline_int_unchecked()) {
-                            pc.offset(jump_if_false as isize)
-                        } else {
-                            pc
-                        };
-                    dispatch!(vm, regs, next_pc, consts, dtbl);
+                    if !(ra.as_inline_int_unchecked() $op rb.as_inline_int_unchecked()) {
+                        if jump_if_false < 0 && vm.limits.is_tripped() {
+                            return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                        }
+                        let next_pc = pc.offset(jump_if_false as isize);
+                        dispatch!(vm, regs, next_pc, consts, dtbl);
+                    }
+                    dispatch!(vm, regs, pc, consts, dtbl);
                 }
                 (&*pc.sub(1)).set(AlignedExec(ExecInst::$var_deopt {
                     a,
@@ -4696,19 +4734,22 @@ macro_rules! def_cmp_k_quick_handlers {
                         k,
                         jump_if_false,
                     }));
-                    let next_pc =
-                        if !(ra.as_inline_int_unchecked() $op rb.as_inline_int_unchecked()) {
-                            pc.offset(jump_if_false as isize)
-                        } else {
-                            pc
-                        };
-                    dispatch!(vm, regs, next_pc, consts, dtbl);
+                    if !(ra.as_inline_int_unchecked() $op rb.as_inline_int_unchecked()) {
+                        if jump_if_false < 0 && vm.limits.is_tripped() {
+                            return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                        }
+                        let next_pc = pc.offset(jump_if_false as isize);
+                        dispatch!(vm, regs, next_pc, consts, dtbl);
+                    }
+                    dispatch!(vm, regs, pc, consts, dtbl);
                 } else if ra.is_float() && rb.is_float() {
-                    let next_pc = if ra.as_float_unchecked() $op rb.as_float_unchecked() {
-                        pc
-                    } else {
-                        pc.offset(jump_if_false as isize)
-                    };
+                    if ra.as_float_unchecked() $op rb.as_float_unchecked() {
+                        dispatch!(vm, regs, pc, consts, dtbl);
+                    }
+                    if jump_if_false < 0 && vm.limits.is_tripped() {
+                        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                    }
+                    let next_pc = pc.offset(jump_if_false as isize);
                     dispatch!(vm, regs, next_pc, consts, dtbl);
                 }
             }
@@ -4736,19 +4777,22 @@ macro_rules! def_cmp_k_quick_handlers {
                 let ra = &*regs.add(a as usize);
                 let rb = &*consts.add(k as usize);
                 if ra.is_inline_int() && rb.is_inline_int() {
-                    let next_pc =
-                        if !(ra.as_inline_int_unchecked() $op rb.as_inline_int_unchecked()) {
-                            pc.offset(jump_if_false as isize)
-                        } else {
-                            pc
-                        };
-                    dispatch!(vm, regs, next_pc, consts, dtbl);
+                    if !(ra.as_inline_int_unchecked() $op rb.as_inline_int_unchecked()) {
+                        if jump_if_false < 0 && vm.limits.is_tripped() {
+                            return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                        }
+                        let next_pc = pc.offset(jump_if_false as isize);
+                        dispatch!(vm, regs, next_pc, consts, dtbl);
+                    }
+                    dispatch!(vm, regs, pc, consts, dtbl);
                 } else if ra.is_float() && rb.is_float() {
-                    let next_pc = if ra.as_float_unchecked() $op rb.as_float_unchecked() {
-                        pc
-                    } else {
-                        pc.offset(jump_if_false as isize)
-                    };
+                    if ra.as_float_unchecked() $op rb.as_float_unchecked() {
+                        dispatch!(vm, regs, pc, consts, dtbl);
+                    }
+                    if jump_if_false < 0 && vm.limits.is_tripped() {
+                        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                    }
+                    let next_pc = pc.offset(jump_if_false as isize);
                     dispatch!(vm, regs, next_pc, consts, dtbl);
                 }
             }
@@ -4781,18 +4825,22 @@ fn op_gt_k(
         let ra = &*regs.add(a as usize);
         let rb = &*consts.add(k as usize);
         if ra.is_inline_int() && rb.is_inline_int() {
-            let next_pc = if !(ra.as_inline_int_unchecked() > rb.as_inline_int_unchecked()) {
-                pc.offset(jump_if_false as isize)
-            } else {
-                pc
-            };
-            dispatch!(vm, regs, next_pc, consts, dtbl);
+            if !(ra.as_inline_int_unchecked() > rb.as_inline_int_unchecked()) {
+                if jump_if_false < 0 && vm.limits.is_tripped() {
+                    return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                }
+                let next_pc = pc.offset(jump_if_false as isize);
+                dispatch!(vm, regs, next_pc, consts, dtbl);
+            }
+            dispatch!(vm, regs, pc, consts, dtbl);
         } else if ra.is_float() && rb.is_float() {
-            let next_pc = if ra.as_float_unchecked() > rb.as_float_unchecked() {
-                pc
-            } else {
-                pc.offset(jump_if_false as isize)
-            };
+            if ra.as_float_unchecked() > rb.as_float_unchecked() {
+                dispatch!(vm, regs, pc, consts, dtbl);
+            }
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
+            let next_pc = pc.offset(jump_if_false as isize);
             dispatch!(vm, regs, next_pc, consts, dtbl);
         }
     }
@@ -4821,18 +4869,22 @@ fn op_ge_k(
         let ra = &*regs.add(a as usize);
         let rb = &*consts.add(k as usize);
         if ra.is_inline_int() && rb.is_inline_int() {
-            let next_pc = if !(ra.as_inline_int_unchecked() >= rb.as_inline_int_unchecked()) {
-                pc.offset(jump_if_false as isize)
-            } else {
-                pc
-            };
-            dispatch!(vm, regs, next_pc, consts, dtbl);
+            if !(ra.as_inline_int_unchecked() >= rb.as_inline_int_unchecked()) {
+                if jump_if_false < 0 && vm.limits.is_tripped() {
+                    return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                }
+                let next_pc = pc.offset(jump_if_false as isize);
+                dispatch!(vm, regs, next_pc, consts, dtbl);
+            }
+            dispatch!(vm, regs, pc, consts, dtbl);
         } else if ra.is_float() && rb.is_float() {
-            let next_pc = if ra.as_float_unchecked() >= rb.as_float_unchecked() {
-                pc
-            } else {
-                pc.offset(jump_if_false as isize)
-            };
+            if ra.as_float_unchecked() >= rb.as_float_unchecked() {
+                dispatch!(vm, regs, pc, consts, dtbl);
+            }
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
+            let next_pc = pc.offset(jump_if_false as isize);
             dispatch!(vm, regs, next_pc, consts, dtbl);
         }
     }
@@ -4866,12 +4918,14 @@ fn op_eq_i(
         } else {
             false
         };
-        let next_pc = if !is_eq {
-            pc.offset(jump_if_false as isize)
-        } else {
-            pc
-        };
-        dispatch!(vm, regs, next_pc, consts, dtbl);
+        if !is_eq {
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
+            let next_pc = pc.offset(jump_if_false as isize);
+            dispatch!(vm, regs, next_pc, consts, dtbl);
+        }
+        dispatch!(vm, regs, pc, consts, dtbl);
     }
 }
 
@@ -4901,12 +4955,14 @@ fn op_ne_i(
         } else {
             false
         };
-        let next_pc = if is_eq {
-            pc.offset(jump_if_false as isize)
-        } else {
-            pc
-        };
-        dispatch!(vm, regs, next_pc, consts, dtbl);
+        if is_eq {
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
+            let next_pc = pc.offset(jump_if_false as isize);
+            dispatch!(vm, regs, next_pc, consts, dtbl);
+        }
+        dispatch!(vm, regs, pc, consts, dtbl);
     }
 }
 
@@ -4936,12 +4992,14 @@ macro_rules! def_cmp_imm_quick_handlers {
             unsafe {
                 let ra = &*regs.add(a as usize);
                 if ra.is_inline_int() {
-                    let next_pc = if !(ra.as_inline_int_unchecked() $op imm as i64) {
-                        pc.offset(jump_if_false as isize)
-                    } else {
-                        pc
-                    };
-                    dispatch!(vm, regs, next_pc, consts, dtbl);
+                    if !(ra.as_inline_int_unchecked() $op imm as i64) {
+                        if jump_if_false < 0 && vm.limits.is_tripped() {
+                            return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                        }
+                        let next_pc = pc.offset(jump_if_false as isize);
+                        dispatch!(vm, regs, next_pc, consts, dtbl);
+                    }
+                    dispatch!(vm, regs, pc, consts, dtbl);
                 }
                 (&*pc.sub(1)).set(AlignedExec(ExecInst::$var_deopt {
                     a,
@@ -4977,18 +5035,22 @@ macro_rules! def_cmp_imm_quick_handlers {
                         imm,
                         jump_if_false,
                     }));
-                    let next_pc = if !(ra.as_inline_int_unchecked() $op imm as i64) {
-                        pc.offset(jump_if_false as isize)
-                    } else {
-                        pc
-                    };
-                    dispatch!(vm, regs, next_pc, consts, dtbl);
+                    if !(ra.as_inline_int_unchecked() $op imm as i64) {
+                        if jump_if_false < 0 && vm.limits.is_tripped() {
+                            return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                        }
+                        let next_pc = pc.offset(jump_if_false as isize);
+                        dispatch!(vm, regs, next_pc, consts, dtbl);
+                    }
+                    dispatch!(vm, regs, pc, consts, dtbl);
                 } else if ra.is_float() {
-                    let next_pc = if ra.as_float_unchecked() $op imm as f64 {
-                        pc
-                    } else {
-                        pc.offset(jump_if_false as isize)
-                    };
+                    if ra.as_float_unchecked() $op imm as f64 {
+                        dispatch!(vm, regs, pc, consts, dtbl);
+                    }
+                    if jump_if_false < 0 && vm.limits.is_tripped() {
+                        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                    }
+                    let next_pc = pc.offset(jump_if_false as isize);
                     dispatch!(vm, regs, next_pc, consts, dtbl);
                 }
             }
@@ -5015,18 +5077,22 @@ macro_rules! def_cmp_imm_quick_handlers {
             unsafe {
                 let ra = &*regs.add(a as usize);
                 if ra.is_inline_int() {
-                    let next_pc = if !(ra.as_inline_int_unchecked() $op imm as i64) {
-                        pc.offset(jump_if_false as isize)
-                    } else {
-                        pc
-                    };
-                    dispatch!(vm, regs, next_pc, consts, dtbl);
+                    if !(ra.as_inline_int_unchecked() $op imm as i64) {
+                        if jump_if_false < 0 && vm.limits.is_tripped() {
+                            return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                        }
+                        let next_pc = pc.offset(jump_if_false as isize);
+                        dispatch!(vm, regs, next_pc, consts, dtbl);
+                    }
+                    dispatch!(vm, regs, pc, consts, dtbl);
                 } else if ra.is_float() {
-                    let next_pc = if ra.as_float_unchecked() $op imm as f64 {
-                        pc
-                    } else {
-                        pc.offset(jump_if_false as isize)
-                    };
+                    if ra.as_float_unchecked() $op imm as f64 {
+                        dispatch!(vm, regs, pc, consts, dtbl);
+                    }
+                    if jump_if_false < 0 && vm.limits.is_tripped() {
+                        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                    }
+                    let next_pc = pc.offset(jump_if_false as isize);
                     dispatch!(vm, regs, next_pc, consts, dtbl);
                 }
             }
@@ -5058,18 +5124,22 @@ fn op_gt_i(
     unsafe {
         let ra = &*regs.add(a as usize);
         if ra.is_inline_int() {
-            let next_pc = if !(ra.as_inline_int_unchecked() > imm as i64) {
-                pc.offset(jump_if_false as isize)
-            } else {
-                pc
-            };
-            dispatch!(vm, regs, next_pc, consts, dtbl);
+            if !(ra.as_inline_int_unchecked() > imm as i64) {
+                if jump_if_false < 0 && vm.limits.is_tripped() {
+                    return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                }
+                let next_pc = pc.offset(jump_if_false as isize);
+                dispatch!(vm, regs, next_pc, consts, dtbl);
+            }
+            dispatch!(vm, regs, pc, consts, dtbl);
         } else if ra.is_float() {
-            let next_pc = if ra.as_float_unchecked() > imm as f64 {
-                pc
-            } else {
-                pc.offset(jump_if_false as isize)
-            };
+            if ra.as_float_unchecked() > imm as f64 {
+                dispatch!(vm, regs, pc, consts, dtbl);
+            }
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
+            let next_pc = pc.offset(jump_if_false as isize);
             dispatch!(vm, regs, next_pc, consts, dtbl);
         }
     }
@@ -5097,18 +5167,22 @@ fn op_ge_i(
     unsafe {
         let ra = &*regs.add(a as usize);
         if ra.is_inline_int() {
-            let next_pc = if !(ra.as_inline_int_unchecked() >= imm as i64) {
-                pc.offset(jump_if_false as isize)
-            } else {
-                pc
-            };
-            dispatch!(vm, regs, next_pc, consts, dtbl);
+            if !(ra.as_inline_int_unchecked() >= imm as i64) {
+                if jump_if_false < 0 && vm.limits.is_tripped() {
+                    return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                }
+                let next_pc = pc.offset(jump_if_false as isize);
+                dispatch!(vm, regs, next_pc, consts, dtbl);
+            }
+            dispatch!(vm, regs, pc, consts, dtbl);
         } else if ra.is_float() {
-            let next_pc = if ra.as_float_unchecked() >= imm as f64 {
-                pc
-            } else {
-                pc.offset(jump_if_false as isize)
-            };
+            if ra.as_float_unchecked() >= imm as f64 {
+                dispatch!(vm, regs, pc, consts, dtbl);
+            }
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
+            let next_pc = pc.offset(jump_if_false as isize);
             dispatch!(vm, regs, next_pc, consts, dtbl);
         }
     }
@@ -5129,12 +5203,42 @@ fn op_test(
         unsafe { std::hint::unreachable_unchecked() }
     };
     unsafe {
-        let next_pc = if !(&*regs.add(reg as usize)).is_truthy() {
-            pc.offset(jump_if_false as isize)
-        } else {
-            pc
-        };
-        dispatch!(vm, regs, next_pc, consts, dtbl);
+        if !(&*regs.add(reg as usize)).is_truthy() {
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
+            let next_pc = pc.offset(jump_if_false as isize);
+            dispatch!(vm, regs, next_pc, consts, dtbl);
+        }
+        dispatch!(vm, regs, pc, consts, dtbl);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn check_interrupt_tripped(vm: &mut VM, pc: *const Cell<AlignedExec>) -> bool {
+    if let Err(e) = vm.limits.check_interrupt() {
+        fail_with(vm, pc, e);
+        return true;
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn cold_backward_interrupt(
+    vm: &mut VM,
+    regs: *mut Value,
+    pc: *const Cell<AlignedExec>,
+    consts: *const Value,
+    dtbl: DispatchTbl,
+    _raw: AlignedExec,
+) -> u8 {
+    if check_interrupt_tripped(vm, pc) {
+        return STATUS_ERR;
+    }
+    unsafe {
+        dispatch!(vm, regs, pc.sub(1), consts, dtbl);
     }
 }
 
@@ -5231,6 +5335,9 @@ fn op_for_loop_count(
         if (*rem_ptr).is_inline_int() && (*i_ptr).is_inline_int() && st_ref.is_inline_int() {
             let rem = (*rem_ptr).as_inline_int_unchecked();
             if rem > 0 {
+                if (rem & 0xFF) == 0 && vm.limits.is_tripped() {
+                    return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                }
                 let next = (*i_ptr)
                     .as_inline_int_unchecked()
                     .wrapping_add(st_ref.as_inline_int_unchecked());
@@ -5267,6 +5374,9 @@ fn op_for_loop_count1(
         if (*rem_ptr).is_inline_int() && (*i_ptr).is_inline_int() {
             let rem = (*rem_ptr).as_inline_int_unchecked();
             if rem > 0 {
+                if (rem & 0xFF) == 0 && vm.limits.is_tripped() {
+                    return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+                }
                 let next = (*i_ptr).as_inline_int_unchecked().wrapping_add(1);
                 if fits_inline_int(next) {
                     std::ptr::write(rem_ptr, Value::int(rem - 1));
@@ -6606,6 +6716,9 @@ fn op_tfor_loop(
     unsafe {
         let src = regs.add(b as usize + 3);
         if (&*src).is_nil() {
+            if jump < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
             let next_pc = pc.offset(jump as isize);
             dispatch!(vm, regs, next_pc, consts, dtbl);
         }

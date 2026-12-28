@@ -277,6 +277,7 @@ fn os_run(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
         Some(ValueView::Table(options)) => {
             let options = options.borrow();
             if let Some(cwd) = string_field(&options, "cwd")? {
+                vm.permissions.check_read(&cwd)?;
                 command.current_dir(cwd);
             }
             input = string_field(&options, "stdin")?;
@@ -297,6 +298,7 @@ fn os_run(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
                 ValueView::Table(env) => {
                     for (key, value) in env.borrow().fields.iter() {
                         if let Some(v) = value.as_str() {
+                            vm.permissions.check_run_env(key)?;
                             command.env(&**key, v);
                         } else {
                             return Err(format!(
@@ -382,7 +384,9 @@ fn os_sleep(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     if !seconds.is_finite() || seconds < 0.0 {
         return Err("seconds must be a non-negative number".to_string());
     }
-    std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
+    let duration = std::time::Duration::try_from_secs_f64(seconds)
+        .map_err(|_| "seconds is out of range".to_string())?;
+    std::thread::sleep(duration);
     Ok(vec![])
 }
 
