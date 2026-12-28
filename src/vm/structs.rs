@@ -49,7 +49,7 @@ impl VM {
         if constants > 0 && !self.fill_in_constants(callee, constants) {
             return false;
         }
-        self.finish_construction(callee);
+        self.finish_construction(callee, false);
         true
     }
 
@@ -69,7 +69,7 @@ impl VM {
         if plan.constants > 0 || plan.computed {
             self.fill_in_defaults(callee)?;
         }
-        self.finish_construction(callee);
+        self.finish_construction(callee, plan.computed);
         if retc == MULTRET {
             self.top = callee + 1;
         } else {
@@ -219,14 +219,27 @@ impl VM {
     }
 
     /// Makes the table after register `callee` an instance of the struct in
-    /// it, and puts it there as the result of the call.
+    /// it, and puts it there as the result of the call. When `check_gc` is
+    /// true (computed defaults ran arbitrary script code), re-checks whether
+    /// the struct gained a callable `__gc` and pins the instance if so.
     #[inline]
-    fn finish_construction(&mut self, callee: usize) {
+    fn finish_construction(&mut self, callee: usize, check_gc: bool) {
         let instance = std::mem::replace(&mut self.stack[callee + 1], Value::NIL);
         self.gc.write_barrier(&instance, &self.stack[callee]);
         let structure = std::mem::replace(&mut self.stack[callee], Value::NIL);
         if let (Some(table), Ok(structure)) = (instance.as_table(), structure.into_table()) {
-            table.borrow_mut().metatable = Some(structure);
+            let has_gc = check_gc
+                && structure
+                    .borrow()
+                    .fields
+                    .get("__gc")
+                    .is_some_and(Value::is_callable);
+            let t_rc = table.to_rc();
+            if has_gc {
+                self.gc.ensure_table_registered(&t_rc);
+                self.gc.pin_table(&t_rc);
+            }
+            t_rc.borrow_mut().metatable = Some(structure);
         }
         self.stack[callee] = instance;
     }

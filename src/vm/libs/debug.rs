@@ -358,8 +358,14 @@ fn debug_setmetatable(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String>
     let gc_handler = mt
         .as_ref()
         .is_some_and(|mt| mt.borrow().get_str("__gc").is_callable());
-    t.borrow_mut().metatable = mt;
     let t_rc = t.to_rc();
+    if mt.is_some() {
+        vm.gc.ensure_table_registered(&t_rc);
+        if let Some(mt_val) = args.get(1) {
+            vm.gc.ensure_table_val_registered(mt_val);
+        }
+    }
+    t_rc.borrow_mut().metatable = mt;
     if gc_handler {
         vm.gc.pin_table(&t_rc);
     } else {

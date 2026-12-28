@@ -198,7 +198,6 @@ impl VM {
         if depth > 100 {
             return Err("loop in settable / __newindex chain".to_string());
         }
-        self.gc.write_barrier(table, &val);
         match table.view() {
             ValueView::Table(t) => {
                 if t.borrow().frozen {
@@ -223,6 +222,7 @@ impl VM {
                         }
                     }
                 }
+                self.gc.write_barrier_kv(table, &key, &val);
                 t.borrow_mut().raw_set(key, val)
             }
             ValueView::Buffer(b) => {

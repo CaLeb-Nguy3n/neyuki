@@ -52,6 +52,8 @@ fn setmetatable(gc: &mut GcTracker, table: &Value, meta: &Value) -> Option<Value
     if t.borrow().metatable.is_some() || mt.borrow().fields.get("__gc").is_some() {
         return None;
     }
+    gc.ensure_table_val_registered(table);
+    gc.ensure_table_val_registered(meta);
     t.borrow_mut().metatable = Some(mt.to_rc());
     gc.unpin_table(t.as_ptr());
     gc.write_barrier(table, meta);

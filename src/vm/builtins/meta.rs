@@ -37,6 +37,8 @@ pub fn builtin_setmetatable(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, S
             Ok(vec![tbl_val.clone()])
         }
         ValueView::Table(mt) => {
+            vm.gc.ensure_table_registered(&t_rc);
+            vm.gc.ensure_table_val_registered(mt_val);
             t_rc.borrow_mut().metatable = Some(mt.to_rc());
             if pinned_now {
                 vm.gc.pin_table(&t_rc);
@@ -94,7 +96,7 @@ pub fn builtin_rawset(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String>
     if key.is_bigint() {
         return Err("table index too large".to_string());
     }
-    vm.gc.write_barrier(table, &val);
+    vm.gc.write_barrier_kv(table, &key, &val);
     t.borrow_mut().raw_set(key, val)?;
     Ok(vec![table.clone()])
 }

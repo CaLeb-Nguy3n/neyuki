@@ -1286,8 +1286,11 @@ fn cold_set_table(
         unsafe { std::hint::unreachable_unchecked() }
     };
     unsafe {
-        vm.gc
-            .write_barrier(&*regs.add(table as usize), &*regs.add(val as usize));
+        vm.gc.write_barrier_kv(
+            &*regs.add(table as usize),
+            &*regs.add(key as usize),
+            &*regs.add(val as usize),
+        );
         if try_set_table_fast(regs, table, key, val) {
             dispatch!(vm, regs, pc, consts, dtbl);
         }
