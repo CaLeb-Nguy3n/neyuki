@@ -540,7 +540,8 @@ fn parse_duration(raw: &str) -> Result<std::time::Duration, String> {
         if n < 0.0 || !n.is_finite() {
             return Err(format!("invalid duration '{}'", raw));
         }
-        Ok(std::time::Duration::from_secs_f64(n))
+        std::time::Duration::try_from_secs_f64(n)
+            .map_err(|_| format!("duration '{}' is out of range", raw))
     } else if let Some(m) = raw.strip_suffix('m') {
         let n: f64 = m
             .parse()
@@ -548,7 +549,8 @@ fn parse_duration(raw: &str) -> Result<std::time::Duration, String> {
         if n < 0.0 || !n.is_finite() {
             return Err(format!("invalid duration '{}'", raw));
         }
-        Ok(std::time::Duration::from_secs_f64(n * 60.0))
+        std::time::Duration::try_from_secs_f64(n * 60.0)
+            .map_err(|_| format!("duration '{}' is out of range", raw))
     } else {
         let n: f64 = raw
             .parse()
@@ -556,7 +558,8 @@ fn parse_duration(raw: &str) -> Result<std::time::Duration, String> {
         if n < 0.0 || !n.is_finite() {
             return Err(format!("invalid duration '{}'", raw));
         }
-        Ok(std::time::Duration::from_secs_f64(n))
+        std::time::Duration::try_from_secs_f64(n)
+            .map_err(|_| format!("duration '{}' is out of range", raw))
     }
 }
 

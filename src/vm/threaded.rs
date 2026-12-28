@@ -3822,6 +3822,9 @@ fn op_eq(
     else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump_if_false < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     let base = unsafe { base_of(vm, regs) };
     match vm.values_equal(base, a, b, unsafe { ip_of(vm, pc) }) {
         Ok(is_eq) => unsafe {
@@ -3859,6 +3862,9 @@ fn op_ne(
     else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump_if_false < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     let base = unsafe { base_of(vm, regs) };
     match vm.values_equal(base, a, b, unsafe { ip_of(vm, pc) }) {
         Ok(is_eq) => unsafe {
@@ -4261,6 +4267,9 @@ macro_rules! def_cmp_quick_handlers {
             else {
                 unsafe { std::hint::unreachable_unchecked() }
             };
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
             unsafe {
                 let ra = &*regs.add(a as usize);
                 let rb = &*regs.add(b as usize);
@@ -4299,6 +4308,9 @@ macro_rules! def_cmp_quick_handlers {
             else {
                 unsafe { std::hint::unreachable_unchecked() }
             };
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
             unsafe {
                 let ra = &*regs.add(a as usize);
                 let rb = &*regs.add(b as usize);
@@ -4344,6 +4356,9 @@ macro_rules! def_cmp_quick_handlers {
             else {
                 unsafe { std::hint::unreachable_unchecked() }
             };
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
             unsafe {
                 let ra = &*regs.add(a as usize);
                 let rb = &*regs.add(b as usize);
@@ -4389,6 +4404,9 @@ fn op_gt(
     else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump_if_false < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     unsafe {
         let ra = &*regs.add(a as usize);
         let rb = &*regs.add(b as usize);
@@ -4429,6 +4447,9 @@ fn op_ge(
     else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump_if_false < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     unsafe {
         let ra = &*regs.add(a as usize);
         let rb = &*regs.add(b as usize);
@@ -4528,6 +4549,9 @@ fn op_eq_int_k(
     else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump_if_false < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     unsafe {
         let ra = &*regs.add(a as usize);
         let rb = &*consts.add(k as usize);
@@ -4565,6 +4589,9 @@ fn op_eq_k(
     else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump_if_false < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     unsafe {
         let ra = &*regs.add(a as usize);
         let rb = &*consts.add(k as usize);
@@ -4597,11 +4624,14 @@ fn op_eq_k_generic(
     let ExecInst::EqKGeneric {
         a: _,
         k: _,
-        jump_if_false: _,
+        jump_if_false,
     } = inst
     else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump_if_false < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     cold_eq_k(vm, regs, pc, consts, dtbl, raw)
 }
 
@@ -4622,6 +4652,9 @@ fn op_ne_k(
     else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump_if_false < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     let _ = (a, k, jump_if_false);
     cold_eq_k(vm, regs, pc, consts, dtbl, raw)
 }
@@ -4649,6 +4682,9 @@ macro_rules! def_cmp_k_quick_handlers {
             else {
                 unsafe { std::hint::unreachable_unchecked() }
             };
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
             unsafe {
                 let ra = &*regs.add(a as usize);
                 let rb = &*consts.add(k as usize);
@@ -4687,6 +4723,9 @@ macro_rules! def_cmp_k_quick_handlers {
             else {
                 unsafe { std::hint::unreachable_unchecked() }
             };
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
             unsafe {
                 let ra = &*regs.add(a as usize);
                 let rb = &*consts.add(k as usize);
@@ -4732,6 +4771,9 @@ macro_rules! def_cmp_k_quick_handlers {
             else {
                 unsafe { std::hint::unreachable_unchecked() }
             };
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
             unsafe {
                 let ra = &*regs.add(a as usize);
                 let rb = &*consts.add(k as usize);
@@ -4777,6 +4819,9 @@ fn op_gt_k(
     else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump_if_false < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     unsafe {
         let ra = &*regs.add(a as usize);
         let rb = &*consts.add(k as usize);
@@ -4817,6 +4862,9 @@ fn op_ge_k(
     else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump_if_false < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     unsafe {
         let ra = &*regs.add(a as usize);
         let rb = &*consts.add(k as usize);
@@ -4857,6 +4905,9 @@ fn op_eq_i(
     else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump_if_false < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     unsafe {
         let ra = &*regs.add(a as usize);
         let is_eq = if ra.is_inline_int() {
@@ -4892,6 +4943,9 @@ fn op_ne_i(
     else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump_if_false < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     unsafe {
         let ra = &*regs.add(a as usize);
         let is_eq = if ra.is_inline_int() {
@@ -4933,6 +4987,9 @@ macro_rules! def_cmp_imm_quick_handlers {
             else {
                 unsafe { std::hint::unreachable_unchecked() }
             };
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
             unsafe {
                 let ra = &*regs.add(a as usize);
                 if ra.is_inline_int() {
@@ -4969,6 +5026,9 @@ macro_rules! def_cmp_imm_quick_handlers {
             else {
                 unsafe { std::hint::unreachable_unchecked() }
             };
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
             unsafe {
                 let ra = &*regs.add(a as usize);
                 if ra.is_inline_int() {
@@ -5012,6 +5072,9 @@ macro_rules! def_cmp_imm_quick_handlers {
             else {
                 unsafe { std::hint::unreachable_unchecked() }
             };
+            if jump_if_false < 0 && vm.limits.is_tripped() {
+                return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+            }
             unsafe {
                 let ra = &*regs.add(a as usize);
                 if ra.is_inline_int() {
@@ -5055,6 +5118,9 @@ fn op_gt_i(
     else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump_if_false < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     unsafe {
         let ra = &*regs.add(a as usize);
         if ra.is_inline_int() {
@@ -5094,6 +5160,9 @@ fn op_ge_i(
     else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump_if_false < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     unsafe {
         let ra = &*regs.add(a as usize);
         if ra.is_inline_int() {
@@ -5128,6 +5197,9 @@ fn op_test(
     let ExecInst::Test { reg, jump_if_false } = inst else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump_if_false < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     unsafe {
         let next_pc = if !(&*regs.add(reg as usize)).is_truthy() {
             pc.offset(jump_if_false as isize)
@@ -5135,6 +5207,34 @@ fn op_test(
             pc
         };
         dispatch!(vm, regs, next_pc, consts, dtbl);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn check_interrupt_tripped(vm: &mut VM, pc: *const Cell<AlignedExec>) -> bool {
+    if let Err(e) = vm.limits.check_interrupt() {
+        fail_with(vm, pc, e);
+        return true;
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn cold_backward_interrupt(
+    vm: &mut VM,
+    regs: *mut Value,
+    pc: *const Cell<AlignedExec>,
+    consts: *const Value,
+    dtbl: DispatchTbl,
+    _raw: AlignedExec,
+) -> u8 {
+    if check_interrupt_tripped(vm, pc) {
+        return STATUS_ERR;
+    }
+    unsafe {
+        dispatch!(vm, regs, pc.sub(1), consts, dtbl);
     }
 }
 
@@ -5194,6 +5294,9 @@ fn op_for_prep(
     let ExecInst::ForPrep { base: b, jump } = inst else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     unsafe {
         let init = &*regs.add(b as usize);
         let step = &*regs.add(b as usize + 2);
@@ -5224,6 +5327,9 @@ fn op_for_loop_count(
     let ExecInst::ForLoopCount { base: b, jump } = inst else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     unsafe {
         let rem_ptr = regs.add(b as usize + 1);
         let i_ptr = regs.add(b as usize);
@@ -5261,6 +5367,9 @@ fn op_for_loop_count1(
     let ExecInst::ForLoopCount1 { base: b, jump } = inst else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     unsafe {
         let rem_ptr = regs.add(b as usize + 1);
         let i_ptr = regs.add(b as usize);
@@ -6603,6 +6712,9 @@ fn op_tfor_loop(
     let ExecInst::TForLoop { base: b, jump } = inst else {
         unsafe { std::hint::unreachable_unchecked() }
     };
+    if jump < 0 && vm.limits.is_tripped() {
+        return cold_backward_interrupt(vm, regs, pc, consts, dtbl, raw);
+    }
     unsafe {
         let src = regs.add(b as usize + 3);
         if (&*src).is_nil() {

@@ -36,6 +36,7 @@ use ureq::ResponseExt;
 use crate::app::Entry;
 use crate::vm::buffer::VmBuffer;
 use crate::vm::machine::VM;
+use crate::vm::permissions::{PermissionScope, Permissions, format_host_port};
 use crate::vm::value::{NativeDef, StrRef, Value, VmTable};
 
 pub(crate) const NATIVES: &[NativeDef] = &[
@@ -203,7 +204,9 @@ fn timeout_arg(args: &[Value], index: usize, name: &str) -> Result<Option<Durati
     if seconds == 0.0 {
         return Ok(None);
     }
-    Ok(Some(Duration::from_secs_f64(seconds)))
+    let duration =
+        Duration::try_from_secs_f64(seconds).map_err(|_| format!("{} is out of range", name))?;
+    Ok(Some(duration))
 }
 
 fn bool_arg(args: &[Value], index: usize, name: &str, default: bool) -> Result<bool, String> {
@@ -437,12 +440,155 @@ const DEFAULT_READ: u64 = 64 * 1024;
 struct RequestSpec {
     method: String,
     url: String,
+    origin: (String, String, u16),
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
     timeout: Option<Duration>,
     follow: bool,
     max_body: u64,
     stream: bool,
+    permissions: Permissions,
+}
+
+/// Validates an HTTP(S) URL with `ureq`'s own URI parser and checks network
+/// permissions against the exact resolved `(host, port)`.
+fn check_http_url_permission(
+    permissions: &Permissions,
+    url: &str,
+) -> Result<(String, String, u16), String> {
+    if matches!(permissions.net, PermissionScope::DenyAll) {
+        permissions.check_net(url)?;
+    }
+    if url.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err(format!(
+            "cannot build request for `{url}`: URL contains control characters"
+        ));
+    }
+    let uri: ureq::http::Uri = url
+        .parse()
+        .map_err(|err| format!("cannot build request for `{}`: {}", url, err))?;
+    let scheme = uri
+        .scheme_str()
+        .filter(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+        .ok_or_else(|| {
+            format!("cannot build request for `{url}`: URL must use http:// or https://")
+        })?;
+    let host = uri
+        .host()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| format!("cannot build request for `{}`: URL has no host", url))?;
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
+    let port = uri.port_u16().unwrap_or(default_port);
+    let target = format_host_port(host, port);
+    permissions.check_net(&target)?;
+    Ok((scheme.to_ascii_lowercase(), host.to_ascii_lowercase(), port))
+}
+
+/// Removes `.` and `..` path segments per RFC 3986 §5.2.4.
+fn remove_dot_segments(path: &str) -> String {
+    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&segments.join("/"));
+    if trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
+
+/// Resolves an HTTP `Location` header relative to `base`.
+fn resolve_redirect_url(base: &ureq::http::Uri, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.is_empty() || loc.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err("redirect Location header is invalid".to_string());
+    }
+    let loc = loc.split('#').next().unwrap_or(loc);
+    if !loc.is_empty()
+        && let Some(colon_slashes) = loc.find("://")
+    {
+        let before = &loc[..colon_slashes];
+        if !before.is_empty()
+            && before.as_bytes()[0].is_ascii_alphabetic()
+            && before
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            if !before.eq_ignore_ascii_case("http") && !before.eq_ignore_ascii_case("https") {
+                return Err(format!("unsupported redirect scheme `{}`", before));
+            }
+            return Ok(loc.to_string());
+        }
+    }
+    let scheme = base
+        .scheme_str()
+        .ok_or_else(|| "base URL is missing scheme".to_string())?;
+    let base_host = base
+        .host()
+        .ok_or_else(|| "base URL is missing host".to_string())?;
+    let base_authority = match base.port_u16() {
+        Some(port) => format!("{}:{}", base_host, port),
+        None => base_host.to_string(),
+    };
+    if loc.is_empty() {
+        return match base.query() {
+            Some(q) => Ok(format!(
+                "{}://{}{}?{}",
+                scheme,
+                base_authority,
+                base.path(),
+                q
+            )),
+            None => Ok(format!("{}://{}{}", scheme, base_authority, base.path())),
+        };
+    }
+    if loc.starts_with("//") {
+        return Ok(format!("{}:{}", scheme, loc));
+    }
+    if let Some(colon) = loc.find(':') {
+        let before = &loc[..colon];
+        if !before.is_empty()
+            && !before.contains(['/', '?', '\\'])
+            && before.as_bytes()[0].is_ascii_alphabetic()
+            && before
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return Err(format!("unsupported redirect scheme `{}`", before));
+        }
+    }
+    if loc.starts_with('/') {
+        return Ok(format!("{}://{}{}", scheme, base_authority, loc));
+    }
+    if loc.starts_with('?') {
+        let path = base.path();
+        return Ok(format!("{scheme}://{base_authority}{path}{loc}"));
+    }
+    let (rel_path, rel_query) = match loc.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (loc, None),
+    };
+    let base_dir = match base.path().rfind('/') {
+        Some(idx) => &base.path()[..=idx],
+        None => "/",
+    };
+    let merged = remove_dot_segments(&format!("{}{}", base_dir, rel_path));
+    match rel_query {
+        Some(q) => Ok(format!("{}://{}{}?{}", scheme, base_authority, merged, q)),
+        None => Ok(format!("{}://{}{}", scheme, base_authority, merged)),
+    }
 }
 
 /// A body read to the end, or one left open for `__http_read`.
@@ -460,39 +606,108 @@ struct RawResponse {
 }
 
 fn perform_request(spec: RequestSpec) -> Result<RawResponse, String> {
+    const MAX_REDIRECTS: usize = 10;
     let RequestSpec {
-        method,
-        url,
-        headers,
-        body,
+        method: orig_method,
+        url: orig_url,
+        origin,
+        mut headers,
+        mut body,
         timeout,
         follow,
         max_body,
         stream,
+        permissions,
     } = spec;
-    let mut builder = ureq::http::Request::builder()
-        .method(method.as_str())
-        .uri(url.as_str());
-    for (name, value) in &headers {
-        builder = builder.header(name.as_str(), value.as_str());
-    }
-    let request = builder
-        .body(body.unwrap_or_default())
-        .map_err(|err| format!("cannot build request for `{}`: {}", url, err))?;
-    let configured = agent()
-        .configure_request(request)
-        .max_redirects(if follow { 10 } else { 0 });
-    // A streamed body may legitimately take far longer than any timeout to
-    // arrive, so there the timeout only covers getting the response head.
-    let request = if stream {
-        configured.timeout_recv_response(timeout).build()
+    let mut current_method = orig_method.clone();
+    let mut current_url = orig_url.clone();
+    let mut current_origin = origin;
+    let deadline = if !stream {
+        timeout.and_then(|d| std::time::Instant::now().checked_add(d))
     } else {
-        configured.timeout_global(timeout).build()
+        None
     };
+    let mut redirects = 0usize;
 
-    let response = agent()
-        .run(request)
-        .map_err(|err| format!("cannot {} `{}`: {}", method, url, err))?;
+    let response = loop {
+        let hop_timeout = if let Some(dl) = deadline {
+            let remaining = dl.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!("cannot {} `{}`: timeout", orig_method, orig_url));
+            }
+            Some(remaining)
+        } else {
+            timeout
+        };
+        let mut builder = ureq::http::Request::builder()
+            .method(current_method.as_str())
+            .uri(current_url.as_str());
+        for (name, value) in &headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        let req_body = if follow {
+            body.clone().unwrap_or_default()
+        } else {
+            body.take().unwrap_or_default()
+        };
+        let request = builder
+            .body(req_body)
+            .map_err(|err| format!("cannot build request for `{}`: {}", current_url, err))?;
+        let configured = agent().configure_request(request).max_redirects(0);
+        // A streamed body may legitimately take far longer than any timeout to
+        // arrive, so there the timeout only covers getting the response head.
+        let request = if stream {
+            configured.timeout_recv_response(hop_timeout).build()
+        } else {
+            configured.timeout_global(hop_timeout).build()
+        };
+
+        let response = agent()
+            .run(request)
+            .map_err(|err| format!("cannot {} `{}`: {}", orig_method, orig_url, err))?;
+
+        let status = response.status().as_u16();
+        let location = if follow && matches!(status, 301 | 302 | 303 | 307 | 308) {
+            response.headers().get("location")
+        } else {
+            None
+        };
+        let Some(location) = location else {
+            break response;
+        };
+        if redirects >= MAX_REDIRECTS {
+            return Err(format!(
+                "cannot {orig_method} `{orig_url}`: too many redirects"
+            ));
+        }
+        let location = location
+            .to_str()
+            .map_err(|_| "redirect Location header is not valid UTF-8".to_string())?;
+        let next_url = resolve_redirect_url(response.get_uri(), location)?;
+        let next_origin = check_http_url_permission(&permissions, &next_url)?;
+
+        // RFC 9110 §15.4: rewrite POST -> GET on 301/302, and non-GET/HEAD -> GET on 303.
+        let drop_body = (status == 303 && !matches!(current_method.as_str(), "GET" | "HEAD"))
+            || (matches!(status, 301 | 302) && current_method == "POST");
+        if drop_body {
+            current_method = "GET".to_string();
+            body = None;
+            headers.retain(|(name, _)| {
+                !name.eq_ignore_ascii_case("content-length")
+                    && !name.eq_ignore_ascii_case("content-type")
+            });
+        }
+        if next_origin != current_origin {
+            headers.retain(|(name, _)| {
+                !name.eq_ignore_ascii_case("authorization")
+                    && !name.eq_ignore_ascii_case("proxy-authorization")
+                    && !name.eq_ignore_ascii_case("cookie")
+            });
+        }
+        current_url = next_url;
+        current_origin = next_origin;
+        redirects += 1;
+    };
 
     let status = response.status().as_u16();
     let final_url = response.get_uri().to_string();
@@ -513,9 +728,9 @@ fn perform_request(spec: RequestSpec) -> Result<RawResponse, String> {
             .map_err(|err| match err {
                 ureq::Error::BodyExceedsLimit(_) => format!(
                     "response from `{}` is larger than maxBody ({} bytes)",
-                    url, max_body
+                    orig_url, max_body
                 ),
-                err => format!("cannot read response from `{}`: {}", url, err),
+                err => format!("cannot read response from `{}`: {}", orig_url, err),
             })?;
         ResponseBody::Complete(bytes)
     };
@@ -537,17 +752,27 @@ fn perform_request(spec: RequestSpec) -> Result<RawResponse, String> {
 /// Inside a task the request runs on a worker thread and only that task
 /// waits for it; see `background::run`.
 fn builtin_request(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+    let method = string_arg(args, 0, "method")?.to_ascii_uppercase();
+    let url = string_arg(args, 1, "url")?;
+    let headers = headers_arg(args, 2, "headers")?;
+    let body = optional_body_arg(args, 3, "body")?;
+    let timeout = timeout_arg(args, 4, "timeout")?;
+    let follow = bool_arg(args, 5, "follow", true)?;
+    let max_body = max_body_arg(args, 6)?;
+    let stream = bool_arg(args, 7, "stream", false)?;
+    let origin = check_http_url_permission(&vm.permissions, &url)?;
     let spec = RequestSpec {
-        method: string_arg(args, 0, "method")?.to_ascii_uppercase(),
-        url: string_arg(args, 1, "url")?,
-        headers: headers_arg(args, 2, "headers")?,
-        body: optional_body_arg(args, 3, "body")?,
-        timeout: timeout_arg(args, 4, "timeout")?,
-        follow: bool_arg(args, 5, "follow", true)?,
-        max_body: max_body_arg(args, 6)?,
-        stream: bool_arg(args, 7, "stream", false)?,
+        method,
+        url,
+        origin,
+        headers,
+        body,
+        timeout,
+        follow,
+        max_body,
+        stream,
+        permissions: vm.permissions.clone(),
     };
-    vm.permissions.check_net(&spec.url)?;
     crate::vm::libs::background::run(vm, move || perform_request(spec), finish_request)
 }
 
@@ -683,7 +908,8 @@ fn builtin_listen(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
         return Err(format!("port {} is out of range (0-65535)", port));
     }
     let address = format!("{}:{}", host, port);
-    vm.permissions.check_net(&address)?;
+    vm.permissions
+        .check_net(&format_host_port(&host, port as u16))?;
     let server = tiny_http::Server::http(&address)
         .map_err(|err| format!("cannot listen on `{}`: {}", address, err))?;
     let bound_port = server
@@ -795,7 +1021,7 @@ fn accept_request(
     max_body: u64,
     timeout: Option<Duration>,
 ) -> Result<Option<(tiny_http::Request, Vec<u8>)>, String> {
-    let deadline = timeout.map(|duration| std::time::Instant::now() + duration);
+    let deadline = timeout.and_then(|duration| std::time::Instant::now().checked_add(duration));
     loop {
         let received = match deadline {
             Some(deadline) => {
@@ -954,13 +1180,38 @@ fn builtin_proxy(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let id = integer_arg(args, 0, "request")?;
     let base = string_arg(args, 1, "target")?;
     let timeout = timeout_arg(args, 2, "timeout")?;
-    vm.permissions.check_net(&base)?;
+    let base_origin = check_http_url_permission(&vm.permissions, &base)?;
 
     let (request, body) = PENDING
         .with(|pending| pending.borrow_mut().remove(&id))
         .ok_or_else(|| "request was already answered".to_string())?;
     let method = request.method().as_str().to_ascii_uppercase();
-    let url = format!("{}{}", base.trim_end_matches('/'), request.url());
+    let req_path = request.url();
+    if !req_path.starts_with('/') || req_path.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        let message = format!(
+            "cannot forward {} {}: request target must be an origin-form path",
+            method, req_path
+        );
+        let reply = tiny_http::Response::from_string(format!("Bad Request: {}\n", message))
+            .with_status_code(tiny_http::StatusCode(400));
+        let _ = request.respond(reply);
+        return Err(message);
+    }
+    let url = format!("{}{}", base.trim_end_matches('/'), req_path);
+    if let Err(err) = check_http_url_permission(&vm.permissions, &url).and_then(|origin| {
+        if origin == base_origin {
+            Ok(())
+        } else {
+            Err(format!(
+                "permission denied: proxy target '{url}' resolved to a different origin"
+            ))
+        }
+    }) {
+        let reply = tiny_http::Response::from_string(format!("Bad Gateway: {}\n", err))
+            .with_status_code(tiny_http::StatusCode(502));
+        let _ = request.respond(reply);
+        return Err(err);
+    }
 
     match proxy_upstream(&request, &method, &url, body, timeout) {
         Ok(response) => {
@@ -1092,9 +1343,9 @@ fn builtin_forward(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let port = integer_arg(args, 1, "port")?;
     let target_host = string_arg(args, 2, "target host")?;
     let target_port = integer_arg(args, 3, "target port")?;
-    vm.permissions.check_net(&format!("{}:{}", host, port))?;
-    vm.permissions
-        .check_net(&format!("{}:{}", target_host, target_port))?;
+    if matches!(vm.permissions.net, PermissionScope::DenyAll) {
+        vm.permissions.check_net(&format!("{}:{}", host, port))?;
+    }
     if port > u64::from(u16::MAX) {
         return Err(format!("port {} is out of range (0-65535)", port));
     }
@@ -1104,6 +1355,10 @@ fn builtin_forward(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
             target_port
         ));
     }
+    vm.permissions
+        .check_net(&format_host_port(&host, port as u16))?;
+    vm.permissions
+        .check_net(&format_host_port(&target_host, target_port as u16))?;
     let address = format!("{}:{}", host, port);
     let listener = TcpListener::bind(&address)
         .map_err(|err| format!("cannot listen on `{}`: {}", address, err))?;
@@ -1154,7 +1409,7 @@ fn builtin_forward(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
 fn builtin_forward_wait(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let id = integer_arg(args, 0, "forward")?;
     let timeout = timeout_arg(args, 1, "timeout")?;
-    let deadline = timeout.map(|duration| std::time::Instant::now() + duration);
+    let deadline = timeout.and_then(|duration| std::time::Instant::now().checked_add(duration));
     loop {
         let running = FORWARDS.with(|forwards| {
             forwards.borrow().get(&id).map(|forward| {
@@ -2586,5 +2841,84 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("maxFileSize"), "{}", err);
+    }
+
+    #[test]
+    fn test_resolve_redirect_url_and_timeout_bounds() {
+        let base: ureq::http::Uri = "http://127.0.0.1:8080/api/v1/items".parse().unwrap();
+        assert_eq!(
+            resolve_redirect_url(&base, "/login?next=1").unwrap(),
+            "http://127.0.0.1:8080/login?next=1"
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "../v2/items#section").unwrap(),
+            "http://127.0.0.1:8080/api/v2/items"
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "?page=2").unwrap(),
+            "http://127.0.0.1:8080/api/v1/items?page=2"
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "#only-fragment").unwrap(),
+            "http://127.0.0.1:8080/api/v1/items"
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "//evil.example/p").unwrap(),
+            "http://evil.example/p"
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "https://other.example:8443/ok").unwrap(),
+            "https://other.example:8443/ok"
+        );
+        assert!(resolve_redirect_url(&base, "file:///etc/passwd").is_err());
+        assert!(resolve_redirect_url(&base, "javascript:alert(1)").is_err());
+        assert!(resolve_redirect_url(&base, "http://evil.example/\r\nX: 1").is_err());
+
+        // Huge timeout must return a clean error instead of panicking in Duration::from_secs_f64.
+        let err = timeout_arg(&[Value::float(1e20)], 0, "timeout").unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+        assert!(timeout_arg(&[Value::float(f64::NAN)], 0, "timeout").is_err());
+        assert!(timeout_arg(&[Value::float(f64::INFINITY)], 0, "timeout").is_err());
+    }
+
+    #[test]
+    fn test_proxy_rejects_disallowed_upstream_under_sandbox() {
+        let listen = builtin_listen(
+            &mut VM::new(),
+            &[Value::string("127.0.0.1".into()), integer(0)],
+        )
+        .unwrap();
+        let server = number_result(Ok(listen.clone()), 0);
+        let port = number_result(Ok(listen), 1) as u16;
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .write_all(b"GET /secret HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let _ = read_message(&mut stream);
+        });
+        let accepted = builtin_accept(&mut VM::new(), &[integer(server)]).unwrap();
+        let Some(table) = accepted[0].as_table() else {
+            panic!("accept should return a table");
+        };
+        let request_id = table.borrow().fields.get("id").cloned().unwrap();
+
+        let mut sandbox_vm = VM::new();
+        let scope = PermissionScope::AllowList(vec!["127.0.0.1:8080".into()]);
+        sandbox_vm.set_permissions(Permissions::deny_all().with_net(scope));
+        let err = builtin_proxy(
+            &mut sandbox_vm,
+            &[
+                request_id.clone(),
+                Value::string("http://127.0.0.1:9999".into()),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("permission denied"), "{err}");
+
+        // Answer the still-parked request so the client thread finishes cleanly.
+        builtin_respond(&mut VM::new(), &[request_id, integer(403)]).unwrap();
+        client.join().unwrap();
+        builtin_close(&mut VM::new(), &[integer(server)]).unwrap();
     }
 }

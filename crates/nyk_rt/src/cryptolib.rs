@@ -737,11 +737,17 @@ fn rsa_sign(
     match padding {
         "pss" => with_rsa_digest!(hash, D => {
             let signer = rsa::pss::SigningKey::<D>::new(key);
-            Ok(signer.sign_with_rng(&mut os_rng(), message).to_vec())
+            signer
+                .try_sign_with_rng(&mut os_rng(), message)
+                .map(|sig| sig.to_vec())
+                .map_err(|err| format!("rsa signing failed: {}", err))
         }),
         "pkcs1" => with_rsa_digest!(hash, D => {
             let signer = rsa::pkcs1v15::SigningKey::<D>::new(key);
-            Ok(signer.sign(message).to_vec())
+            signer
+                .try_sign(message)
+                .map(|sig| sig.to_vec())
+                .map_err(|err| format!("rsa signing failed: {}", err))
         }),
         other => Err(format!(
             "unknown rsa padding, '{}' (expected pss or pkcs1)",

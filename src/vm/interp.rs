@@ -163,11 +163,6 @@ impl VM {
                 self.frames.last_mut().expect(RUNNING_FRAME).ip = ip;
             };
         }
-        macro_rules! jump {
-            ($off:expr) => {{
-                ip = (ip as isize + $off as isize) as usize;
-            }};
-        }
         macro_rules! throw {
                 ($($arg:tt)*) => {{
                     sync_ip!();
@@ -186,6 +181,15 @@ impl VM {
                     }
                 }
             };
+        }
+        macro_rules! jump {
+            ($off:expr) => {{
+                let off = $off;
+                if !TRAP && off < 0 {
+                    attempt!(self.limits.check_interrupt());
+                }
+                ip = (ip as isize + off as isize) as usize;
+            }};
         }
         // Binary arithmetic: `i64` fast path, then floats, then the
         // generic evaluator (bignums, mixed types, errors); a table
@@ -2037,9 +2041,6 @@ impl VM {
                     }
                 }
                 ExecInst::Jump { offset } => {
-                    if !TRAP && offset < 0 {
-                        attempt!(self.limits.check_interrupt());
-                    }
                     jump!(offset);
                 }
                 ExecInst::ForPrep { base: b, jump } => {
@@ -2116,9 +2117,6 @@ impl VM {
                     continue;
                 }
                 ExecInst::ForLoopInt { base: b, jump } => {
-                    if !TRAP && jump < 0 {
-                        attempt!(self.limits.check_interrupt());
-                    }
                     let idx_v = &reg!(b);
                     let lim_v = &reg!(b + 1);
                     let step_v = &reg!(b + 2);
@@ -2166,9 +2164,6 @@ impl VM {
                     }
                 }
                 ExecInst::ForLoop { base: b, jump } => {
-                    if !TRAP && jump < 0 {
-                        attempt!(self.limits.check_interrupt());
-                    }
                     let idx = &reg!(b);
                     let limit = &reg!(b + 1);
                     let step = &reg!(b + 2);
@@ -2213,9 +2208,6 @@ impl VM {
                     }
                 }
                 ExecInst::ForLoopGeneric { base: b, jump } => {
-                    if !TRAP && jump < 0 {
-                        attempt!(self.limits.check_interrupt());
-                    }
                     let idx = &reg!(b);
                     let limit = &reg!(b + 1);
                     let step = &reg!(b + 2);

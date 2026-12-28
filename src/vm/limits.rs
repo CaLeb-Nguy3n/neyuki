@@ -84,7 +84,7 @@ impl ExecutionLimits {
     }
 
     pub fn with_timeout(mut self, duration: Duration) -> Self {
-        self.deadline = Some(Instant::now() + duration);
+        self.deadline = Instant::now().checked_add(duration);
         self
     }
 

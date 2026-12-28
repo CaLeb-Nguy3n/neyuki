@@ -38,6 +38,7 @@ use sha1::{Digest, Sha1};
 
 use crate::vm::libs::args::{frozen, number};
 use crate::vm::machine::VM;
+use crate::vm::permissions::{PermissionScope, format_host_port, parse_host_port_part};
 use crate::vm::value::{NativeDef, Value, VmTable};
 
 pub(crate) const NATIVES: &[NativeDef] = &[
@@ -571,7 +572,7 @@ fn builtin_connect(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let host = string_arg(args, 0, "host")?;
     let port = port_arg(args, 1)?;
     let timeout = timeout_arg(args, 2)?;
-    vm.permissions.check_net(&format!("{}:{}", host, port))?;
+    vm.permissions.check_net(&format_host_port(&host, port))?;
     crate::vm::libs::background::run(
         vm,
         move || tcp_conn(tcp_connect(&host, port, timeout)?),
@@ -579,11 +580,18 @@ fn builtin_connect(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     )
 }
 
-/// `__net_connect_pipe(name)`: `\\.\pipe\<name>` on Windows (a name that
-/// already starts with `\\` is used as given), a socket path elsewhere.
+/// `__net_connect_pipe(name)`: `\\.\pipe\<name>` on Windows (only plain pipe
+/// names or `\\.\pipe\<name>` are accepted), a socket path elsewhere.
 fn builtin_connect_pipe(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let name = string_arg(args, 0, "name")?;
     let timeout = timeout_arg(args, 1)?;
+    #[cfg(windows)]
+    let name = {
+        if matches!(vm.permissions.net, PermissionScope::DenyAll) {
+            vm.permissions.check_net_pipe(&name)?;
+        }
+        crate::vm::permissions::normalize_windows_pipe_name(&name)?
+    };
     vm.permissions.check_net_pipe(&name)?;
     crate::vm::libs::background::run(vm, move || connect_pipe(&name, timeout), finish_conn)
 }
@@ -631,11 +639,7 @@ fn connect_pipe(name: &str, timeout: Duration) -> Result<Conn, String> {
 
     const ERROR_PIPE_BUSY: i32 = 231;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
-    let path = if name.starts_with("\\\\") {
-        name.to_string()
-    } else {
-        format!("\\\\.\\pipe\\{}", name)
-    };
+    let path = crate::vm::permissions::normalize_windows_pipe_name(name)?;
     let start = Instant::now();
     let file = loop {
         match OpenOptions::new().read(true).write(true).open(&path) {
@@ -792,6 +796,12 @@ struct WsUrl {
 }
 
 fn parse_ws_url(url: &str) -> Result<WsUrl, String> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("WebSocket URL must not contain whitespace or control characters".to_string());
+    }
+    if url.contains('#') {
+        return Err("WebSocket URL must not contain a fragment '#'".to_string());
+    }
     let (tls, rest) = if let Some(rest) = url.strip_prefix("ws://") {
         (false, rest)
     } else if let Some(rest) = url.strip_prefix("wss://") {
@@ -804,28 +814,47 @@ fn parse_ws_url(url: &str) -> Result<WsUrl, String> {
         Some(at) => (&rest[..at], format!("/{}", &rest[at..])),
         None => (rest, "/".to_string()),
     };
-    let authority = authority.rsplit('@').next().unwrap_or(authority);
-    let default_port = if tls { 443 } else { 80 };
-    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
-        let (host, after) = inner.split_once(']').ok_or("invalid host in url")?;
-        match after.strip_prefix(':') {
-            Some(port) => (host, port.parse().map_err(|_| "invalid port in url")?),
-            None => (host, default_port),
+    if authority.contains('\\') {
+        return Err("invalid host in url".to_string());
+    }
+    let host_port = if let Some((_, hp)) = authority.split_once('@') {
+        if hp.contains('@') {
+            return Err("invalid host in url".to_string());
         }
+        hp
     } else {
-        match authority.rsplit_once(':') {
-            Some((host, port)) => (host, port.parse().map_err(|_| "invalid port in url")?),
-            None => (authority, default_port),
-        }
+        authority
     };
+    let (host, port_str) = parse_host_port_part(host_port).ok_or("invalid host in url")?;
     if host.is_empty() {
         return Err("url has no host".to_string());
     }
+    if host.contains(':') && !host_port.starts_with('[') {
+        return Err("invalid host in url".to_string());
+    }
+    let default_port = if tls { 443 } else { 80 };
+    let port = match port_str {
+        Some(port) => {
+            let parsed: u16 = port.parse().map_err(|_| "invalid port in url")?;
+            if parsed == 0 {
+                return Err("invalid port in url".to_string());
+            }
+            parsed
+        }
+        None => default_port,
+    };
+    let is_ipv6 = host.contains(':');
+    let host_header = match (is_ipv6, port == default_port) {
+        (true, true) => format!("[{}]", host),
+        (true, false) => format!("[{}]:{}", host, port),
+        (false, true) => host.to_string(),
+        (false, false) => format!("{}:{}", host, port),
+    };
     Ok(WsUrl {
         tls,
         host: host.to_string(),
         port,
-        authority: authority.to_string(),
+        authority: host_header,
         target,
     })
 }
@@ -870,8 +899,9 @@ fn ws_accept(key: &str) -> String {
 fn header_text(headers: &[(String, String)]) -> Result<String, String> {
     let mut text = String::new();
     for (name, value) in headers {
-        let bad = |s: &str| s.contains(['\r', '\n']);
-        if name.is_empty() || bad(name) || bad(value) || name.contains(':') {
+        let bad_name = |s: &str| s.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b':');
+        let bad_value = |s: &str| s.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n');
+        if name.is_empty() || bad_name(name) || bad_value(value) {
             return Err(format!("invalid header '{}'", name));
         }
         text.push_str(&format!("{}: {}\r\n", name, value));
@@ -879,13 +909,7 @@ fn header_text(headers: &[(String, String)]) -> Result<String, String> {
     Ok(text)
 }
 
-fn ws_connect(
-    url: &str,
-    headers: Vec<(String, String)>,
-    timeout: Duration,
-) -> Result<Conn, String> {
-    let target = parse_ws_url(url)?;
-    let extra = header_text(&headers)?;
+fn ws_connect(target: WsUrl, extra: String, timeout: Duration) -> Result<Conn, String> {
     let tcp = tcp_connect(&target.host, target.port, timeout)?;
     let closing = tcp
         .try_clone()
@@ -1179,7 +1203,12 @@ fn next_frame(pending: &mut Vec<u8>) -> Result<Option<Frame>, String> {
 /// `__net_websocket(url, options?)`.
 fn builtin_websocket(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let url = string_arg(args, 0, "url")?;
-    vm.permissions.check_net(&url)?;
+    if matches!(vm.permissions.net, PermissionScope::DenyAll) {
+        vm.permissions.check_net(&url)?;
+    }
+    let target = parse_ws_url(&url)?;
+    vm.permissions
+        .check_net(&format_host_port(&target.host, target.port))?;
     let mut headers = Vec::new();
     let mut timeout = DEFAULT_TIMEOUT;
     match args.get(1).map(crate::vm::value::Value::view) {
@@ -1218,9 +1247,10 @@ fn builtin_websocket(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> 
             ));
         }
     }
+    let extra = header_text(&headers)?;
     crate::vm::libs::background::run(
         vm,
-        move || ws_connect(&url, headers, timeout),
+        move || ws_connect(target, extra, timeout),
         |_vm, conn| Ok(vec![websocket_table(register(conn))]),
     )
 }
@@ -1353,7 +1383,7 @@ fn listener_arg(args: &[Value]) -> Result<Arc<Listener>, String> {
 fn builtin_ws_listen(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let host = string_arg(args, 0, "host")?;
     let port = port_arg(args, 1)?;
-    vm.permissions.check_net(&format!("{}:{}", host, port))?;
+    vm.permissions.check_net(&format_host_port(&host, port))?;
     let socket = TcpListener::bind((host.as_str(), port))
         .map_err(|err| format!("cannot listen on {}:{}: {}", host, port, err))?;
     let bound = socket
@@ -1628,7 +1658,7 @@ fn udp_parts(args: &[Value]) -> Result<(Arc<Shared>, Arc<UdpSocket>), String> {
 fn builtin_udp(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let host = string_arg(args, 0, "host")?;
     let port = port_arg(args, 1)?;
-    vm.permissions.check_net(&format!("{}:{}", host, port))?;
+    vm.permissions.check_net(&format_host_port(&host, port))?;
     let broadcast = args.get(2).and_then(Value::as_bool) == Some(true);
     let socket = UdpSocket::bind((host.as_str(), port))
         .map_err(|err| format!("cannot bind {}:{}: {}", host, port, err))?;
@@ -1730,6 +1760,7 @@ fn udp_send_to(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let (data, _) = data_arg(args, 1, "data")?;
     let host = string_arg(args, 2, "host")?;
     let port = port_arg(args, 3)?;
+    vm.permissions.check_net(&format_host_port(&host, port))?;
     // Resolving a name may take a while; an address resolves at once.
     crate::vm::libs::background::run(
         vm,
@@ -1762,6 +1793,7 @@ fn udp_connect(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let (_, socket) = udp_parts(args)?;
     let host = string_arg(args, 1, "host")?;
     let port = port_arg(args, 2)?;
+    vm.permissions.check_net(&format_host_port(&host, port))?;
     crate::vm::libs::background::run(
         vm,
         move || {
@@ -1832,7 +1864,7 @@ fn datagram_values(
 /// `udp:joinMulticast(group, interface?)` and `udp:leaveMulticast(...)`.
 /// `interface` is the local IPv4 address to join on (default: any); IPv6
 /// groups use the default interface.
-fn udp_multicast(args: &[Value], join: bool) -> Result<Vec<Value>, String> {
+fn udp_multicast(vm: &VM, args: &[Value], join: bool) -> Result<Vec<Value>, String> {
     let (_, socket) = udp_parts(args)?;
     let group = string_arg(args, 1, "group")?;
     let group: IpAddr = group
@@ -1841,6 +1873,7 @@ fn udp_multicast(args: &[Value], join: bool) -> Result<Vec<Value>, String> {
     if !group.is_multicast() {
         return Err(format!("{} is not a multicast address", group));
     }
+    vm.permissions.check_net(&group.to_string())?;
     let interface = match args.get(2) {
         None => Ipv4Addr::UNSPECIFIED,
         Some(v) if v.is_nil() => Ipv4Addr::UNSPECIFIED,
@@ -1860,12 +1893,12 @@ fn udp_multicast(args: &[Value], join: bool) -> Result<Vec<Value>, String> {
     Ok(vec![])
 }
 
-fn udp_join_multicast(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
-    udp_multicast(args, true)
+fn udp_join_multicast(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+    udp_multicast(vm, args, true)
 }
 
-fn udp_leave_multicast(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
-    udp_multicast(args, false)
+fn udp_leave_multicast(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+    udp_multicast(vm, args, false)
 }
 
 /// `udp:close()`; closing twice is fine.
@@ -1972,6 +2005,7 @@ pub(crate) fn os_spawn(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String
             match cwd_val.view() {
                 crate::vm::value::ValueView::Nil => {}
                 crate::vm::value::ValueView::String(cwd) => {
+                    vm.permissions.check_read(&cwd)?;
                     command.current_dir(cwd.as_str());
                 }
                 _ => {
@@ -1984,6 +2018,7 @@ pub(crate) fn os_spawn(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String
                 crate::vm::value::ValueView::Table(env) => {
                     for (key, value) in env.borrow().fields.iter() {
                         if let Some(v) = value.as_str() {
+                            vm.permissions.check_run_env(key)?;
                             command.env(&**key, v);
                         } else {
                             return Err(format!(
@@ -2138,6 +2173,36 @@ mod tests {
         let url = parse_ws_url("wss://example.com").unwrap();
         assert_eq!((url.port, url.tls, url.target.as_str()), (443, true, "/"));
         assert!(parse_ws_url("http://example.com").is_err());
+
+        let v6 = parse_ws_url("ws://[::1]:9000/chat").unwrap();
+        assert_eq!((v6.host.as_str(), v6.port), ("::1", 9000));
+        assert_eq!(v6.authority, "[::1]:9000");
+
+        // SSRF fragment differentials, CRLF/NUL/space smuggling, and malformed IPv6.
+        for bad in [
+            "wss://allowed.com#@169.254.169.254:80/",
+            "ws://allowed.com/#frag",
+            "ws://allowed.com\\@169.254.169.254/",
+            "ws://allowed.com/path\r\nX-Injected: 1",
+            "ws://allowed.com/path\nX-Injected: 1",
+            "ws://allowed.com/path\0null",
+            "ws://allowed.com/path with space",
+            "ws://allowed.com\r\nHost: evil.com/",
+            "ws://[::1]evil:9000/",
+            "ws://[::::]:9000/",
+            "ws://allowed.com:0/",
+            "ws://::1/",
+            "ws://a@b@allowed.com/",
+        ] {
+            assert!(parse_ws_url(bad).is_err(), "reject {bad:?}");
+        }
+
+        // Custom headers must reject CRLF and NUL bytes.
+        assert!(header_text(&[("X-Ok".into(), "val".into())]).is_ok());
+        assert!(header_text(&[("X-Bad\r\n".into(), "val".into())]).is_err());
+        assert!(header_text(&[("X-Bad".into(), "v\r\nEvil: 1".into())]).is_err());
+        assert!(header_text(&[("X-Bad".into(), "v\0null".into())]).is_err());
+        assert!(header_text(&[("X Bad".into(), "val".into())]).is_err());
     }
 
     #[test]

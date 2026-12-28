@@ -84,6 +84,39 @@ impl Permissions {
         self
     }
 
+    /// Returns true when any capability is restricted (i.e. running in sandbox mode).
+    pub fn is_sandboxed(&self) -> bool {
+        *self != Self::allow_all()
+    }
+
+    /// Checks whether accessing the OS secret store (`os.protect` / `os.unprotect`)
+    /// is permitted. The OS keychain / DPAPI key is shared across the user's
+    /// account and cannot be scoped to a directory, so it is disabled under
+    /// `--sandbox` unless running unrestricted (`--allow-all`).
+    pub fn check_secret_store(&self, op: &str) -> Result<(), String> {
+        if self.is_sandboxed() {
+            Err(format!(
+                "permission denied: {} accesses the OS secret store and is disabled under --sandbox (run with --allow-all)",
+                op
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Checks whether terminating the host process via `os.exit` is permitted.
+    /// Disabled under `--sandbox` so sandboxed or embedded scripts cannot kill
+    /// the host process; requires unrestricted permissions (`--allow-all`).
+    pub fn check_exit(&self) -> Result<(), String> {
+        const MSG: &str =
+            "permission denied: os.exit is disabled under --sandbox (run with --allow-all)";
+        if self.is_sandboxed() {
+            Err(MSG.to_string())
+        } else {
+            Ok(())
+        }
+    }
+
     /// Checks whether reading `path` is permitted.
     pub fn check_read(&self, path: &str) -> Result<(), String> {
         check_path_scope(&self.read, path)
@@ -170,7 +203,7 @@ impl Permissions {
             .map_err(|e| format!("cannot determine current directory: {}", e))?;
         if is_path_spec(program) {
             // The same resolution `check_run` compared against the allow-list.
-            return Ok(resolve_path(program));
+            return resolve_path(program);
         }
         find_on_path(program, &cwd).ok_or_else(|| {
             format!(
@@ -178,6 +211,33 @@ impl Permissions {
                 program
             )
         })
+    }
+
+    /// Checks whether setting child environment variable `key` in `os.run` / `os.spawn`
+    /// is permitted. Under a restricted `--allow-run` allow-list, dynamic-linker,
+    /// loader, shell, and runtime-injection overrides are rejected so they cannot
+    /// hijack an allow-listed executable.
+    pub fn check_run_env(&self, key: &str) -> Result<(), String> {
+        if key.is_empty() || key.contains(['=', '\0']) {
+            return Err(format!("invalid environment variable name '{}'", key));
+        }
+        match &self.run {
+            PermissionScope::AllowAll => Ok(()),
+            PermissionScope::DenyAll => Err(format!(
+                "permission denied: subprocess environment override '{}', run with --allow-run",
+                key
+            )),
+            PermissionScope::AllowList(_) => {
+                if is_dangerous_run_env_var(key) {
+                    Err(format!(
+                        "permission denied: subprocess environment override '{}' is blocked under a restricted --allow-run allow-list",
+                        key
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     /// Checks whether connecting to a Unix domain socket at `path` is permitted.
@@ -249,7 +309,7 @@ impl Permissions {
                     return Err("permission denied: loading the host process itself (ffi.open(nil)) requires unrestricted --allow-ffi".to_string());
                 }
                 self.check_ffi(path)?;
-                let resolved = resolve_path(path);
+                let resolved = resolve_path(path)?;
                 if !resolved.is_file() {
                     return Err(format!(
                         "permission denied: FFI library '{}' is not an existing file; under a restricted --allow-ffi libraries must be given as a path to a file inside the allow-list (no search-path loading)",
@@ -359,14 +419,24 @@ fn normalize_abs_lexical(p: &Path) -> PathBuf {
     out
 }
 
+/// Maximum symbolic-link hops followed while resolving a path for permission checks.
+const MAX_SYMLINK_DEPTH: u8 = 16;
+
 /// Resolves symlinks along existing path prefixes so symlink traversal inside an
 /// allow-listed directory cannot escape outside it, even when the final leaf
-/// does not exist yet.
-fn resolve_path(raw: &str) -> PathBuf {
+/// does not exist yet. Fails closed if symlink resolution exceeds
+/// [`MAX_SYMLINK_DEPTH`] or a symlink cannot be read.
+fn resolve_path(raw: &str) -> Result<PathBuf, String> {
     resolve_path_depth(Path::new(raw), 0)
 }
 
-fn resolve_path_depth(p: &Path, depth: u8) -> PathBuf {
+fn resolve_path_depth(p: &Path, depth: u8) -> Result<PathBuf, String> {
+    if depth > MAX_SYMLINK_DEPTH {
+        let path = p.display();
+        return Err(format!(
+            "too many levels of symbolic links while resolving '{path}'"
+        ));
+    }
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
@@ -393,26 +463,32 @@ fn resolve_path_depth(p: &Path, depth: u8) -> PathBuf {
                 if let Ok(meta) = std::fs::symlink_metadata(&cur) {
                     if let Ok(canon) = std::fs::canonicalize(&cur) {
                         cur = canon;
-                    } else if meta.file_type().is_symlink()
-                        && depth < 16
-                        && let Ok(target) = std::fs::read_link(&cur)
-                    {
+                    } else if meta.file_type().is_symlink() {
+                        if depth >= MAX_SYMLINK_DEPTH {
+                            return Err(format!(
+                                "too many levels of symbolic links while resolving '{}'",
+                                cur.display()
+                            ));
+                        }
+                        let target = std::fs::read_link(&cur).map_err(|e| {
+                            format!("cannot resolve symbolic link '{}': {}", cur.display(), e)
+                        })?;
                         let base = cur.parent().unwrap_or_else(|| Path::new("/"));
                         let joined = if target.is_absolute() {
                             target
                         } else {
                             base.join(target)
                         };
-                        cur = resolve_path_depth(&joined, depth + 1);
+                        cur = resolve_path_depth(&joined, depth + 1)?;
                     }
                 }
             }
         }
     }
     if cur.as_os_str().is_empty() {
-        normalize_abs_lexical(p)
+        Ok(normalize_abs_lexical(p))
     } else {
-        cur
+        Ok(cur)
     }
 }
 
@@ -421,39 +497,136 @@ fn check_path_scope(scope: &PermissionScope, target: &str) -> bool {
         PermissionScope::AllowAll => true,
         PermissionScope::DenyAll => false,
         PermissionScope::AllowList(allowed) => {
-            let target_resolved = resolve_path(target);
+            let Ok(target_resolved) = resolve_path(target) else {
+                return false;
+            };
             allowed.iter().any(|prefix| {
-                let prefix_resolved = resolve_path(prefix);
-                target_resolved.starts_with(&prefix_resolved)
+                resolve_path(prefix)
+                    .is_ok_and(|prefix_resolved| target_resolved.starts_with(&prefix_resolved))
             })
         }
     }
 }
 
-/// Extracts `(host, optional_port)` from a URL or `host[:port]` string.
-fn extract_host_port(target: &str) -> (&str, Option<&str>) {
-    let without_scheme = target
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(target);
-    let authority = without_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or(without_scheme);
-    let authority = authority
-        .rsplit_once('@')
-        .map(|(_, host)| host)
-        .unwrap_or(authority);
-    if let Some(rest) = authority.strip_prefix('[')
-        && let Some((ipv6, after)) = rest.split_once(']')
+/// Formats `(host, port)` canonically, bracketing IPv6 literals.
+pub(crate) fn format_host_port(host: &str, port: u16) -> String {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.contains(':') {
+        format!("[{}]:{}", bare, port)
+    } else {
+        format!("{}:{}", bare, port)
+    }
+}
+
+/// Parses `host[:port]` or `[ipv6][:port]` (without scheme, path, or userinfo).
+/// Returns `None` on malformed brackets, non-numeric or out-of-range ports,
+/// empty host, or forbidden characters.
+pub(crate) fn parse_host_port_part(host_port: &str) -> Option<(&str, Option<&str>)> {
+    if host_port.is_empty()
+        || host_port
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'\\' | b'@'))
     {
-        let port = after.strip_prefix(':');
-        return (ipv6, port);
+        return None;
     }
-    match authority.rsplit_once(':') {
-        Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
-        _ => (authority, None),
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let (ipv6, after) = rest.split_once(']')?;
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        if after.is_empty() {
+            return Some((ipv6, None));
+        }
+        let port = after.strip_prefix(':')?;
+        if port.is_empty() || port.parse::<u16>().is_err() {
+            return None;
+        }
+        return Some((ipv6, Some(port)));
     }
+    if host_port.contains(['[', ']']) {
+        return None;
+    }
+    if host_port.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some((host_port, None));
+    }
+    match host_port.rsplit_once(':') {
+        Some((h, p)) => {
+            if h.is_empty() || h.contains(':') || p.is_empty() || p.parse::<u16>().is_err() {
+                return None;
+            }
+            Some((h, Some(p)))
+        }
+        None => Some((host_port, None)),
+    }
+}
+
+/// Extracts `(host, optional_port)` from a URL or `host[:port]` string.
+/// Returns `None` (fail-closed) on control characters, backslash authority
+/// confusion, WebSocket/pre-path `#` fragments, duplicate `@`, or invalid
+/// host/port syntax.
+fn extract_host_port(target: &str) -> Option<(&str, Option<&str>)> {
+    if target.is_empty() || target.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return None;
+    }
+    let first_delim = target.find(['/', '?', '#', '\\', '@']);
+    let (scheme, rest) = match target.find("://") {
+        Some(idx) if first_delim.is_none_or(|d| idx < d) => {
+            let scheme = &target[..idx];
+            if scheme.is_empty()
+                || !scheme.as_bytes()[0].is_ascii_alphabetic()
+                || !scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            {
+                return None;
+            }
+            (Some(scheme), &target[idx + 3..])
+        }
+        _ => (None, target),
+    };
+
+    let (authority, default_port) = if let Some(scheme) = scheme {
+        if (scheme.eq_ignore_ascii_case("ws") || scheme.eq_ignore_ascii_case("wss"))
+            && rest.contains('#')
+        {
+            return None;
+        }
+        let authority = match rest.find(['/', '?', '#']) {
+            Some(at) if rest.as_bytes()[at] == b'#' => return None,
+            Some(at) => &rest[..at],
+            None => rest,
+        };
+        let default_port =
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws") {
+                Some("80")
+            } else if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") {
+                Some("443")
+            } else {
+                None
+            };
+        (authority, default_port)
+    } else {
+        (rest, None)
+    };
+
+    if authority.contains('\\') {
+        return None;
+    }
+    let host_port = if let Some((userinfo, hp)) = authority.split_once('@') {
+        if scheme.is_none() || hp.contains('@') || userinfo.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
+            return None;
+        }
+        hp
+    } else {
+        authority
+    };
+
+    let (host, port) = parse_host_port_part(host_port)?;
+    Some((host, port.or(default_port)))
 }
 
 fn check_net_scope(scope: &PermissionScope, target: &str) -> bool {
@@ -461,10 +634,14 @@ fn check_net_scope(scope: &PermissionScope, target: &str) -> bool {
         PermissionScope::AllowAll => true,
         PermissionScope::DenyAll => false,
         PermissionScope::AllowList(allowed) => {
-            let (t_host, t_port) = extract_host_port(target);
+            let Some((t_host, t_port)) = extract_host_port(target) else {
+                return false;
+            };
             let t_host_lower = t_host.to_ascii_lowercase();
             allowed.iter().any(|rule| {
-                let (r_host, r_port) = extract_host_port(rule);
+                let Some((r_host, r_port)) = extract_host_port(rule) else {
+                    return false;
+                };
                 if let Some(rp) = r_port
                     && t_port != Some(rp)
                 {
@@ -490,31 +667,141 @@ fn check_unix_socket_scope(scope: &PermissionScope, path: &str) -> bool {
         PermissionScope::AllowAll => true,
         PermissionScope::DenyAll => false,
         PermissionScope::AllowList(allowed) => {
-            let target_resolved = resolve_path(path);
+            let Ok(target_resolved) = resolve_path(path) else {
+                return false;
+            };
             allowed.iter().any(|rule| {
                 if let Some(socket_rule) = rule.strip_prefix("unix:") {
-                    resolve_path(socket_rule) == target_resolved
+                    resolve_path(socket_rule).is_ok_and(|r| r == target_resolved)
                 } else {
-                    is_path_spec(rule) && resolve_path(rule) == target_resolved
+                    is_path_spec(rule) && resolve_path(rule).is_ok_and(|r| r == target_resolved)
                 }
             })
         }
     }
 }
 
+/// Validates and normalizes a Windows local named pipe name to `\\.\pipe\<name>`.
+/// Rejects device paths (`\\?\...`, `\\.\C:\...`), UNC paths (`\\server\...`),
+/// forward slashes, colons, control characters, and `.` / `..` traversal
+/// segments so `--allow-net` cannot open arbitrary files on Windows.
+pub(crate) fn normalize_windows_pipe_name(name: &str) -> Result<String, String> {
+    const PREFIX_ERR: &str =
+        "Windows named pipe must be a plain pipe name or start with \\\\.\\pipe\\";
+    if name.is_empty() || name.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err("invalid Windows named pipe name".to_string());
+    }
+    if name.starts_with("//") {
+        return Err(PREFIX_ERR.to_string());
+    }
+    let suffix = if name.starts_with("\\\\") {
+        if name.len() >= 9 && name.as_bytes()[..9].eq_ignore_ascii_case(br"\\.\pipe\") {
+            &name[9..]
+        } else {
+            return Err(PREFIX_ERR.to_string());
+        }
+    } else {
+        name
+    };
+    if suffix.is_empty()
+        || suffix.starts_with('\\')
+        || suffix.ends_with('\\')
+        || suffix.contains(['/', ':'])
+    {
+        return Err(format!("invalid Windows named pipe name '{}'", name));
+    }
+    for segment in suffix.split('\\') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(format!(
+                "Windows named pipe name '{}' must not contain path traversal segments",
+                name
+            ));
+        }
+    }
+    Ok(format!("\\\\.\\pipe\\{}", suffix))
+}
+
 fn check_pipe_scope(scope: &PermissionScope, name: &str) -> bool {
+    let Ok(target_norm) = normalize_windows_pipe_name(name) else {
+        return false;
+    };
     match scope {
         PermissionScope::AllowAll => true,
         PermissionScope::DenyAll => false,
         PermissionScope::AllowList(allowed) => allowed.iter().any(|rule| {
             let rule_name = rule.strip_prefix("pipe:").unwrap_or(rule);
-            if cfg!(windows) {
-                rule_name.eq_ignore_ascii_case(name)
-            } else {
-                rule_name == name
-            }
+            normalize_windows_pipe_name(rule_name)
+                .is_ok_and(|rule_norm| rule_norm.eq_ignore_ascii_case(&target_norm))
         }),
     }
+}
+
+fn is_dangerous_run_env_var(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("BASH_FUNC_")
+        || upper.starts_with("PYTHON")
+        || upper.starts_with("NODE_")
+        || upper.starts_with("LUA_")
+        || upper.starts_with("NEYUKI_")
+        || upper.starts_with("OPENSSL_")
+        || upper.starts_with("GIT_")
+    {
+        return true;
+    }
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "PATHEXT"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "CDPATH"
+            | "FPATH"
+            | "ZDOTDIR"
+            | "SHELL"
+            | "SHELLOPTS"
+            | "PS4"
+            | "PROMPT_COMMAND"
+            | "GCONV_PATH"
+            | "GLIBC_TUNABLES"
+            | "LOCPATH"
+            | "HOSTALIASES"
+            | "NLSPATH"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            | "PERLLIB"
+            | "RUBYOPT"
+            | "RUBYLIB"
+            | "RUSTC_WRAPPER"
+            | "RUSTC_WORKSPACE_WRAPPER"
+            | "CARGO_BUILD_RUSTC_WRAPPER"
+            | "JAVA_TOOL_OPTIONS"
+            | "_JAVA_OPTIONS"
+            | "JDK_JAVA_OPTIONS"
+            | "DOTNET_STARTUP_HOOKS"
+            | "COR_ENABLE_PROFILING"
+            | "COR_PROFILER"
+            | "COR_PROFILER_PATH"
+            | "CORECLR_ENABLE_PROFILING"
+            | "CORECLR_PROFILER"
+            | "CORECLR_PROFILER_PATH"
+            | "COMSPEC"
+            | "SYSTEMROOT"
+            | "WINDIR"
+            | "EDITOR"
+            | "VISUAL"
+            | "PAGER"
+            | "LESSOPEN"
+            | "LESSCLOSE"
+            | "AWKPATH"
+            | "SSLKEYLOGFILE"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+    )
 }
 
 fn check_run_scope(scope: &PermissionScope, program: &str) -> bool {
@@ -528,7 +815,11 @@ fn check_run_scope(scope: &PermissionScope, program: &str) -> bool {
             let prog_is_path = is_path_spec(program);
             allowed.iter().any(|item| {
                 if is_path_spec(item) {
-                    prog_is_path && resolve_path(program) == resolve_path(item)
+                    prog_is_path
+                        && resolve_path(program)
+                            .ok()
+                            .zip(resolve_path(item).ok())
+                            .is_some_and(|(p, i)| p == i)
                 } else if prog_is_path {
                     false
                 } else if cfg!(windows) {
@@ -717,5 +1008,172 @@ mod tests {
             all.resolve_run_program("git").unwrap(),
             PathBuf::from("git")
         );
+    }
+
+    #[test]
+    fn test_net_url_parser_hardening_and_ipv6() {
+        let perms = Permissions::deny_all().with_net(PermissionScope::AllowList(vec![
+            "allowed.com".into(),
+            "secure.example.com:443".into(),
+            "[::1]:9000".into(),
+            "ff02::1".into(),
+        ]));
+
+        // Fragment/userinfo/backslash/CRLF differentials must be rejected.
+        for bad in [
+            "wss://allowed.com#@169.254.169.254:80/",
+            "https://allowed.com#@169.254.169.254:80/",
+            "wss://allowed.com@169.254.169.254:80/",
+            "https://allowed.com\\@169.254.169.254:80/",
+            "ws://allowed.com\r\nHost: evil.com/",
+            "https://a@b@allowed.com/",
+        ] {
+            assert!(
+                perms.check_net(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        // Default scheme ports match port-scoped allow-list rules.
+        assert!(perms.check_net("https://secure.example.com/api").is_ok());
+        assert!(perms.check_net("wss://secure.example.com/ws").is_ok());
+        assert!(perms.check_net("http://secure.example.com/api").is_err());
+        assert!(perms.check_net("ws://secure.example.com/ws").is_err());
+
+        // IPv6 literals and bare multicast addresses.
+        assert!(perms.check_net("ws://[::1]:9000/chat").is_ok());
+        assert!(perms.check_net("[::1]:9000").is_ok());
+        assert!(perms.check_net("ws://[::1]:9001/chat").is_err());
+        assert!(perms.check_net("ws://[::1]evil:9000/chat").is_err());
+        assert!(perms.check_net("ws://[::::]:9000/chat").is_err());
+        assert!(perms.check_net("ff02::1").is_ok());
+        assert!(perms.check_net("ff02::2").is_err());
+    }
+
+    #[test]
+    fn test_windows_pipe_normalization_and_scope() {
+        assert_eq!(
+            normalize_windows_pipe_name("my-pipe").unwrap(),
+            r"\\.\pipe\my-pipe"
+        );
+        assert_eq!(
+            normalize_windows_pipe_name(r"\\.\pipe\my-pipe").unwrap(),
+            r"\\.\pipe\my-pipe"
+        );
+        assert_eq!(
+            normalize_windows_pipe_name(r"\\.\PIPE\app\sub").unwrap(),
+            r"\\.\pipe\app\sub"
+        );
+
+        for bad in [
+            "",
+            r"\\?\C:\Windows\win.ini",
+            r"\\.\C:\secret.txt",
+            r"\\evil-server\share\file",
+            r"//?/C:/Windows/win.ini",
+            r"..\secret",
+            r"\\.\pipe\foo\..\bar",
+            r"\\.\pipe\.",
+            "foo/bar",
+            "foo:bar",
+            "bad\0name",
+        ] {
+            assert!(
+                normalize_windows_pipe_name(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+            assert!(
+                !check_pipe_scope(&PermissionScope::AllowAll, bad),
+                "AllowAll pipe check must still reject {bad:?}"
+            );
+        }
+
+        let scope = PermissionScope::AllowList(vec!["pipe:my-pipe".into()]);
+        assert!(check_pipe_scope(&scope, "my-pipe"));
+        assert!(check_pipe_scope(&scope, r"\\.\pipe\MY-PIPE"));
+        assert!(!check_pipe_scope(&scope, "other-pipe"));
+        assert!(!check_pipe_scope(&scope, r"\\?\C:\Windows\win.ini"));
+    }
+
+    #[test]
+    fn test_sandbox_gates_secret_store_exit_and_dangerous_run_env() {
+        let unrestricted = Permissions::allow_all();
+        assert!(!unrestricted.is_sandboxed());
+        assert!(unrestricted.check_secret_store("os.protect").is_ok());
+        assert!(unrestricted.check_exit().is_ok());
+        assert!(unrestricted.check_run_env("LD_PRELOAD").is_ok());
+
+        let denied = Permissions::deny_all();
+        assert!(denied.is_sandboxed());
+        assert!(denied.check_secret_store("os.protect").is_err());
+        assert!(denied.check_secret_store("os.unprotect").is_err());
+        assert!(denied.check_exit().is_err());
+        assert!(denied.check_run_env("SAFE_VAR").is_err());
+
+        let restricted_run =
+            Permissions::deny_all().with_run(PermissionScope::AllowList(vec!["echo".into()]));
+        assert!(restricted_run.is_sandboxed());
+        assert!(restricted_run.check_secret_store("os.protect").is_err());
+        assert!(restricted_run.check_exit().is_err());
+        assert!(restricted_run.check_run_env("SAFE_VAR").is_ok());
+        for dangerous in [
+            "LD_PRELOAD",
+            "ld_library_path",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "PATH",
+            "IFS",
+            "BASH_ENV",
+            "ENV",
+            "PYTHONSTARTUP",
+            "NODE_OPTIONS",
+            "RUSTC_WRAPPER",
+            "PERL5OPT",
+            "RUBYOPT",
+            "BASH_FUNC_foo%%",
+        ] {
+            assert!(
+                restricted_run.check_run_env(dangerous).is_err(),
+                "expected {dangerous} to be blocked"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_path_depth_fails_closed_past_limit() {
+        let base = std::env::temp_dir().join(format!("neyuki_sym_depth_{}", std::process::id()));
+        let safe_dir = base.join("safe");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&safe_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Build an 18-hop dangling symlink chain inside `safe` pointing outside.
+        let mut prev = outside.join("nonexistent_secret.txt");
+        for idx in (0..18).rev() {
+            let link = safe_dir.join(format!("hop_{idx}"));
+            std::os::unix::fs::symlink(&prev, &link).unwrap();
+            prev = link;
+        }
+
+        // Also build a direct 2-node symlink loop inside `safe`.
+        let loop_a = safe_dir.join("loop_a");
+        let loop_b = safe_dir.join("loop_b");
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+
+        let safe_str = safe_dir.to_string_lossy().into_owned();
+        let perms = Permissions::deny_all()
+            .with_read(PermissionScope::AllowList(vec![safe_str.clone()]))
+            .with_write(PermissionScope::AllowList(vec![safe_str]));
+
+        let entry = safe_dir.join("hop_0");
+        assert!(resolve_path(&entry.to_string_lossy()).is_err());
+        assert!(perms.check_read(&entry.to_string_lossy()).is_err());
+        assert!(perms.check_write(&entry.to_string_lossy()).is_err());
+        assert!(perms.check_read(&loop_a.to_string_lossy()).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
