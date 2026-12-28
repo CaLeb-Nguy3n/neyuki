@@ -4,8 +4,9 @@
 #
 # The executable goes to %USERPROFILE%\.neyuki\bin (or $env:NEYUKI_HOME\bin),
 # which is added to your user PATH. Set $env:NEYUKI_VERSION to install a
-# release (v0.12.0) instead of the latest, and $env:NEYUKI_NO_MODIFY_PATH=1
-# to leave PATH alone.
+# release (v0.12.0) instead of the latest, $env:NEYUKI_NO_MODIFY_PATH=1 to
+# leave PATH alone, and $env:NEYUKI_SKIP_CHECKSUM=1 to skip SHA256SUMS
+# verification for legacy releases only.
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -39,17 +40,30 @@ function Install-Neyuki {
         $zip = Join-Path $tmp "$name.zip"
         Invoke-WebRequest -UseBasicParsing "$base/$name.zip" -OutFile $zip
 
-        # Releases publish SHA256SUMS since this script exists; older ones
-        # are installed without the check.
-        $sums = $null
-        try { $sums = (Invoke-WebRequest -UseBasicParsing "$base/SHA256SUMS").Content } catch { }
-        if ($sums) {
+        if ($env:NEYUKI_SKIP_CHECKSUM -eq '1') {
+            Write-Warning "Skipping SHA256SUMS verification"
+        }
+        else {
+            try {
+                $sums = (Invoke-WebRequest -UseBasicParsing "$base/SHA256SUMS").Content
+            }
+            catch {
+                throw "cannot download $base/SHA256SUMS (cannot verify checksum; set NEYUKI_SKIP_CHECKSUM=1 only for legacy releases)"
+            }
             if ($sums -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($sums) }
-            $line = $sums -split "`n" | Where-Object { $_ -match " \*?$([regex]::Escape("$name.zip"))\s*$" } | Select-Object -First 1
-            if (-not $line) { throw "SHA256SUMS does not list $name.zip" }
-            $expected = ($line -split ' ')[0].ToLowerInvariant()
+            $archive = "$name.zip"
+            $expected = $null
+            foreach ($entry in ($sums -split "`r?`n")) {
+                $parts = $entry.Trim() -split '\s+', 2
+                if ($parts.Length -eq 2 -and $parts[1].TrimStart('*') -eq $archive) {
+                    $expected = $parts[0].ToLowerInvariant()
+                    break
+                }
+            }
+            if (-not $expected) { throw "SHA256SUMS does not list $archive" }
+            if ($expected -notmatch '^[0-9a-f]{64}$') { throw "invalid checksum entry for $archive in SHA256SUMS" }
             $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
-            if ($actual -ne $expected) { throw "checksum mismatch for $name.zip" }
+            if ($actual -ne $expected) { throw "checksum mismatch for $archive" }
         }
 
         Expand-Archive -Path $zip -DestinationPath $tmp -Force

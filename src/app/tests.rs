@@ -290,6 +290,64 @@ fn test_damaged_compressed_files_are_errors() {
         let bundle = Bundle::from_payload(v2_payload(1, &stored, size)).unwrap();
         assert!(bundle.read("x").unwrap().is_err(), "size {}", size);
     }
+
+    // Refused when the index claims a valid deflate ratio exceeding the caps.
+    let big_stored = vec![0u8; (bundle::MAX_FILE_SIZE / 512) as usize];
+    let err =
+        Bundle::from_payload(v2_payload(1, &big_stored, bundle::MAX_FILE_SIZE + 1)).unwrap_err();
+    assert!(err.contains("exceeds maximum size"), "{}", err);
+
+    let mut total_bomb = Vec::new();
+    total_bomb.extend_from_slice(bundle::PAYLOAD_MAGIC);
+    total_bomb.extend_from_slice(&0u32.to_le_bytes()); // meta count
+    total_bomb.extend_from_slice(&3u32.to_le_bytes()); // file count
+    let chunk_size = bundle::MAX_FILE_SIZE;
+    let stored_len = chunk_size / 1000;
+    for i in 0..3 {
+        let name = format!("f{i}");
+        total_bomb.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        total_bomb.extend_from_slice(name.as_bytes());
+        total_bomb.push(1);
+        total_bomb.extend_from_slice(&stored_len.to_le_bytes());
+        total_bomb.extend_from_slice(&chunk_size.to_le_bytes());
+    }
+    total_bomb.resize(total_bomb.len() + (stored_len as usize) * 3, 0);
+    let err = Bundle::from_payload(total_bomb).unwrap_err();
+    assert!(err.contains("exceeds limit"), "{}", err);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_collect_assets_rejects_symlinks_and_skips_cycles() {
+    use std::os::unix::fs::symlink;
+    let dir = scratch_dir("symlinks");
+    let root = dir.join("proj");
+    let assets = root.join("assets");
+    let outside = dir.join("secret.txt");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(&outside, "secret").unwrap();
+    std::fs::write(assets.join("ok.txt"), "ok").unwrap();
+    symlink(&outside, assets.join("leak.txt")).unwrap();
+    symlink(&assets, assets.join("loop")).unwrap();
+
+    let collected = super::build::collect_assets(&root, None, &[]).unwrap();
+    assert!(collected.contains_key("assets/ok.txt"));
+    assert!(!collected.contains_key("assets/leak.txt"));
+    assert!(!collected.keys().any(|k| k.contains("loop")));
+
+    let err = super::build::collect_assets(&root, Some(&["assets/leak.txt".to_string()]), &[])
+        .unwrap_err();
+    assert!(err.contains("symlink"), "{}", err);
+
+    let out_dir = dir.join("outside_dir");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(out_dir.join("secret.txt"), "secret").unwrap();
+    symlink(&out_dir, assets.join("linkdir")).unwrap();
+    let err =
+        super::build::collect_assets(&root, Some(&["assets/linkdir/secret.txt".to_string()]), &[])
+            .unwrap_err();
+    assert!(err.contains("symlink"), "{}", err);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -997,9 +1055,15 @@ fn test_install_script() {
     assert!(stderr.contains("checksum mismatch"), "{}", stderr);
     assert!(!bin.join("neyuki").exists());
 
-    // Releases from before SHA256SUMS still install.
+    // Missing SHA256SUMS fails closed unless --skip-checksum is passed.
     std::fs::remove_file(release.join("SHA256SUMS")).unwrap();
-    let unchecked = run(&["--version", "v9.9.9", "--no-modify-path"]);
+    let missing = run(&["--version", "v9.9.9", "--no-modify-path"]);
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("SHA256SUMS"), "{}", stderr);
+    assert!(!bin.join("neyuki").exists());
+
+    let unchecked = run(&["--version", "v9.9.9", "--no-modify-path", "--skip-checksum"]);
     assert!(unchecked.status.success());
     assert!(bin.join("neyuki").exists());
     let _ = std::fs::remove_dir_all(&dir);

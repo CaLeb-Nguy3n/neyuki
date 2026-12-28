@@ -78,11 +78,16 @@ pub fn unpack(bundle: &Bundle, out: &Path, decompile: bool) -> Result<UnpackRepo
         ..UnpackReport::default()
     };
     let paths: Vec<String> = bundle.paths().map(str::to_string).collect();
+    let mut total_written = 0u64;
     for path in &paths {
         let bytes = bundle
             .read(path)
             .ok_or_else(|| format!("'{}' is listed but not bundled", path))?
             .map_err(|err| format!("cannot read '{}' from the bundle: {}", path, err))?;
+        total_written = total_written
+            .checked_add(bytes.len() as u64)
+            .filter(|&total| total <= super::bundle::MAX_TOTAL_SIZE)
+            .ok_or_else(|| "unpacked bundle exceeds maximum size".to_string())?;
         write(out, path, &bytes)?;
         report.files += 1;
 
@@ -95,6 +100,10 @@ pub fn unpack(bundle: &Bundle, out: &Path, decompile: bool) -> Result<UnpackRepo
         }
         match decompile_bytes(&bytes) {
             Ok(text) => {
+                total_written = total_written
+                    .checked_add(text.len() as u64)
+                    .filter(|&total| total <= super::bundle::MAX_TOTAL_SIZE)
+                    .ok_or_else(|| "unpacked bundle exceeds maximum size".to_string())?;
                 write(out, &source, text.as_bytes())?;
                 report.decompiled += 1;
             }
