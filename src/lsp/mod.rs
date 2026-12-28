@@ -1232,8 +1232,10 @@ fn handle_workspace_symbols(server: &LspServer, query: &str) -> Json {
             .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_default();
         for symbol in symbols {
-            // Function and TypeParameter, which is how aliases are listed.
-            if !matches!(symbol.kind, 12 | 26) || !symbol.name.to_lowercase().contains(&query) {
+            // Enum, Function, Struct and TypeParameter (aliases).
+            if !matches!(symbol.kind, 10 | 12 | 23 | 26)
+                || !symbol.name.to_lowercase().contains(&query)
+            {
                 continue;
             }
             let line_index = symbol.line_1_based.saturating_sub(1) as usize;
@@ -1368,9 +1370,9 @@ fn handle_completion(
             }
         }
         Context::Global { prefix } => {
-            // Inside the table of a typed declaration: its fields.
+            // Inside the table of a typed declaration or struct literal: its fields.
             if let Some((namespace, typed)) =
-                analysis::constructor_context(&content[..offset], &binds)
+                analysis::constructor_context(&content[..offset], &binds, src)
             {
                 let fields = src.namespace_members(&namespace);
                 if !fields.is_empty() {
@@ -1529,6 +1531,16 @@ fn collect_symbols_from_stmts(
                     });
                     continue;
                 }
+                if let Some(decl) = matches.get_enum(*id) {
+                    out.push(FoundSymbol {
+                        name: name.clone(),
+                        detail: enum_detail(decl),
+                        kind: 10, // Enum
+                        line_1_based: line_1,
+                        col_1_based: col_1,
+                    });
+                    continue;
+                }
                 let ty = type_name.as_deref().unwrap_or("any");
                 out.push(FoundSymbol {
                     name: name.clone(),
@@ -1656,6 +1668,27 @@ fn struct_detail(decl: &crate::ast::matching::StructDecl) -> String {
         format!("{export}struct {} {{}}", decl.name)
     } else {
         format!("{export}struct {} {{ {} }}", decl.name, fields.join(", "))
+    }
+}
+
+/// `enum Shape { Circle(r), Rect(w, h), Empty }`.
+fn enum_detail(decl: &crate::ast::matching::EnumDecl) -> String {
+    let variants: Vec<String> = decl
+        .variants
+        .iter()
+        .map(|variant| {
+            if variant.fields.is_empty() {
+                variant.name.clone()
+            } else {
+                format!("{}({})", variant.name, variant.fields.join(", "))
+            }
+        })
+        .collect();
+    let export = if decl.exported { "export " } else { "" };
+    if variants.is_empty() {
+        format!("{export}enum {} {{}}", decl.name)
+    } else {
+        format!("{export}enum {} {{ {} }}", decl.name, variants.join(", "))
     }
 }
 
@@ -3026,6 +3059,74 @@ end
         let resp = String::from_utf8(server.handle_message(req.as_bytes()).unwrap()).unwrap();
         assert!(resp.contains("\"name\":\"Shape\""), "{resp}");
         assert!(resp.contains("\"line\":8"));
+    }
+
+    #[test]
+    fn test_lsp_optional_chaining_enums_struct_literals_and_workspace_symbols() {
+        let dir = scratch("modern_syntax");
+        let code = "\
+enum Color { Red, Rgb(r, g, b) }
+struct Vec2 {
+    x: number,
+    y: number,
+}
+function Vec2:norm(): number
+    return self.x + self.y
+end
+local c: Color? = Color.Red
+local v: Vec2? = Vec2 { x = 1, y = 2 }
+local log = require(\"@neyuki/log\")
+local l = log.new()
+l?:info(\"hi\")
+";
+        let mut server = LspServer::new();
+        let uri = open_file(&mut server, &dir.join("main.nyk"), code);
+
+        // Optional chaining completion and hover.
+        let typing = format!("{code}v?.");
+        change_file(&mut server, &uri, &typing);
+        let (line, ch) = end_position(&typing);
+        let resp = request_in(&mut server, &uri, "textDocument/completion", line, ch);
+        assert!(resp.contains("\"label\":\"x\""), "{resp}");
+        assert!(resp.contains("\"label\":\"y\""), "{resp}");
+
+        let typing = format!("{code}v?:");
+        change_file(&mut server, &uri, &typing);
+        let (line, ch) = end_position(&typing);
+        let resp = request_in(&mut server, &uri, "textDocument/completion", line, ch);
+        assert!(resp.contains("\"label\":\"norm\""), "{resp}");
+
+        let typing = format!("{code}Color.");
+        change_file(&mut server, &uri, &typing);
+        let (line, ch) = end_position(&typing);
+        let resp = request_in(&mut server, &uri, "textDocument/completion", line, ch);
+        assert!(resp.contains("\"label\":\"Red\""), "{resp}");
+        assert!(resp.contains("\"label\":\"Rgb\""), "{resp}");
+
+        let typing = format!("{code}Vec2 {{ ");
+        change_file(&mut server, &uri, &typing);
+        let (line, ch) = end_position(&typing);
+        let resp = request_in(&mut server, &uri, "textDocument/completion", line, ch);
+        assert!(resp.contains("\"label\":\"x\""), "{resp}");
+        assert!(resp.contains("\"insertText\":\"x = \""), "{resp}");
+
+        change_file(&mut server, &uri, code);
+        // Hover over `l?:info`.
+        let resp = request_in(&mut server, &uri, "textDocument/hover", 12, 4);
+        assert!(resp.contains("Logger:info"), "{resp}");
+
+        // Document symbols and workspace symbols include both struct and enum.
+        let resp = request_in(&mut server, &uri, "textDocument/documentSymbol", 0, 0);
+        assert!(resp.contains("\"name\":\"Color\""), "{resp}");
+        assert!(resp.contains("\"name\":\"Vec2\""), "{resp}");
+        for query in ["Color", "Vec2"] {
+            let req = format!(
+                r#"{{"jsonrpc":"2.0","id":20,"method":"workspace/symbol","params":{{"query":"{query}"}}}}"#
+            );
+            let resp = String::from_utf8(server.handle_message(req.as_bytes()).unwrap()).unwrap();
+            assert!(resp.contains(&format!("\"name\":\"{query}\"")), "{resp}");
+        }
+        cleanup(&dir);
     }
 
     #[test]

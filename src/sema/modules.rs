@@ -18,15 +18,22 @@ use std::rc::Rc;
 
 use crate::ast::expr::Expr;
 use crate::ast::literal::Literal;
+use crate::ast::matching::EnumDecl;
 use crate::ast::stmt::Stmt;
 use crate::ast::ty::TypeExpr;
 use crate::sema::analyzer::SemanticAnalyzer;
+use crate::sema::scope::StructInfo;
 use crate::sema::types::NeyukiType;
 
 /// How large a required file the checker reads.
 const MAX_MODULE_BYTES: u64 = 4 * 1024 * 1024;
 /// How many names one exported alias may expand to.
 const EXPANSION_BUDGET: usize = 512;
+
+enum NominalDecl {
+    Struct(StructInfo),
+    Enum(Rc<EnumDecl>),
+}
 
 /// What one module declares at its top level.
 pub(super) struct ModuleTypes {
@@ -36,8 +43,8 @@ pub(super) struct ModuleTypes {
     head: String,
     aliases: HashMap<String, TypeExpr>,
     exported_aliases: HashSet<String>,
-    /// Structs and enums by name, with whether they are exported.
-    nominal: HashMap<String, bool>,
+    /// Structs and enums by name, with whether they are exported and their shape.
+    nominal: HashMap<String, (bool, NominalDecl)>,
 }
 
 /// The modules the checker has read so far.
@@ -127,9 +134,18 @@ impl ModuleTypes {
                 Stmt::Local { name, .. } => {
                     let id = stmt.node_id();
                     if let Some(decl) = parsed.matches.get_struct(id) {
-                        types.nominal.insert(name.clone(), decl.exported);
+                        let info = StructInfo {
+                            decl: decl.clone(),
+                            methods: crate::sema::structs::methods_of(&parsed.stmts, name),
+                        };
+                        types
+                            .nominal
+                            .insert(name.clone(), (decl.exported, NominalDecl::Struct(info)));
                     } else if let Some(decl) = parsed.matches.get_enum(id) {
-                        types.nominal.insert(name.clone(), decl.exported);
+                        types.nominal.insert(
+                            name.clone(),
+                            (decl.exported, NominalDecl::Enum(decl.clone())),
+                        );
                     }
                 }
                 _ => {}
@@ -153,7 +169,7 @@ impl ModuleTypes {
                 active.pop();
                 return expanded;
             }
-            if let Some(exported) = self.nominal.get(name) {
+            if let Some((exported, _)) = self.nominal.get(name) {
                 return if *exported {
                     TypeExpr::Named(format!("{}.{}", self.head, name))
                 } else {
@@ -179,8 +195,8 @@ impl ModuleTypes {
             return Qualified::Alias(self.expand(&ty, &mut Vec::new(), &mut budget));
         }
         match self.nominal.get(name) {
-            Some(true) => return Qualified::Nominal(format!("{}.{}", self.head, name)),
-            Some(false) => {
+            Some((true, _)) => return Qualified::Nominal(format!("{}.{}", self.head, name)),
+            Some((false, _)) => {
                 return Qualified::Unknown(format!(
                     "'{}' is declared in {:?} but not exported; declare it with 'export'",
                     name, module
@@ -201,7 +217,7 @@ impl ModuleTypes {
             .chain(
                 self.nominal
                     .iter()
-                    .filter(|(_, exported)| **exported)
+                    .filter(|(_, (exported, _))| *exported)
                     .map(|(n, _)| n.as_str()),
             )
             .collect();
@@ -269,6 +285,38 @@ impl<'a> SemanticAnalyzer<'a> {
         let request = self.scope_mgr.lookup(head)?.required_module.as_deref()?;
         let module = self.module_types(request, head)?;
         Some(module.resolve(request, type_name))
+    }
+
+    /// The canonical name and field/method info of an exported `mod.Struct`.
+    pub(super) fn resolve_module_struct(&self, name: &str) -> Option<(String, StructInfo)> {
+        let (head, type_name) = name.split_once('.')?;
+        if head.is_empty() || type_name.is_empty() || type_name.contains('.') {
+            return None;
+        }
+        let request = self.scope_mgr.lookup(head)?.required_module.as_deref()?;
+        let module = self.module_types(request, head)?;
+        match module.nominal.get(type_name)? {
+            (true, NominalDecl::Struct(info)) => {
+                Some((format!("{}.{}", module.head, type_name), info.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The canonical name and variants of an exported `mod.Enum`.
+    pub(super) fn resolve_module_enum(&self, name: &str) -> Option<(String, Rc<EnumDecl>)> {
+        let (head, type_name) = name.split_once('.')?;
+        if head.is_empty() || type_name.is_empty() || type_name.contains('.') {
+            return None;
+        }
+        let request = self.scope_mgr.lookup(head)?.required_module.as_deref()?;
+        let module = self.module_types(request, head)?;
+        match module.nominal.get(type_name)? {
+            (true, NominalDecl::Enum(decl)) => {
+                Some((format!("{}.{}", module.head, type_name), decl.clone()))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -402,5 +450,21 @@ return p, i, h, e, s, q, f
         assert_eq!(errs, vec!["unknown type 'log.Nope'"]);
         let errs = errors(&format!("{head}local r: log.LogRecord = 5\nreturn r"));
         assert_eq!(errs.len(), 1, "{errs:?}");
+    }
+
+    #[test]
+    fn imported_struct_fields_and_enum_values_are_checked() {
+        let src = format!(
+            "{HEAD}\
+local p: t.Pair = t.Pair {{ a = 1, b = 2 }}
+local bad_read = p.bogus
+p.a = \"bad\"
+local bad_ctor = t.Pair {{ a = 1, z = 2 }}
+local bad_num: number = t.Shape.Empty
+return p, bad_read, bad_ctor, bad_num
+"
+        );
+        let errs = errors(&src);
+        assert_eq!(errs.len(), 4, "{errs:?}");
     }
 }

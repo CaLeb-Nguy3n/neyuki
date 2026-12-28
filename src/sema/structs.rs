@@ -198,12 +198,17 @@ impl<'a> SemanticAnalyzer<'a> {
         }
     }
 
-    /// The struct a value of type `ty` is an instance of, if it is one.
-    pub(super) fn struct_of_type(&self, ty: &NeyukiType) -> Option<&StructInfo> {
-        let NeyukiType::Custom(name) = ty else {
-            return None;
-        };
-        self.scope_mgr.lookup_type(name)?.structure.as_ref()
+    /// The struct a value of type `ty` is an instance of, if it is one
+    /// (including `Struct?` and exported `mod.Struct`).
+    pub(super) fn struct_of_type(&self, ty: &NeyukiType) -> Option<StructInfo> {
+        match ty {
+            NeyukiType::Optional(inner) => self.struct_of_type(inner),
+            NeyukiType::Custom(name) if name.contains('.') => {
+                self.resolve_module_struct(name).map(|(_, info)| info)
+            }
+            NeyukiType::Custom(name) => self.scope_mgr.lookup_type(name)?.structure.clone(),
+            _ => None,
+        }
     }
 
     /// The struct that the variable `name` is the declaration of.
@@ -211,19 +216,31 @@ impl<'a> SemanticAnalyzer<'a> {
         self.scope_mgr.lookup(name)?.struct_decl.clone()
     }
 
+    /// Resolves a struct reference from a constructor or `new` callee:
+    /// `Struct` or `mod.Struct`.
+    fn struct_target(&self, expr: &Expr) -> Option<(String, Rc<StructDecl>)> {
+        match expr {
+            Expr::Variable { name, .. } => Some((name.clone(), self.struct_named(name)?)),
+            Expr::Member { object, field, .. } => {
+                let Expr::Variable { name: mod_name, .. } = object.as_ref() else {
+                    return None;
+                };
+                self.resolve_module_struct(&format!("{mod_name}.{field}"))
+                    .map(|(canonical, info)| (canonical, info.decl))
+            }
+            _ => None,
+        }
+    }
+
     /// The type of what `callee(...)` builds, when `callee` is a struct name
-    /// or its `new`.
+    /// or its `new` (local or module-qualified).
     pub(super) fn constructed_struct_type(&self, callee: &Expr) -> Option<NeyukiType> {
-        let name = match callee {
-            Expr::Variable { name, .. } => name,
-            Expr::Member { object, field, .. } if field == "new" => match object.as_ref() {
-                Expr::Variable { name, .. } => name,
-                _ => return None,
-            },
-            _ => return None,
+        let target = match callee {
+            Expr::Member { object, field, .. } if field == "new" => object.as_ref(),
+            other => other,
         };
-        self.struct_named(name)?;
-        Some(NeyukiType::Custom(name.clone()))
+        let (canonical, _) = self.struct_target(target)?;
+        Some(NeyukiType::Custom(canonical))
     }
 
     /// The type of the field `field` of `object`, when `object` is a struct
@@ -306,27 +323,19 @@ impl<'a> SemanticAnalyzer<'a> {
         }
     }
 
-    /// `Name { ... }`, `Name(t)` and `Name.new(...)`.
+    /// `Name { ... }`, `Name(t)`, `Name.new(...)`, and their `mod.Name` forms.
     pub(super) fn check_struct_construction(&mut self, callee: &Expr, args: &[Expr]) {
-        match callee {
-            Expr::Variable { name, .. } => {
-                let Some(decl) = self.struct_named(name) else {
-                    return;
-                };
-                if let [Expr::Table { entries, .. }] = args {
-                    self.check_struct_literal(&decl, entries);
-                }
-            }
-            Expr::Member { object, field, .. } if field == "new" => {
-                let Expr::Variable { name, .. } = object.as_ref() else {
-                    return;
-                };
-                let Some(decl) = self.struct_named(name) else {
-                    return;
-                };
-                self.check_struct_new(&decl, args);
-            }
-            _ => {}
+        if let Expr::Member { object, field, .. } = callee
+            && field == "new"
+            && let Some((_, decl)) = self.struct_target(object)
+        {
+            self.check_struct_new(&decl, args);
+            return;
+        }
+        if let Some((_, decl)) = self.struct_target(callee)
+            && let [Expr::Table { entries, .. }] = args
+        {
+            self.check_struct_literal(&decl, entries);
         }
     }
 
@@ -627,5 +636,20 @@ return p, q, n, len, both, none, area, p.new, p.is, p.__index
             Ok(_) => panic!("an unknown field should not compile"),
         };
         assert!(err.contains("has no field 'z'"), "{err}");
+    }
+
+    #[test]
+    fn optional_struct_and_optional_chaining_are_checked() {
+        let errs = errors(
+            "local p: Point? = nil\n\
+             local a = p?.bogus\n\
+             local b = p.bogus\n\
+             local s: string = p?.x\n\
+             return a, b, s",
+        );
+        assert_eq!(errs.len(), 3, "{errs:?}");
+        assert!(errs[0].contains("has no field 'bogus'"), "{errs:?}");
+        assert!(errs[1].contains("has no field 'bogus'"), "{errs:?}");
+        assert!(errs[2].contains("declared as 'string'"), "{errs:?}");
     }
 }

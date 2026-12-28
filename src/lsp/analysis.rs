@@ -245,14 +245,6 @@ impl<'a> Tokens<'a> {
         }
     }
 
-    /// The source from the start of token `a` to the end of token `b`.
-    fn span(&self, a: usize, b: usize) -> &'a str {
-        match (self.list.get(a), self.list.get(b)) {
-            (Some(x), Some(y)) => &self.text[x.start..y.end],
-            _ => "",
-        }
-    }
-
     /// The byte offset where token `k` starts.
     fn start(&self, k: usize) -> Option<usize> {
         self.list.get(k).map(|token| token.start)
@@ -502,7 +494,8 @@ pub fn bindings_at(text: &str, offset: usize, src: &dyn MemberSource) -> HashMap
         }
     }
 
-    // `local name = a.b(...)` where the entry for `a.b` says what it returns.
+    // `local name = a.b(...)` (including `?.`/`?:`) where the entry for `a.b`
+    // says what it returns, or `local name = Enum.UnitVariant`.
     for k in 0..tokens.len() {
         if !is_declaration_keyword(tokens.text(k))
             || !tokens.is_name(k + 1)
@@ -513,17 +506,30 @@ pub fn bindings_at(text: &str, offset: usize, src: &dyn MemberSource) -> HashMap
             continue;
         }
         let mut last = k + 3;
-        while matches!(tokens.text(last + 1), "." | ":")
-            && tokens.adjacent(last, last + 1)
-            && tokens.is_name(last + 2)
-            && tokens.adjacent(last + 1, last + 2)
-        {
-            last += 2;
+        let mut chain = tokens.text(last).to_string();
+        loop {
+            let (sep_tok, sep) = if tokens.text(last + 1) == "?"
+                && tokens.adjacent(last, last + 1)
+                && matches!(tokens.text(last + 2), "." | ":")
+                && tokens.adjacent(last + 1, last + 2)
+            {
+                (last + 2, tokens.text(last + 2))
+            } else if matches!(tokens.text(last + 1), "." | ":") && tokens.adjacent(last, last + 1)
+            {
+                (last + 1, tokens.text(last + 1))
+            } else {
+                break;
+            };
+            if !tokens.is_name(sep_tok + 1) || !tokens.adjacent(sep_tok, sep_tok + 1) {
+                break;
+            }
+            chain.push_str(sep);
+            chain.push_str(tokens.text(sep_tok + 1));
+            last = sep_tok + 1;
         }
-        if tokens.text(last + 1) != "(" {
-            continue;
-        }
-        let returned = resolve_entry(tokens.span(k + 3, last), &result, src)
+        let is_call = tokens.text(last + 1) == "(";
+        let returned = resolve_entry(&chain, &result, src)
+            .filter(|entry| is_call || (entry.kind == EntryKind::Value && chain.contains('.')))
             .and_then(|entry| base_type(&src.qualify_type(&entry.name, &entry.returns)));
         if let Some(ty) = returned
             && ty != "any"
@@ -533,27 +539,43 @@ pub fn bindings_at(text: &str, offset: usize, src: &dyn MemberSource) -> HashMap
         }
     }
 
-    // `local v = Point { ... }`, `Point(...)` and `Point.new(...)`: a value of
-    // the struct `Point`, which is one of the types the document declares.
+    // `local v = Point { ... }`, `Point(...)`, `Point.new(...)`, and
+    // module-qualified `k.Pair { ... }`, `k.Pair(...)`, `k.Pair.new(...)`.
     let local_types = src.local_types();
-    if !local_types.is_empty() {
-        for k in 0..tokens.len() {
-            if !is_declaration_keyword(tokens.text(k))
-                || !tokens.is_name(k + 1)
-                || tokens.text(k + 2) != "="
-                || !tokens.is_name(k + 3)
-                || result.contains_key(tokens.text(k + 1))
+    for k in 0..tokens.len() {
+        if !is_declaration_keyword(tokens.text(k))
+            || !tokens.is_name(k + 1)
+            || tokens.text(k + 2) != "="
+            || !tokens.is_name(k + 3)
+            || result.contains_key(tokens.text(k + 1))
+        {
+            continue;
+        }
+        let head = tokens.text(k + 3);
+        let builds_at = |at: usize| {
+            matches!(tokens.text(at), "{" | "(")
+                || (tokens.text(at) == "." && tokens.text(at + 1) == "new")
+        };
+        if !local_types.is_empty()
+            && builds_at(k + 4)
+            && local_types.iter().any(|entry| entry.name == head)
+        {
+            result.insert(
+                tokens.text(k + 1).to_string(),
+                Binding::Type(head.to_string()),
+            );
+        } else if tokens.text(k + 4) == "."
+            && tokens.is_name(k + 5)
+            && builds_at(k + 6)
+            && let Some(Binding::Namespace(ns)) = result.get(head)
+        {
+            let qualified = format!("{ns}.{}", tokens.text(k + 5));
+            if src
+                .type_aliases(ns)
+                .iter()
+                .any(|entry| entry.name == qualified)
             {
-                continue;
-            }
-            let builds = matches!(tokens.text(k + 4), "{" | "(")
-                || (tokens.text(k + 4) == "." && tokens.text(k + 5) == "new");
-            let ty = tokens.text(k + 3);
-            if builds && local_types.iter().any(|entry| entry.name == ty) {
-                result.insert(
-                    tokens.text(k + 1).to_string(),
-                    Binding::Type(ty.to_string()),
-                );
+                result.insert(tokens.text(k + 1).to_string(), Binding::Type(qualified));
             }
         }
     }
@@ -707,35 +729,33 @@ pub fn completion_context(before: &str) -> Context {
 
     // Inside a string or a comment (but not an interpolated expression)
     // masking blanks out the text before the cursor.
+    let masked = mask_text(before);
     let ends_visible = |text: &str| text.chars().next_back().is_some_and(|c| !c.is_whitespace());
-    if ends_visible(before) && !ends_visible(&mask_text(before)) {
+    if ends_visible(before) && !ends_visible(&masked) {
         return Context::None;
     }
 
     // Where an annotation is written, `a.b` names a type of the module `a`.
-    let line_start = before.rfind('\n').map_or(0, |at| at + 1);
-    let line = &before[line_start..];
     let member = member_context(before);
     let prefix = trailing_ident(before);
     let name_start = match &member {
-        Some((_, _, chain_start)) => *chain_start,
+        Some((_, _, chain_start, _)) => *chain_start,
         None => before.len() - prefix.len(),
     };
-    if let Some(start) = name_start.checked_sub(line_start)
-        && in_type_position(line, start)
+    if !member.as_ref().is_some_and(|(_, _, _, opt)| *opt) && in_type_position(&masked, name_start)
     {
         return Context::Type {
-            qualifier: member.as_ref().map(|(chain, _, _)| chain.clone()),
+            qualifier: member.as_ref().map(|(chain, _, _, _)| chain.clone()),
             prefix: prefix.to_string(),
         };
     }
 
-    if let Some((chain, prefix, _)) = member {
+    if let Some((chain, prefix, _, _)) = member {
         return Context::Member { chain, prefix };
     }
 
     let head = before[..before.len() - prefix.len()].trim_end();
-    if let Some(head) = head.strip_suffix(':') {
+    if let Some(head) = head.strip_suffix("?:").or_else(|| head.strip_suffix(':')) {
         let head = head.trim_end();
         // A name, or a string or a call, which is "" here.
         let receiver = match head.bytes().next_back() {
@@ -755,11 +775,109 @@ pub fn completion_context(before: &str) -> Context {
     }
 }
 
-/// Whether the name that starts at byte `start` of `line` (the line up to the
-/// cursor) is written where a type is expected: after the `:` of
-/// `local x: `, of a parameter or of a return type, after `->`, after the
-/// `=` of a `type` declaration, or inside such a type.
-fn in_type_position(line: &str, start: usize) -> bool {
+/// Whether the text before a field line is inside a `struct` body (brace or
+/// `end` form) or a multi-line `type Name = { ... }` record body.
+fn in_struct_or_type_body(masked_prefix: &str) -> bool {
+    let bytes = masked_prefix.as_bytes();
+    let mut open_braces: Vec<usize> = Vec::new();
+    for (at, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'{' => open_braces.push(at),
+            b'}' => {
+                open_braces.pop();
+            }
+            _ => {}
+        }
+    }
+    if let Some(&brace) = open_braces.last() {
+        let tokens = Tokens::new(&masked_prefix[..brace]);
+        let len = tokens.len();
+        if len >= 2 && tokens.is_name(len - 1) && tokens.text(len - 2) == "struct" {
+            return true;
+        }
+        // Check if this brace belongs to `[export] type Name = { ... }`.
+        let mut depth = 0i32;
+        let mut line_start = 0usize;
+        let mut i = brace;
+        while i > 0 {
+            i -= 1;
+            match bytes[i] {
+                b')' | b']' | b'}' => depth += 1,
+                b'(' | b'[' | b'{' => depth -= 1,
+                b'\n' if depth <= 0 => {
+                    let candidate = masked_prefix[i + 1..brace].trim_start();
+                    let candidate = candidate
+                        .strip_prefix("export ")
+                        .map_or(candidate, str::trim_start);
+                    if candidate.starts_with("type ") && candidate.contains('=') {
+                        line_start = i + 1;
+                        break;
+                    }
+                    if !candidate.is_empty() && depth == 0 {
+                        // Continue scanning only while nested inside `{`.
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let header = masked_prefix[line_start..brace].trim_start();
+        let header = header
+            .strip_prefix("export ")
+            .map_or(header, str::trim_start);
+        if header.starts_with("type ") && header.contains('=') {
+            return true;
+        }
+    }
+    // Check non-braced `struct Name ... end` blocks.
+    let tokens = Tokens::new(masked_prefix);
+    let mut stack: Vec<bool> = Vec::new();
+    let mut k = 0;
+    while k < tokens.len() {
+        let word = tokens.text(k);
+        match word {
+            "struct" if tokens.is_name(k + 1) && tokens.text(k + 2) != "{" => {
+                stack.push(true);
+                k += 2;
+                continue;
+            }
+            "function" | "if" | "for" | "while" | "do" | "match" | "enum" => {
+                let mut j = k + 1;
+                let mut brace_block = false;
+                while j < tokens.len() {
+                    match tokens.text(j) {
+                        "{" => {
+                            brace_block = true;
+                            break;
+                        }
+                        "then" | "do" | "\n" | ";" => break,
+                        "end" => break,
+                        _ => j += 1,
+                    }
+                }
+                if !brace_block {
+                    stack.push(false);
+                }
+            }
+            "end" => {
+                stack.pop();
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    stack.last().copied() == Some(true)
+}
+
+/// Whether the name that starts at byte `name_start` of `masked` (the masked
+/// text up to the cursor) is written where a type is expected: after the `:` of
+/// `local x: `, of a parameter or of a return type, inside a `struct` or
+/// `type` record body, after `->`, after the `=` of a `type` declaration, or
+/// inside such a type.
+fn in_type_position(masked: &str, name_start: usize) -> bool {
+    let line_start = masked[..name_start].rfind('\n').map_or(0, |at| at + 1);
+    let line = &masked[line_start..];
+    let start = name_start - line_start;
     let head = &line[..start];
     let bytes = head.as_bytes();
     let alias_line = {
@@ -796,7 +914,9 @@ fn in_type_position(line: &str, start: usize) -> bool {
                 // is a method call.
                 return alias_line
                     || (is_declaration_line(line) && !before.contains('='))
-                    || in_parameters(head);
+                    || in_parameters(head)
+                    || (!before.contains('=')
+                        && in_struct_or_type_body(&masked[..line_start + i]));
             }
             _ => {}
         }
@@ -822,14 +942,25 @@ fn require_prefix(before: &str) -> Option<&str> {
     Some(&before[start..])
 }
 
-/// `a.b.` with the member prefix typed so far, as (`a.b`, prefix, the byte
-/// offset of the `a`).
-fn member_context(before: &str) -> Option<(String, String, usize)> {
+/// Strips a trailing `.` or `?.` separator, ignoring `..` and `?..`.
+/// Returns the prefix before the separator and whether it was optional.
+fn strip_member_sep(s: &str) -> Option<(&str, bool)> {
+    let s = s.trim_end();
+    if s.ends_with("..") {
+        return None;
+    }
+    if let Some(rest) = s.strip_suffix("?.") {
+        return Some((rest, true));
+    }
+    s.strip_suffix('.').map(|rest| (rest, false))
+}
+
+/// `a.b.` or `a?.b.` with the member prefix typed so far, as
+/// (`a.b`, prefix, byte offset of `a`, whether any separator was `?.`).
+fn member_context(before: &str) -> Option<(String, String, usize, bool)> {
     let prefix = trailing_ident(before);
-    let head = before[..before.len() - prefix.len()]
-        .trim_end()
-        .strip_suffix('.')?
-        .trim_end();
+    let (head, mut optional) = strip_member_sep(&before[..before.len() - prefix.len()])?;
+    let head = head.trim_end();
     let mut segments = Vec::new();
     let mut rest = head;
     let mut chain_start = head.len();
@@ -840,16 +971,22 @@ fn member_context(before: &str) -> Option<(String, String, usize)> {
         }
         segments.push(ident);
         chain_start = rest.len() - ident.len();
-        let Some(earlier) = rest[..chain_start].trim_end().strip_suffix('.') else {
+        let Some((earlier, opt)) = strip_member_sep(&rest[..chain_start]) else {
             break;
         };
+        optional |= opt;
         rest = earlier.trim_end();
     }
     if segments.is_empty() || before[..chain_start].ends_with('.') {
         return None;
     }
     segments.reverse();
-    Some((segments.join("."), prefix.to_string(), chain_start))
+    Some((
+        segments.join("."),
+        prefix.to_string(),
+        chain_start,
+        optional,
+    ))
 }
 
 /// Whether `line` starts a declaration: `local x: ...`.
@@ -934,36 +1071,52 @@ fn starts_statement(text: &str) -> bool {
         })
 }
 
-/// The dotted or colon-joined name that ends `head`, whitespace removed:
-/// `ui.open`, `w:fillRect`.
+/// The dotted or colon-joined name that ends `head`, normalizing `?.` to `.`
+/// and `?:` to `:` and removing whitespace: `ui.open`, `a?.b?:read`.
 fn chain_ending(head: &str) -> Option<String> {
     let head = head.trim_end();
     let ident = trailing_ident(head);
     if ident.is_empty() {
         return None;
     }
-    let mut chain_start = head.len() - ident.len();
-    let mut rest = &head[..chain_start];
-    while let Some(earlier) = rest.trim_end().strip_suffix(['.', ':']) {
-        // A colon joins a method to its receiver only when nothing separates
-        // them: `w:m`, but not the `: ` of `local x: T`.
-        if rest.trim_end().ends_with(':') && rest.ends_with(char::is_whitespace) {
+    let mut parts: Vec<(&str, &str)> = Vec::new();
+    let mut current = ident;
+    let mut rest = &head[..head.len() - ident.len()];
+    loop {
+        let trimmed = rest.trim_end();
+        let (earlier, sep) = if let Some(e) = trimmed.strip_suffix("?.") {
+            (e, ".")
+        } else if let Some(e) = trimmed.strip_suffix("?:") {
+            (e, ":")
+        } else if trimmed.ends_with("..") {
             break;
-        }
+        } else if let Some(e) = trimmed.strip_suffix('.') {
+            (e, ".")
+        } else if let Some(e) = trimmed.strip_suffix(':') {
+            // A colon joins a method to its receiver only when nothing separates
+            // them: `w:m`, but not the `: ` of `local x: T`.
+            if rest.ends_with(char::is_whitespace) {
+                break;
+            }
+            (e, ":")
+        } else {
+            break;
+        };
         let earlier = earlier.trim_end();
-        let ident = trailing_ident(earlier);
-        if ident.is_empty() {
+        let prev = trailing_ident(earlier);
+        if prev.is_empty() {
             break;
         }
-        chain_start = earlier.len() - ident.len();
-        rest = &earlier[..chain_start];
+        parts.push((sep, current));
+        current = prev;
+        rest = &earlier[..earlier.len() - prev.len()];
     }
-    Some(
-        head[chain_start..]
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect(),
-    )
+    let mut out = current.to_string();
+    for (sep, seg) in parts.into_iter().rev() {
+        out.push_str(sep);
+        out.push_str(seg);
+    }
+    Some(out)
 }
 
 /// The byte offset of an LSP position (UTF-16 column) in `content`.
@@ -1164,13 +1317,13 @@ pub fn field_item(entry: &Entry) -> Json {
     ])
 }
 
-/// Inside the table constructor of a typed declaration, as in
-/// `local o: k.Options = { na`: the namespace whose members are the fields
-/// that can be written there (the type, followed by the keys of the tables
-/// the cursor is nested in) and the field prefix typed so far.
+/// Inside the table constructor of a typed declaration (`local o: k.Options = {`)
+/// or a struct literal (`Point {`, `k.Pair {`): the namespace whose members are
+/// the fields that can be written there and the field prefix typed so far.
 pub fn constructor_context(
     before: &str,
     binds: &HashMap<String, Binding>,
+    src: &dyn MemberSource,
 ) -> Option<(String, String)> {
     let masked = mask_text(before);
     let prefix = trailing_ident(&masked);
@@ -1190,11 +1343,45 @@ pub fn constructor_context(
         }
     }
     // From the innermost table outwards: `key = {` names a field of the
-    // table around it, `local name: Type = {` starts the walk.
+    // table around it, `local name: Type = {` or `Struct {` starts the walk.
     let mut keys: Vec<&str> = Vec::new();
     for (index, &brace) in open.iter().enumerate().rev() {
         let from = if index == 0 { 0 } else { open[index - 1] + 1 };
-        let assigned = masked[from..brace].trim_end().strip_suffix('=')?.trim_end();
+        let before_brace = masked[from..brace].trim_end();
+        let Some(assigned) = before_brace.strip_suffix('=').map(str::trim_end) else {
+            let chain = chain_ending(before_brace)?;
+            if chain.contains(':') || KEYWORDS.contains(&chain.as_str()) {
+                return None;
+            }
+            let root = if let Some((head, _)) = chain.split_once('.') {
+                let Binding::Namespace(ns) = binds.get(head)? else {
+                    return None;
+                };
+                let canonical_name = canonical(&chain, binds);
+                if !src
+                    .type_aliases(ns)
+                    .iter()
+                    .any(|entry| entry.name == canonical_name)
+                {
+                    return None;
+                }
+                canonical_name
+            } else {
+                if matches!(binds.get(&chain), Some(Binding::Namespace(_)))
+                    || !src.local_types().iter().any(|entry| entry.name == chain)
+                {
+                    return None;
+                }
+                chain
+            };
+            keys.reverse();
+            let mut namespace = root;
+            for key in keys {
+                namespace.push('.');
+                namespace.push_str(key);
+            }
+            return Some((namespace, prefix.to_string()));
+        };
         if index == 0 {
             let line = &assigned[assigned.rfind('\n').map_or(0, |at| at + 1)..];
             let annotation = declared_annotation(line)?;
@@ -1422,6 +1609,20 @@ mod tests {
             }
         );
         assert_eq!(
+            completion_context("local x = user?.na"),
+            Context::Member {
+                chain: "user".to_string(),
+                prefix: "na".to_string()
+            }
+        );
+        assert_eq!(
+            completion_context("a?.b?.c"),
+            Context::Member {
+                chain: "a.b".to_string(),
+                prefix: "c".to_string()
+            }
+        );
+        assert_eq!(
             completion_context("hid.keyboard."),
             Context::Member {
                 chain: "hid.keyboard".to_string(),
@@ -1433,6 +1634,46 @@ mod tests {
             Context::Method {
                 receiver: "w".to_string(),
                 prefix: "cl".to_string()
+            }
+        );
+        assert_eq!(
+            completion_context("w?:cl"),
+            Context::Method {
+                receiver: "w".to_string(),
+                prefix: "cl".to_string()
+            }
+        );
+        // `..` and `?..` are range/concat operators, not member access.
+        assert!(matches!(completion_context("a.."), Context::Global { .. }));
+        assert!(matches!(completion_context("a?.."), Context::Global { .. }));
+        // Multi-line struct and type alias field annotations are type positions,
+        // while default values after `=` are expressions.
+        assert_eq!(
+            completion_context("struct Point {\n    x: num"),
+            Context::Type {
+                qualifier: None,
+                prefix: "num".to_string()
+            }
+        );
+        assert_eq!(
+            completion_context("struct Point\n    x: num"),
+            Context::Type {
+                qualifier: None,
+                prefix: "num".to_string()
+            }
+        );
+        assert_eq!(
+            completion_context("export type T = {\n    x: num"),
+            Context::Type {
+                qualifier: None,
+                prefix: "num".to_string()
+            }
+        );
+        assert_eq!(
+            completion_context("struct Point {\n    x: number = obj:me"),
+            Context::Method {
+                receiver: "obj".to_string(),
+                prefix: "me".to_string()
             }
         );
         assert_eq!(
@@ -1519,6 +1760,10 @@ mod tests {
         assert_eq!(call.callee, "w:fillRect");
         assert_eq!(call.active_parameter, 0);
 
+        let opt_call = call_context("a?.b?:read(1, ").unwrap();
+        assert_eq!(opt_call.callee, "a.b:read");
+        assert_eq!(opt_call.active_parameter, 1);
+
         // A table constructor or a finished call is not a call being typed.
         assert_eq!(call_context("f({1, 2, "), None);
         assert_eq!(call_context("f(1, 2)"), None);
@@ -1557,7 +1802,7 @@ mod tests {
     fn test_constructor_context_finds_the_declared_type() {
         let src = crate::lsp::api::api();
         let binds = bindings("local k = require(\"@neyuki/log\")\n", src);
-        let at = |text: &str| constructor_context(text, &binds);
+        let at = |text: &str| constructor_context(text, &binds, src);
         let found =
             |namespace: &str, prefix: &str| Some((namespace.to_string(), prefix.to_string()));
         assert_eq!(

@@ -12,9 +12,11 @@ use std::collections::HashMap;
 
 use crate::ast::NodeId;
 use crate::ast::expr::{Expr, InterpPart, Param};
+use crate::ast::matching::{MatchPool, Pattern};
 use crate::ast::pattern::AssignTarget;
 use crate::ast::span::SpanPool;
 use crate::ast::stmt::Stmt;
+use crate::ast::ty::TypeExpr;
 use crate::ast::visitor::{AstVisitor, walk_expr, walk_stmt};
 use crate::lsp::analysis::{KEYWORDS, is_word_byte, mask_text};
 
@@ -82,7 +84,11 @@ struct Resolver<'a> {
     masked: String,
     starts: Vec<usize>,
     spans: &'a SpanPool,
+    matches: &'a MatchPool,
     scopes: Vec<HashMap<String, usize>>,
+    type_scopes: Vec<HashMap<String, usize>>,
+    predeclared: HashMap<NodeId, usize>,
+    or_case_ranges: Vec<(usize, usize)>,
     decls: Vec<Decl>,
     free: Vec<Free>,
     interps: Vec<InterpUse>,
@@ -118,7 +124,11 @@ pub fn analyze(text: &str) -> Option<Analysis> {
         masked: mask_text(text),
         starts: line_starts(text),
         spans: &parsed.spans,
+        matches: &parsed.matches,
         scopes: vec![HashMap::new()],
+        type_scopes: vec![HashMap::new()],
+        predeclared: HashMap::new(),
+        or_case_ranges: Vec::new(),
         decls: Vec::new(),
         free: Vec::new(),
         interps: Vec::new(),
@@ -240,6 +250,210 @@ impl Resolver<'_> {
             .find_map(|scope| scope.get(name).copied())
     }
 
+    fn lookup_type(&self, name: &str) -> Option<usize> {
+        self.type_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+        self.type_scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+        self.type_scopes.pop();
+    }
+
+    fn declare_type(&mut self, name: &str, at: Option<usize>) -> usize {
+        let index = self.decls.len();
+        let mut decl = Decl {
+            name: name.to_string(),
+            uses: Vec::new(),
+            incomplete: at.is_none(),
+            hoisted: false,
+        };
+        if let Some(at) = at {
+            decl.uses.push(Occurrence {
+                start: at,
+                write: true,
+                declaration: true,
+            });
+        }
+        self.decls.push(decl);
+        if let Some(scope) = self.type_scopes.last_mut() {
+            scope.insert(name.to_string(), index);
+        }
+        index
+    }
+
+    fn use_type_names_in_slice(&mut self, ty_text: &str, slice_start: usize, slice_end: usize) {
+        if slice_start >= slice_end || slice_end > self.masked.len() {
+            return;
+        }
+        let mut expected: HashMap<String, usize> = HashMap::new();
+        collect_named_types(&TypeExpr::parse(ty_text), &mut expected);
+        let bytes = self.masked.as_bytes();
+        for (name, expected_count) in expected {
+            let Some(decl_idx) = self.lookup_type(&name) else {
+                continue;
+            };
+            let slice = &self.masked[slice_start..slice_end];
+            let mut hits = Vec::new();
+            for (rel, _) in slice.match_indices(name.as_str()) {
+                let abs = slice_start + rel;
+                if !self.word_at(abs, &name) {
+                    continue;
+                }
+                if abs > 0 && bytes[abs - 1] == b'.' {
+                    continue;
+                }
+                // Skip record field keys like `{ Point: number }`.
+                let mut after = abs + name.len();
+                while after < slice_end && bytes[after].is_ascii_whitespace() {
+                    after += 1;
+                }
+                if after < slice_end && bytes[after] == b':' {
+                    continue;
+                }
+                hits.push(abs);
+            }
+            if hits.len() == expected_count {
+                for start in hits {
+                    self.decls[decl_idx].uses.push(Occurrence {
+                        start,
+                        write: false,
+                        declaration: false,
+                    });
+                }
+            } else {
+                self.decls[decl_idx].incomplete = true;
+            }
+        }
+    }
+
+    fn find_type_slice_end(&self, from: usize, stop_on_equals: bool) -> usize {
+        let bytes = self.masked.as_bytes();
+        let mut depth = 0i32;
+        let mut i = from;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    if depth == 0 {
+                        return i;
+                    }
+                    depth -= 1;
+                }
+                b',' | b';' | b'\n' if depth == 0 => return i,
+                b'=' if depth == 0 && stop_on_equals => return i,
+                _ => {}
+            }
+            i += 1;
+        }
+        bytes.len()
+    }
+
+    fn record_match_pattern_types(
+        &mut self,
+        pattern: &Pattern,
+        header_start: usize,
+        header_end: usize,
+    ) {
+        match pattern {
+            Pattern::Or(alts) => {
+                for alt in alts {
+                    self.record_match_pattern_types(alt, header_start, header_end);
+                }
+            }
+            Pattern::Variant {
+                enum_name: Some(name),
+                ..
+            } => {
+                let root = name.split('.').next().unwrap_or(name);
+                let Some(idx) = self.lookup(root).or_else(|| self.lookup_type(root)) else {
+                    return;
+                };
+                let slice = self.masked.get(header_start..header_end).unwrap_or("");
+                let bytes = self.masked.as_bytes();
+                let mut found = false;
+                for (rel, _) in slice.match_indices(root) {
+                    let abs = header_start + rel;
+                    if !self.word_at(abs, root) {
+                        continue;
+                    }
+                    let mut after = abs + root.len();
+                    while after < header_end && bytes[after].is_ascii_whitespace() {
+                        after += 1;
+                    }
+                    if after < header_end && bytes[after] == b'.' {
+                        self.decls[idx].uses.push(Occurrence {
+                            start: abs,
+                            write: false,
+                            declaration: false,
+                        });
+                        found = true;
+                    }
+                }
+                if !found {
+                    self.decls[idx].incomplete = true;
+                }
+            }
+            Pattern::Struct { name, fields } => {
+                let root = name.split('.').next().unwrap_or(name);
+                if let Some(idx) = self.lookup(root) {
+                    let slice = self.masked.get(header_start..header_end).unwrap_or("");
+                    let bytes = self.masked.as_bytes();
+                    let mut found = false;
+                    for (rel, _) in slice.match_indices(root) {
+                        let abs = header_start + rel;
+                        if !self.word_at(abs, root) {
+                            continue;
+                        }
+                        let mut after = abs + root.len();
+                        while after < header_end && bytes[after].is_ascii_whitespace() {
+                            after += 1;
+                        }
+                        if after < header_end && matches!(bytes[after], b'.' | b'{') {
+                            self.decls[idx].uses.push(Occurrence {
+                                start: abs,
+                                write: false,
+                                declaration: false,
+                            });
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        self.decls[idx].incomplete = true;
+                    }
+                }
+                for (_, sub) in fields {
+                    self.record_match_pattern_types(sub, header_start, header_end);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn case_header_bounds(&self, span: crate::ast::Span) -> Option<(usize, usize)> {
+        let start = self.offset(span.start.line, span.start.column)?;
+        let bytes = self.masked.as_bytes();
+        let mut depth = 0i32;
+        let mut i = start;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' if depth > 0 => depth -= 1,
+                b':' | b'\n' if depth == 0 => return Some((start, i)),
+                _ => {}
+            }
+            i += 1;
+        }
+        Some((start, bytes.len()))
+    }
+
     fn declare(&mut self, name: &str, at: Option<usize>, hoisted: bool, root: bool) -> usize {
         let index = self.decls.len();
         let mut decl = Decl {
@@ -352,27 +566,72 @@ impl Resolver<'_> {
             Some(start) => self.param_positions(start, params),
             None => vec![None; params.len()],
         };
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         for (index, (param, at)) in params.iter().zip(positions).enumerate() {
             if param.variadic {
                 continue;
             }
             // The `self` of `function a:b()` is not written anywhere.
             let at = if is_method && index == 0 { None } else { at };
+            if let (Some(ty), Some(pos)) = (&param.type_name, at) {
+                let rest = self.masked.get(pos + param.name.len()..).unwrap_or("");
+                let ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+                let colon_at = pos + param.name.len() + ws;
+                if self.masked.as_bytes().get(colon_at) == Some(&b':') {
+                    let end = self.find_type_slice_end(colon_at + 1, true);
+                    self.use_type_names_in_slice(ty, colon_at + 1, end);
+                }
+            }
             self.declare(&param.name, at, false, false);
         }
     }
 
+    fn hoist_types(&mut self, list: &[Stmt]) {
+        for stmt in list {
+            match stmt {
+                Stmt::TypeAlias {
+                    name,
+                    name_span,
+                    id,
+                    ..
+                } => {
+                    let at = self
+                        .offset(name_span.start.line, name_span.start.column)
+                        .filter(|&off| self.word_at(off, name));
+                    let idx = self.declare_type(name, at);
+                    self.predeclared.insert(*id, idx);
+                }
+                Stmt::Local { name, id, .. } => {
+                    if let Some(decl) = self.matches.get_struct(*id) {
+                        let at = self
+                            .offset(decl.name_span.start.line, decl.name_span.start.column)
+                            .filter(|&off| self.word_at(off, name));
+                        let idx = self.declare_type(name, at);
+                        self.predeclared.insert(*id, idx);
+                    } else if self.matches.get_enum(*id).is_some() {
+                        let at = self
+                            .start_of(*id)
+                            .and_then(|start| self.find_word(start, name));
+                        let idx = self.declare_type(name, at);
+                        self.predeclared.insert(*id, idx);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn stmts(&mut self, list: &[Stmt]) {
+        self.hoist_types(list);
         for stmt in list {
             self.stmt(stmt);
         }
     }
 
     fn block(&mut self, list: &[Stmt]) {
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         self.stmts(list);
-        self.scopes.pop();
+        self.pop_scope();
     }
 
     fn stmt(&mut self, stmt: &Stmt) {
@@ -380,16 +639,79 @@ impl Resolver<'_> {
             Stmt::Local {
                 name,
                 is_global,
+                type_name,
                 initializer,
                 id,
                 ..
             } => {
+                if let Some(binding) = self.matches.get_binding(*id) {
+                    let at = self
+                        .offset(binding.span.start.line, binding.span.start.column)
+                        .filter(|&off| self.word_at(off, name));
+                    let index = self.declare(name, at, false, false);
+                    let shorthand_struct = matches!(
+                        initializer,
+                        Some(Expr::Member { field, .. }) if field == name
+                    ) && at
+                        .is_some_and(|pos| !self.masked[..pos].trim_end().ends_with('='));
+                    let in_or_case = at.is_some_and(|pos| {
+                        self.or_case_ranges
+                            .iter()
+                            .any(|&(start, end)| start <= pos && pos <= end)
+                    });
+                    if binding.used_in_guard || shorthand_struct || in_or_case {
+                        self.decls[index].incomplete = true;
+                    }
+                    return;
+                }
+                if let Some(&idx) = self.predeclared.get(id) {
+                    if let Some(decl) = self.matches.get_struct(*id) {
+                        if let Some(init) = initializer {
+                            self.expr(init);
+                        }
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.insert(name.clone(), idx);
+                        }
+                        for field in &decl.fields {
+                            let Some(ty) = &field.ty else { continue };
+                            let Some(field_at) =
+                                self.offset(field.span.start.line, field.span.start.column)
+                            else {
+                                continue;
+                            };
+                            let after_name = field_at + field.name.len();
+                            let rest = self.masked.get(after_name..).unwrap_or("");
+                            let ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+                            let colon_at = after_name + ws;
+                            if self.masked.as_bytes().get(colon_at) == Some(&b':') {
+                                let end = self.find_type_slice_end(colon_at + 1, true);
+                                self.use_type_names_in_slice(ty, colon_at + 1, end);
+                            }
+                        }
+                        return;
+                    }
+                    if self.matches.get_enum(*id).is_some() {
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.insert(name.clone(), idx);
+                        }
+                        return;
+                    }
+                }
                 if let Some(init) = initializer {
                     self.expr(init);
                 }
                 // A binding with no position is one `--!importall` added.
                 if let Some(start) = self.start_of(*id) {
                     let at = self.find_word(start, name);
+                    if let (Some(ty), Some(pos)) = (type_name, at) {
+                        let rest = self.masked.get(pos + name.len()..).unwrap_or("");
+                        let ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+                        let colon_at = pos + name.len() + ws;
+                        if self.masked.as_bytes().get(colon_at) == Some(&b':') {
+                            let end = self.find_type_slice_end(colon_at + 1, true);
+                            self.use_type_names_in_slice(ty, colon_at + 1, end);
+                        }
+                    }
                     let index = self.declare(name, at, *is_global, *is_global);
                     // `local { x } = t` writes the field and the name once:
                     // renaming the name would read another field.
@@ -450,6 +772,7 @@ impl Resolver<'_> {
                 name,
                 is_global,
                 params,
+                return_type,
                 body,
                 id,
                 ..
@@ -462,6 +785,62 @@ impl Resolver<'_> {
                         .find('(')
                         .map_or(start, |at| start + at);
                     is_method = self.masked[start..open].contains(':');
+                    if let Some(ret_ty) = return_type {
+                        let bytes = self.masked.as_bytes();
+                        let mut depth = 0usize;
+                        let mut close = None;
+                        for (i, &byte) in bytes[open..].iter().enumerate() {
+                            match byte {
+                                b'(' => depth += 1,
+                                b')' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        close = Some(open + i);
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(close) = close {
+                            let rest = self.masked.get(close + 1..).unwrap_or("");
+                            let ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+                            let colon_at = close + 1 + ws;
+                            if bytes.get(colon_at) == Some(&b':') {
+                                let after_colon = colon_at + 1;
+                                let trimmed = self.masked.get(after_colon..).unwrap_or("");
+                                let lead =
+                                    trimmed.len() - trimmed.trim_start_matches([' ', '\t']).len();
+                                let end = if bytes.get(after_colon + lead) == Some(&b'{') {
+                                    let mut bdepth = 0usize;
+                                    let mut stop = bytes.len();
+                                    for (i, &b) in bytes[after_colon + lead..].iter().enumerate() {
+                                        match b {
+                                            b'{' => bdepth += 1,
+                                            b'}' => {
+                                                bdepth -= 1;
+                                                if bdepth == 0 {
+                                                    stop = after_colon + lead + i + 1;
+                                                    break;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    stop
+                                } else {
+                                    let line_end = self.find_type_slice_end(after_colon, true);
+                                    let slice = &self.masked[after_colon..line_end];
+                                    [" return", " local", " end", " {"]
+                                        .iter()
+                                        .filter_map(|kw| slice.find(kw))
+                                        .min()
+                                        .map_or(line_end, |rel| after_colon + rel)
+                                };
+                                self.use_type_names_in_slice(ret_ty, after_colon, end);
+                            }
+                        }
+                    }
                 }
                 if let (Some(full), Some(start)) = (name, start) {
                     let first = full.split('.').next().unwrap_or(full);
@@ -481,9 +860,20 @@ impl Resolver<'_> {
                 }
                 self.enter_function(start, params, is_method);
                 self.stmts(body);
-                self.scopes.pop();
+                self.pop_scope();
             }
-            Stmt::If { data, .. } => {
+            Stmt::If { data, id } => {
+                let prev_or_len = self.or_case_ranges.len();
+                if let Some(match_decl) = self.matches.get_match(*id) {
+                    for case in &match_decl.cases {
+                        if let Some((start, end)) = self.case_header_bounds(case.span) {
+                            self.record_match_pattern_types(&case.pattern, start, end);
+                            if matches!(case.pattern, Pattern::Or(_)) {
+                                self.or_case_ranges.push((start, end));
+                            }
+                        }
+                    }
+                }
                 self.expr(&data.condition);
                 self.block(&data.then_branch);
                 for (condition, branch) in &data.else_if_branches {
@@ -493,6 +883,7 @@ impl Resolver<'_> {
                 if let Some(branch) = &data.else_branch {
                     self.block(branch);
                 }
+                self.or_case_ranges.truncate(prev_or_len);
             }
             Stmt::For {
                 vars,
@@ -502,7 +893,7 @@ impl Resolver<'_> {
             } => {
                 self.expr(source);
                 let start = self.start_of(*id);
-                self.scopes.push(HashMap::new());
+                self.push_scope();
                 // The names follow the `for`.
                 let mut cursor = start.map(|s| s + "for".len());
                 for var in vars {
@@ -538,7 +929,7 @@ impl Resolver<'_> {
                     self.declare(var, at, false, false);
                 }
                 self.stmts(body);
-                self.scopes.pop();
+                self.pop_scope();
             }
             Stmt::NumericFor { data, id } => {
                 self.expr(&data.start);
@@ -549,10 +940,10 @@ impl Resolver<'_> {
                 let at = self
                     .start_of(*id)
                     .and_then(|start| self.find_word(start + "for".len(), &data.var));
-                self.scopes.push(HashMap::new());
+                self.push_scope();
                 self.declare(&data.var, at, false, false);
                 self.stmts(&data.body);
-                self.scopes.pop();
+                self.pop_scope();
             }
             Stmt::While {
                 condition, body, ..
@@ -564,10 +955,10 @@ impl Resolver<'_> {
                 body, condition, ..
             } => {
                 // The condition sees the locals of the body.
-                self.scopes.push(HashMap::new());
+                self.push_scope();
                 self.stmts(body);
                 self.expr(condition);
-                self.scopes.pop();
+                self.pop_scope();
             }
             Stmt::Return { values, .. } => {
                 for value in values {
@@ -575,11 +966,23 @@ impl Resolver<'_> {
                 }
             }
             Stmt::Expr { expr, .. } => self.expr(expr),
-            Stmt::Break { .. }
-            | Stmt::Continue { .. }
-            | Stmt::Goto { .. }
-            | Stmt::Label { .. }
-            | Stmt::TypeAlias { .. } => {}
+            Stmt::TypeAlias {
+                ty,
+                name,
+                name_span,
+                ..
+            } => {
+                if let Some(at) = self.offset(name_span.start.line, name_span.start.column)
+                    && let Some(eq_rel) =
+                        self.masked.get(at + name.len()..).and_then(|r| r.find('='))
+                {
+                    let rhs_start = at + name.len() + eq_rel + 1;
+                    let rhs_end = self.find_type_slice_end(rhs_start, false);
+                    self.use_type_names_in_slice(ty, rhs_start, rhs_end);
+                }
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Goto { .. } | Stmt::Label { .. } => {
+            }
         }
     }
 
@@ -643,7 +1046,7 @@ impl Resolver<'_> {
                 let start = self.start_of(*id);
                 self.enter_function(start, params, false);
                 self.stmts(body);
-                self.scopes.pop();
+                self.pop_scope();
             }
             Expr::Unary { expr, .. } | Expr::Paren { expr, .. } => self.expr(expr),
             Expr::Binary { left, right, .. } => {
@@ -725,6 +1128,36 @@ impl Resolver<'_> {
     }
 }
 
+fn collect_named_types(ty: &TypeExpr, out: &mut HashMap<String, usize>) {
+    match ty {
+        TypeExpr::Named(name) if !name.contains('.') => {
+            *out.entry(name.clone()).or_insert(0) += 1;
+        }
+        TypeExpr::Optional(inner) | TypeExpr::Array(inner) => collect_named_types(inner, out),
+        TypeExpr::Tuple(items) | TypeExpr::Union(items) => {
+            for item in items {
+                collect_named_types(item, out);
+            }
+        }
+        TypeExpr::Record(fields) => {
+            for (_, field_ty) in fields {
+                collect_named_types(field_ty, out);
+            }
+        }
+        TypeExpr::Table { key, val } => {
+            collect_named_types(key, out);
+            collect_named_types(val, out);
+        }
+        TypeExpr::Function { params, ret } => {
+            for param in params {
+                collect_named_types(param, out);
+            }
+            collect_named_types(ret, out);
+        }
+        TypeExpr::Named(_) | TypeExpr::Nil | TypeExpr::Never | TypeExpr::Any => {}
+    }
+}
+
 /// A range of lines to fold, 0-based and inclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fold {
@@ -739,6 +1172,7 @@ struct FoldCollector<'a> {
     masked: String,
     starts: Vec<usize>,
     spans: &'a SpanPool,
+    matches: &'a MatchPool,
     folds: Vec<Fold>,
 }
 
@@ -817,6 +1251,10 @@ impl AstVisitor for FoldCollector<'_> {
         {
             // A block closes with `end`, or with `}` when written in braces.
             self.fold(*id, &["end", "}"]);
+        } else if let Stmt::Local { id, .. } = stmt
+            && (self.matches.get_struct(*id).is_some() || self.matches.get_enum(*id).is_some())
+        {
+            self.fold(*id, &["end", "}"]);
         }
         walk_stmt(self, stmt);
     }
@@ -842,6 +1280,7 @@ pub fn folding_ranges(text: &str) -> Vec<Fold> {
             masked: mask_text(text),
             starts: line_starts(text),
             spans: &parsed.spans,
+            matches: &parsed.matches,
             folds: Vec::new(),
         };
         for stmt in &parsed.stmts {
@@ -1059,5 +1498,44 @@ mod tests {
             end_line: 2,
             comment: false
         }));
+    }
+
+    #[test]
+    fn test_match_bindings_and_type_references_follow_scopes() {
+        // Pattern bindings shadow outer variables and are renamable when not
+        // guarded or shorthand.
+        let text = "enum Shape { Circle(r), Empty }\nlocal r = 10\nmatch s {\n    case Shape.Circle(r):\n        return r\n    default:\n        return r\n}\n";
+        let inner = symbol(text, "r", 2);
+        assert_eq!(inner.occurrences.len(), 2, "{:?}", inner.occurrences);
+        assert!(inner.renamable);
+        let outer = symbol(text, "r", 1);
+        assert_eq!(outer.occurrences.len(), 2, "{:?}", outer.occurrences);
+        assert!(outer.renamable);
+
+        // Guarded bindings and shorthand struct patterns cannot be renamed.
+        let guarded = "enum Shape { Circle(r) }\nmatch s {\n    case Shape.Circle(r) if r > 0:\n        return r\n}\n";
+        assert!(!symbol(guarded, "r", 1).renamable);
+        let shorthand =
+            "struct Point { x: number }\nmatch p {\n    case Point { x }:\n        return x\n}\n";
+        assert!(!symbol(shorthand, "x", 1).renamable);
+        let explicit = "struct Point { x: number }\nmatch p {\n    case Point { x = px }:\n        return px\n}\n";
+        assert!(symbol(explicit, "px", 0).renamable);
+        assert_eq!(symbol(explicit, "px", 0).occurrences.len(), 2);
+
+        // Renaming a struct, enum, or type alias includes annotations and patterns.
+        let structs = "struct Point { x: number }\nlocal function f(p: Point): Point\n    return Point { x = p.x }\nend\nmatch v {\n    case Point { x = px }:\n        return px\n}\n";
+        let pt = symbol(structs, "Point", 0);
+        assert!(pt.renamable);
+        assert_eq!(pt.occurrences.len(), 5, "{:?}", pt.occurrences);
+
+        let enums = "enum Shape { Circle(r), Empty }\nlocal s: Shape = Shape.Empty\nmatch s {\n    case Shape.Circle(r):\n        return r\n    case Shape.Empty:\n        return 0\n}\n";
+        let sh = symbol(enums, "Shape", 0);
+        assert!(sh.renamable);
+        assert_eq!(sh.occurrences.len(), 5, "{:?}", sh.occurrences);
+
+        let alias = "type MyNum = number\nlocal a: MyNum = 1\nlocal function g(x: MyNum): MyNum\n    return x\nend\n";
+        let al = symbol(alias, "MyNum", 0);
+        assert!(al.renamable);
+        assert_eq!(al.occurrences.len(), 4, "{:?}", al.occurrences);
     }
 }

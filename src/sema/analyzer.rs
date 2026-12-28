@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::ast::attr::{Attribute, AttributeArg, AttributePool};
-use crate::ast::expr::{Expr, Param};
+use crate::ast::expr::{Expr, OPTIONAL_CHAIN_VALUE, Param};
 use crate::ast::literal::Literal;
 use crate::ast::matching::MatchPool;
 use crate::ast::pattern::AssignTarget;
@@ -584,13 +584,13 @@ impl<'a> SemanticAnalyzer<'a> {
                         // next assignment. Branches are not merged, so this
                         // only ever removes diagnostics.
                         let non_nil = decl_type.narrow_non_nil();
-                        sym.inferred_type = if val_type != NeyukiType::Any
+                        let has_val = !matches!(val_type, NeyukiType::Any | NeyukiType::Nil);
+                        sym.inferred_type = if has_val
                             && matches!(non_nil, NeyukiType::Union(_))
                             && val_type.is_assignable_to(&non_nil)
                         {
                             val_type
-                        } else if val_type != NeyukiType::Any && val_type.is_assignable_to(&non_nil)
-                        {
+                        } else if has_val && val_type.is_assignable_to(&non_nil) {
                             non_nil
                         } else {
                             decl_type.clone()
@@ -658,6 +658,47 @@ impl<'a> SemanticAnalyzer<'a> {
         match expr {
             Expr::Variable { name, .. } => self.read_variable(name),
             Expr::Call { callee, args, .. } => {
+                // Optional chaining (`a?.b`, `a?:m()`) desugars to an IIFE
+                // taking `__opt`; analyze its body with the non-nil base type.
+                if let Expr::Function { params, body, .. } = callee.as_ref()
+                    && let Some(first) = params.first()
+                    && first.name == OPTIONAL_CHAIN_VALUE
+                    && first.type_name.is_none()
+                    && !args.is_empty()
+                {
+                    for a in args {
+                        self.analyze_expr(a);
+                    }
+                    let inferred = self.infer_expr_type(&args[0]).narrow_non_nil();
+                    let declared = self
+                        .declared_type_of(&args[0])
+                        .map(|(ty, label)| (crate::sema::strict::strip_optional(ty), label));
+                    let prev_ret = self.current_return_type.take();
+                    self.scope_mgr.enter_scope(ScopeKind::Function);
+                    let mut sym = Symbol::new(
+                        OPTIONAL_CHAIN_VALUE.to_string(),
+                        SymbolKind::Parameter,
+                        false,
+                        declared.as_ref().map(|(ty, _)| ty.clone()),
+                        self.find_expr_span(&args[0]),
+                    );
+                    sym.declared_as = declared.as_ref().map(|(_, label)| label.clone());
+                    let opt_ty = if !matches!(inferred, NeyukiType::Any | NeyukiType::Never) {
+                        inferred
+                    } else {
+                        declared.as_ref().map_or(inferred, |(ty, _)| ty.clone())
+                    };
+                    sym.inferred_type = opt_ty;
+                    sym.allow_unused = true;
+                    let _ = self.scope_mgr.define(sym);
+                    for p in &params[1..] {
+                        self.define_param(p, None);
+                    }
+                    self.analyze_block(body);
+                    let _ = self.scope_mgr.exit_scope();
+                    self.current_return_type = prev_ret;
+                    return;
+                }
                 self.analyze_expr(callee);
                 for a in args {
                     self.analyze_expr(a);
@@ -758,7 +799,23 @@ impl<'a> SemanticAnalyzer<'a> {
         sym.allow_unused = allow_unused;
         sym.deprecated = deprecated;
         if let Some(init) = initializer {
-            sym.inferred_type = self.infer_expr_type(init);
+            let init_type = self.infer_expr_type(init);
+            sym.inferred_type = if let Some(decl_type) = &declared_type {
+                let non_nil = decl_type.narrow_non_nil();
+                let has_val = !matches!(init_type, NeyukiType::Any | NeyukiType::Nil);
+                if has_val
+                    && matches!(non_nil, NeyukiType::Union(_))
+                    && self.assignable(&init_type, &non_nil)
+                {
+                    init_type
+                } else if has_val && self.assignable(&init_type, &non_nil) {
+                    non_nil
+                } else {
+                    decl_type.clone()
+                }
+            } else {
+                init_type
+            };
         }
         if is_global {
             if let Err(orig_span) = self.scope_mgr.define_global(sym) {
