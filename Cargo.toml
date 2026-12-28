@@ -3,8 +3,7 @@ name = "neyuki"
 version = "0.16.0"
 edition = "2024"
 # The oldest toolchain CI checks (the `release-threaded` job runs the threaded
-# interpreter's tail-call checks on it). Set by `tiny_http_dh`, which needs
-# 1.98; our own code needs 1.88.
+# interpreter's tail-call checks on it).
 rust-version = "1.98"
 description = "A small Lua-like scripting language implemented in Rust"
 readme = "README.md"
@@ -45,11 +44,9 @@ num-bigint = "0.4"
 num-integer = "0.1"
 num-traits = "0.2"
 rand = "0.10"
-# A maintained fork of `tiny_http` 0.12, kept under the original name. Upstream
-# drains an unread request body by allocating a buffer of the remaining
-# declared Content-Length, so a client claiming a huge body and hanging up
-# aborts the process; the fork reads it through a fixed-size buffer.
-tiny_http = { package = "tiny_http_dh", version = "0.12.2" }
+# The server side of `@neyuki/http`. At least 0.12.2, which fixes request
+# smuggling (CVE-2026-66752) and header injection (CVE-2026-66753).
+tiny_http = "0.12.2"
 # TLS goes through the platform library (`native-tls`: SChannel, Secure
 # Transport, OpenSSL on Linux) so certificates come from the OS trust store.
 # schannel 0.1.28+ links Windows APIs with `raw-dylib`, which needs `dlltool`

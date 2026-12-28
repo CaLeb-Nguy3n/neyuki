@@ -1325,7 +1325,7 @@ dependencies = [
  "sha2 0.11.3",
  "sha3",
  "subtle",
- "tiny_http_dh",
+ "tiny_http",
  "ureq",
  "windows-sys 0.59.0",
  "x25519-dalek",
@@ -2114,10 +2114,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "tiny_http_dh"
+name = "tiny_http"
 version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bba70d332c19cbaf738b2687041007bfe3492ef313f7c7077ca65774fe104a3"
+checksum = "22826deb6e42ee87fd85d2a0a786edcfe5038beadc483f9ad4b5c51dba37e215"
 dependencies = [
  "ascii",
  "chunked_transfer",

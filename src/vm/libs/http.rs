@@ -2309,6 +2309,64 @@ mod tests {
         builtin_close(&mut VM::new(), &[integer(server)]).unwrap();
     }
 
+    /// A proxy in front may read the body length of such a request another way
+    /// and take part of it for a second request (CVE-2026-66752).
+    #[test]
+    fn test_requests_with_ambiguous_body_framing_get_400() {
+        let listen = builtin_listen(
+            &mut VM::new(),
+            &[Value::string("127.0.0.1".into()), integer(0)],
+        )
+        .unwrap();
+        let server = number_result(Ok(listen.clone()), 0);
+        let port = number_result(Ok(listen), 1) as u16;
+        let client = std::thread::spawn(move || {
+            let send = |version: &str, framing: &str| {
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                let request = format!(
+                    "POST /{} HTTP/{}\r\nHost: 127.0.0.1\r\nConnection: close\r\n{}\r\n0\r\n\r\n",
+                    framing.replace("\r\n", ";").replace(' ', ""),
+                    version,
+                    framing
+                );
+                stream.write_all(request.as_bytes()).unwrap();
+                String::from_utf8_lossy(&read_message(&mut stream)).to_string()
+            };
+            let rejected = [
+                ("1.1", "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n"),
+                ("1.1", "Transfer-Encoding: identity\r\n"),
+                ("1.0", "Transfer-Encoding: chunked\r\n"),
+                ("1.1", "Content-Length: 5\r\nContent-Length: 0\r\n"),
+                ("1.1", "Content-Length: five\r\n"),
+            ]
+            .map(|(version, framing)| (framing, send(version, framing)));
+            (rejected, send("1.1", "Content-Length: 5\r\n"))
+        });
+        let accepted = builtin_accept(&mut VM::new(), &[integer(server), integer(10)]).unwrap();
+        let Some(table) = accepted[0].as_table() else {
+            panic!("accept should return a table");
+        };
+        let path = table.borrow().fields.get("path").cloned().unwrap();
+        assert_eq!(
+            path.as_str(),
+            Some("/Content-Length:5;"),
+            "only the unambiguous request should be accepted"
+        );
+        let request_id = table.borrow().fields.get("id").cloned().unwrap();
+        builtin_respond(&mut VM::new(), &[request_id, integer(200)]).unwrap();
+        let (rejected, answered) = client.join().unwrap();
+        for (framing, reply) in rejected {
+            assert!(
+                reply.starts_with("HTTP/1.1 400 ") || reply.starts_with("HTTP/1.0 400 "),
+                "{:?}: {}",
+                framing,
+                reply
+            );
+        }
+        assert!(answered.starts_with("HTTP/1.1 200 "), "{}", answered);
+        builtin_close(&mut VM::new(), &[integer(server)]).unwrap();
+    }
+
     #[test]
     fn test_accept_answers_413_for_oversized_bodies_and_keeps_waiting() {
         let listen = builtin_listen(
