@@ -227,6 +227,10 @@ impl VM {
                         let (va, vb) = (ra.clone(), rb.clone());
                         sync_ip!();
                         self.call_binop_mm(mm, va, vb, base, $dst)?;
+                        if self.trap != TRAP {
+                            sync_ip!();
+                            return Ok(None);
+                        }
                         continue;
                     }
                     let res = attempt!($slow(ra, rb));
@@ -253,6 +257,10 @@ impl VM {
                         let (va, vb) = (ra.clone(), rb.clone());
                         sync_ip!();
                         self.call_binop_mm(mm, va, vb, base, $dst)?;
+                        if self.trap != TRAP {
+                            sync_ip!();
+                            return Ok(None);
+                        }
                         continue;
                     }
                 }
@@ -266,6 +274,7 @@ impl VM {
                 ($a:expr, $b:expr, $jump:expr, $op:tt, $slow:path, $event:literal, $mm_swap:expr) => {{
                     let ra = &reg!($a);
                     let rb = &reg!($b);
+                    let mut called_mm = false;
                     let holds = if ra.is_inline_int() && rb.is_inline_int() {
                         ra.as_inline_int_unchecked() $op rb.as_inline_int_unchecked()
                     } else if ra.is_float() && rb.is_float() {
@@ -275,6 +284,7 @@ impl VM {
                         if let Some(mm) = self.get_binop_metamethod(l, r, $event) {
                             let (vl, vr) = (l.clone(), r.clone());
                             sync_ip!();
+                            called_mm = true;
                             self.call_cmp_mm(mm, vl, vr)?
                         } else {
                             attempt!($slow(ra, rb))
@@ -284,6 +294,10 @@ impl VM {
                     };
                     if !holds {
                         jump!($jump);
+                    }
+                    if called_mm && self.trap != TRAP {
+                        sync_ip!();
+                        return Ok(None);
                     }
                 }};
             }
@@ -296,6 +310,10 @@ impl VM {
                         let (va, vb) = (ra.clone(), rb.clone());
                         sync_ip!();
                         self.call_binop_mm(mm, va, vb, base, $dst)?;
+                        if self.trap != TRAP {
+                            sync_ip!();
+                            return Ok(None);
+                        }
                     } else {
                         let res = attempt!($slow(ra, rb));
                         set!($dst, res);
@@ -323,6 +341,7 @@ impl VM {
             ($a:expr, $k:expr, $jump:expr, $op:tt, $slow:path, $event:literal, $mm_swap:expr) => {{
                 let ra = &reg!($a);
                 let rb = &consts[$k as usize];
+                let mut called_mm = false;
                 let holds = if ra.is_inline_int() && rb.is_inline_int() {
                     ra.as_inline_int_unchecked() $op rb.as_inline_int_unchecked()
                 } else if ra.is_float() && rb.is_float() {
@@ -332,6 +351,7 @@ impl VM {
                     if let Some(mm) = self.get_binop_metamethod(l, r, $event) {
                         let (vl, vr) = (l.clone(), r.clone());
                         sync_ip!();
+                        called_mm = true;
                         self.call_cmp_mm(mm, vl, vr)?
                     } else {
                         attempt!($slow(ra, rb))
@@ -341,6 +361,10 @@ impl VM {
                 };
                 if !holds {
                     jump!($jump);
+                }
+                if called_mm && self.trap != TRAP {
+                    sync_ip!();
+                    return Ok(None);
                 }
             }};
         }
@@ -367,6 +391,10 @@ impl VM {
                         let va = ra.clone();
                         sync_ip!();
                         self.call_binop_mm(mm, va, rb, base, $dst)?;
+                        if self.trap != TRAP {
+                            sync_ip!();
+                            return Ok(None);
+                        }
                         continue;
                     }
                     let res = attempt!($slow(ra, &rb));
@@ -383,6 +411,7 @@ impl VM {
             ($a:expr, $imm:expr, $jump:expr, $op:tt, $slow:path, $event:literal, $mm_swap:expr) => {{
                 let ra = &reg!($a);
                 let imm_i64 = $imm as i64;
+                let mut called_mm = false;
                 let holds = if ra.is_inline_int() {
                     ra.as_inline_int_unchecked() $op imm_i64
                 } else if ra.is_float() {
@@ -393,6 +422,7 @@ impl VM {
                     if let Some(mm) = self.get_binop_metamethod(l, r, $event) {
                         let (vl, vr) = (l.clone(), r.clone());
                         sync_ip!();
+                        called_mm = true;
                         self.call_cmp_mm(mm, vl, vr)?
                     } else {
                         attempt!($slow(ra, &rb))
@@ -403,6 +433,10 @@ impl VM {
                 };
                 if !holds {
                     jump!($jump);
+                }
+                if called_mm && self.trap != TRAP {
+                    sync_ip!();
+                    return Ok(None);
                 }
             }};
         }
@@ -522,7 +556,8 @@ impl VM {
                     array_cap,
                     fields_cap,
                 } => {
-                    if self.gc.step_due() {
+                    let stepped_gc = self.gc.step_due();
+                    if stepped_gc {
                         self.gc_auto_step().inspect_err(|_| {
                             sync_ip!();
                         })?;
@@ -536,6 +571,10 @@ impl VM {
                     let size = 64 + (array_cap as usize) * std::mem::size_of::<Value>();
                     self.gc.register_table_sized(&rc, size);
                     set!(dst, Value::table(rc));
+                    if stepped_gc && self.trap != TRAP {
+                        sync_ip!();
+                        return Ok(None);
+                    }
                 }
                 ExecInst::GetTable { dst, table, key } => {
                     let tbl_val = &reg!(table);
@@ -576,7 +615,13 @@ impl VM {
                         None => {
                             let (tbl, k) = (tbl_val.clone(), k.clone());
                             sync_ip!();
-                            self.table_get(&tbl, &k)?
+                            let v = self.table_get(&tbl, &k)?;
+                            set!(dst, v);
+                            if self.trap != TRAP {
+                                sync_ip!();
+                                return Ok(None);
+                            }
+                            continue;
                         }
                     };
                     set!(dst, val);
@@ -623,7 +668,13 @@ impl VM {
                         None => {
                             let tbl = tbl_val.clone();
                             sync_ip!();
-                            self.table_get(&tbl, k)?
+                            let v = self.table_get(&tbl, k)?;
+                            set!(dst, v);
+                            if self.trap != TRAP {
+                                sync_ip!();
+                                return Ok(None);
+                            }
+                            continue;
                         }
                     };
                     set!(dst, val);
@@ -636,7 +687,13 @@ impl VM {
                         None => {
                             let tbl = tbl_val.clone();
                             sync_ip!();
-                            self.table_get(&tbl, k)?
+                            let v = self.table_get(&tbl, k)?;
+                            set!(dst, v);
+                            if self.trap != TRAP {
+                                sync_ip!();
+                                return Ok(None);
+                            }
+                            continue;
                         }
                     };
                     set!(dst, val);
@@ -691,6 +748,10 @@ impl VM {
                             }
                         }
                         set!(dst, value);
+                        if self.trap != TRAP {
+                            sync_ip!();
+                            return Ok(None);
+                        }
                     }
                 }
                 ExecInst::SetTable { table, key, val } => {
@@ -739,6 +800,10 @@ impl VM {
                         let (tbl, k, v) = (tbl_val.clone(), k.clone(), v.clone());
                         sync_ip!();
                         self.table_set(&tbl, k, v)?;
+                        if self.trap != TRAP {
+                            sync_ip!();
+                            return Ok(None);
+                        }
                     }
                 }
                 ExecInst::SetTableK {
@@ -783,6 +848,10 @@ impl VM {
                         let (tbl, k, v) = (tbl_val.clone(), k.clone(), v.clone());
                         sync_ip!();
                         self.table_set(&tbl, k, v)?;
+                        if self.trap != TRAP {
+                            sync_ip!();
+                            return Ok(None);
+                        }
                     }
                 }
                 ExecInst::SetTableKDynamic { table, key_k, val } => {
@@ -794,6 +863,10 @@ impl VM {
                         let (tbl, k, v) = (tbl_val.clone(), k.clone(), v.clone());
                         sync_ip!();
                         self.table_set(&tbl, k, v)?;
+                        if self.trap != TRAP {
+                            sync_ip!();
+                            return Ok(None);
+                        }
                     }
                 }
                 ExecInst::AppendArray { table, src } => {
@@ -841,6 +914,10 @@ impl VM {
                 ExecInst::TForCall { base: b, retc } => {
                     sync_ip!();
                     self.tfor_call(base, b, retc)?;
+                    if self.trap != TRAP {
+                        sync_ip!();
+                        return Ok(None);
+                    }
                 }
                 ExecInst::TForLoop { base: b, jump } => {
                     let first_var = reg!(b + 3).clone();
@@ -1556,6 +1633,10 @@ impl VM {
                             let (va, vb) = (ra.clone(), rb.clone());
                             sync_ip!();
                             self.call_binop_mm(mm, va, vb, base, dst)?;
+                            if self.trap != TRAP {
+                                sync_ip!();
+                                return Ok(None);
+                            }
                             continue;
                         }
                         Value::string(format!("{}{}", ra, rb))
@@ -1576,6 +1657,10 @@ impl VM {
                             sync_ip!();
                             let res = self.call_function(mm, &[v])?;
                             set!(dst, res.into_iter().next().unwrap_or(Value::NIL));
+                            if self.trap != TRAP {
+                                sync_ip!();
+                                return Ok(None);
+                            }
                             continue;
                         }
                         throw!("unary minus expects a number");
@@ -1601,6 +1686,10 @@ impl VM {
                                 sync_ip!();
                                 let res = self.call_function(mm, &[v])?;
                                 set!(dst, res.into_iter().next().unwrap_or(Value::NIL));
+                                if self.trap != TRAP {
+                                    sync_ip!();
+                                    return Ok(None);
+                                }
                                 continue;
                             }
                             t.borrow().array.len()
@@ -1632,6 +1721,10 @@ impl VM {
                     if !is_eq {
                         jump!(jump_if_false);
                     }
+                    if self.trap != TRAP {
+                        sync_ip!();
+                        return Ok(None);
+                    }
                 }
                 ExecInst::Ne {
                     a,
@@ -1641,6 +1734,10 @@ impl VM {
                     let is_eq = self.values_equal(base, a, b, ip)?;
                     if is_eq {
                         jump!(jump_if_false);
+                    }
+                    if self.trap != TRAP {
+                        sync_ip!();
+                        return Ok(None);
                     }
                 }
                 ExecInst::LtInt {
@@ -1763,6 +1860,10 @@ impl VM {
                     if !is_eq {
                         jump!(jump_if_false);
                     }
+                    if self.trap != TRAP {
+                        sync_ip!();
+                        return Ok(None);
+                    }
                 }
                 ExecInst::EqK {
                     a,
@@ -1782,6 +1883,10 @@ impl VM {
                     if !is_eq {
                         jump!(jump_if_false);
                     }
+                    if self.trap != TRAP {
+                        sync_ip!();
+                        return Ok(None);
+                    }
                 }
                 ExecInst::EqKGeneric {
                     a,
@@ -1794,6 +1899,10 @@ impl VM {
                     if !is_eq {
                         jump!(jump_if_false);
                     }
+                    if self.trap != TRAP {
+                        sync_ip!();
+                        return Ok(None);
+                    }
                 }
                 ExecInst::NeK {
                     a,
@@ -1805,6 +1914,10 @@ impl VM {
                     let is_eq = self.values_equal_val(&va, &vb, ip)?;
                     if is_eq {
                         jump!(jump_if_false);
+                    }
+                    if self.trap != TRAP {
+                        sync_ip!();
+                        return Ok(None);
                     }
                 }
                 ExecInst::LtIntK {
@@ -2409,6 +2522,11 @@ impl VM {
                                 crate::dap::check_break(self, func_name)?;
                             }
                         }
+                        if self.trap != TRAP {
+                            ip = 0;
+                            sync_ip!();
+                            return Ok(None);
+                        }
                         if let Some(next) = next_closure.take() {
                             if !next.proto.is_verified() {
                                 crate::bytecode::verify_proto(&next.proto)
@@ -2489,6 +2607,11 @@ impl VM {
                                         return Err(err);
                                     }
                                 }
+                            }
+                            if self.trap != TRAP {
+                                ip = 0;
+                                sync_ip!();
+                                return Ok(None);
                             }
                             if let Some(next) = next_closure.take() {
                                 if !next.proto.is_verified() {
@@ -2667,6 +2790,11 @@ impl VM {
                                         return Err(err);
                                     }
                                 }
+                            }
+                            if self.trap != TRAP {
+                                ip = 0;
+                                sync_ip!();
+                                return Ok(None);
                             }
                             if let Some(next) = next_closure.take() {
                                 if !next.proto.is_verified() {
