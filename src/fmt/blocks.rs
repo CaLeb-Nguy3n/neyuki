@@ -135,6 +135,42 @@ impl Ctx<'_> {
         Some(())
     }
 
+    /// Whether any `elseif` condition of an unbraced `if` contains a table
+    /// call (`f { ... }`) at header level that a braced `elseif` would parse
+    /// as the branch body instead of part of the condition.
+    fn elseif_has_header_table_call(&self, opens: &[usize], joints: &[usize]) -> bool {
+        let mut open_idx = 1;
+        for &joint in joints {
+            if self.value(joint) != "elseif" {
+                continue;
+            }
+            let Some(&then_at) = opens.get(open_idx) else {
+                return true;
+            };
+            open_idx += 1;
+            let cond_tokens = self.tokens.get(joint + 1..then_at).unwrap_or(&[]);
+            if !cond_tokens
+                .iter()
+                .any(|t| t.kind == "symbol" && t.value == "{")
+            {
+                continue;
+            }
+            let Some((_, cond_start)) = self.span(joint) else {
+                return true;
+            };
+            let Some((cond_end, _)) = self.span(then_at) else {
+                return true;
+            };
+            let Some(cond_src) = self.source.get(cond_start..cond_end) else {
+                return true;
+            };
+            if !crate::parser::header_expr_consumes_all(cond_src) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn mark_edits(&self, mark: &BlockMark, braces: bool) -> Option<Vec<Edit>> {
         let mut edits = Vec::new();
         match mark {
@@ -191,6 +227,9 @@ impl Ctx<'_> {
                     return Some(edits);
                 }
                 if braces {
+                    if self.elseif_has_header_table_call(opens, joints) {
+                        return None;
+                    }
                     for &open in opens {
                         self.replace(open, "{", &mut edits)?;
                     }

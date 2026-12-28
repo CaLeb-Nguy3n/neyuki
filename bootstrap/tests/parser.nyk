@@ -612,6 +612,32 @@ describe("readline", function()
         expect(history:get_entries()[1]):toBe("print(1)")
         expect(history:get_entries()[2]):toBe("print(2)")
     end)
+
+    it("handles struct literals, table calls, if-expressions and match blocks", function()
+        local engine = ReadLine.new()
+        expect(engine:feed_line("function f() print(Vector { x = 1 })\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("end\n") == ChunkStatus.Complete):toBe(true)
+        engine:take_chunk()
+
+        expect(engine:feed_line("local v = Vector {\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("    x = 1,\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("}\n") == ChunkStatus.Complete):toBe(true)
+        engine:take_chunk()
+
+        expect(engine:feed_line("local x = if true then 1 else 2\n") == ChunkStatus.Complete):toBe(true)
+        engine:take_chunk()
+
+        expect(engine:feed_line("local x = if true then\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("    1\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("else\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("    2\n") == ChunkStatus.Complete):toBe(true)
+        engine:take_chunk()
+
+        expect(engine:feed_line("local y = match x\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("    case 1: if a then 1 else 2\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("    default: 0\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("end\n") == ChunkStatus.Complete):toBe(true)
+    end)
 end)
 
 describe("type expressions", function()
