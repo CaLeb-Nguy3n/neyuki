@@ -1,11 +1,10 @@
-//! Runs the or, range and struct patterns of `tests/fixtures/match_patterns.txt`
+//! Runs the or, range and struct patterns of `tests/fixtures/match_patterns.nyk`
 //! on the VM and checks the exact output. `llvm_parity.rs` runs the same
-//! program natively. The program is a `.txt` file so the `.nyk` scripts of
-//! `tests/`, which the bootstrap test compiles twice, don't include it.
+//! program natively, and `tests/bootstrap.rs` compiles it with both compilers.
 
 use std::process::Command;
 
-const PROGRAM: &str = include_str!("fixtures/match_patterns.txt");
+const PROGRAM: &str = include_str!("fixtures/match_patterns.nyk");
 const OUTPUT: &str = include_str!("fixtures/match_patterns.out");
 
 fn run(name: &str, source: &str) -> (bool, String, String) {
