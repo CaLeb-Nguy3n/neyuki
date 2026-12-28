@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use crate::bytecode::instruction::MULTRET;
 use crate::vm::frame::CallFrame;
-use crate::vm::machine::{CoroutineState, VM};
+use crate::vm::machine::{CoroutineState, SavedCaller, VM};
 use crate::vm::value::{Value, ValueView, VmTable};
 
 pub fn create_coroutine_lib() -> Value {
@@ -87,6 +87,7 @@ pub(crate) fn new_coroutine(vm: &mut VM, func: Value) -> Value {
         vm.prune_co_states();
     }
     handle.borrow_mut().co_state = Some(state_rc);
+    vm.gc.register_table(&handle);
     Value::table(handle)
 }
 
@@ -186,18 +187,30 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
         ]);
     }
 
-    // The caller's open upvalues are parked while its stack is put aside, so
-    // closures that captured its locals keep working from inside the coroutine.
+    // The caller's open upvalues, stack, and frames are saved on `VM` while
+    // the coroutine runs so closures capturing caller locals keep working and
+    // GC root marking always sees every object reachable from callers.
     let caller_open_upvalues = vm.park_upvalues();
     let caller_stack = std::mem::take(&mut vm.stack);
     let caller_frames = std::mem::take(&mut vm.frames);
     let caller_co = vm.current_co;
+    vm.saved_callers.push(SavedCaller {
+        stack: caller_stack,
+        frames: caller_frames,
+        open_upvalues: caller_open_upvalues,
+        co_id: caller_co,
+    });
     // A coroutine that resumes another is "normal" until it gets control back.
     let caller_state = caller_co.and_then(|id| vm.co_state(id));
     if let Some(caller) = &caller_state {
         caller.borrow_mut().status = "normal".to_string();
     }
-    let restore_caller = || {
+    let restore_caller = |vm: &mut VM| {
+        let saved = vm.saved_callers.pop().expect("saved caller");
+        vm.stack = saved.stack;
+        vm.frames = saved.frames;
+        vm.current_co = saved.co_id;
+        vm.unpark_upvalues(saved.open_upvalues);
         if let Some(caller) = &caller_state {
             caller.borrow_mut().status = "running".to_string();
         }
@@ -252,11 +265,7 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
                 co_rc.borrow_mut().status = "dead".to_string();
                 vm.co_states.remove(&co_id);
                 vm.close_upvalues(0);
-                vm.stack = caller_stack;
-                vm.frames = caller_frames;
-                vm.current_co = caller_co;
-                vm.unpark_upvalues(caller_open_upvalues);
-                restore_caller();
+                restore_caller(vm);
                 vm.error_trace = None;
                 return match res {
                     Ok(vals) => {
@@ -275,11 +284,7 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
             }
             _ => {
                 vm.close_upvalues(0);
-                vm.stack = caller_stack;
-                vm.frames = caller_frames;
-                vm.current_co = caller_co;
-                vm.unpark_upvalues(caller_open_upvalues);
-                restore_caller();
+                restore_caller(vm);
                 return Err("coroutine function is not callable".to_string());
             }
         }
@@ -326,11 +331,7 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
             let yielded = std::mem::take(&mut cs.yield_values);
             drop(cs);
 
-            vm.stack = caller_stack;
-            vm.frames = caller_frames;
-            vm.current_co = caller_co;
-            vm.unpark_upvalues(caller_open_upvalues);
-            restore_caller();
+            restore_caller(vm);
 
             let mut out = vec![Value::TRUE];
             out.extend(yielded);
@@ -347,11 +348,7 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
             drop(cs);
             vm.co_states.remove(&co_id);
 
-            vm.stack = caller_stack;
-            vm.frames = caller_frames;
-            vm.current_co = caller_co;
-            vm.unpark_upvalues(caller_open_upvalues);
-            restore_caller();
+            restore_caller(vm);
 
             let mut out = vec![Value::TRUE];
             out.extend(returned);
@@ -364,11 +361,7 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
             drop(cs);
             vm.co_states.remove(&co_id);
 
-            vm.stack = caller_stack;
-            vm.frames = caller_frames;
-            vm.current_co = caller_co;
-            vm.unpark_upvalues(caller_open_upvalues);
-            restore_caller();
+            restore_caller(vm);
             if vm.must_unwind() {
                 return Err(err);
             }
@@ -459,7 +452,9 @@ fn coroutine_wrap(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
         "__call",
         crate::native!("wrapped_coroutine_call", wrapped_coroutine_call),
     );
+    vm.gc.register_table(&mt);
     wrapper_table.borrow_mut().metatable = Some(mt);
+    vm.gc.register_table(&wrapper_table);
 
     Ok(vec![Value::table(wrapper_table)])
 }

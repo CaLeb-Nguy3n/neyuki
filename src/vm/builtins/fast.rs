@@ -49,8 +49,25 @@ fn getmetatable(value: &Value) -> Option<Value> {
 fn setmetatable(gc: &mut GcTracker, table: &Value, meta: &Value) -> Option<Value> {
     let t = table.as_table()?;
     let mt = meta.as_table()?;
-    if t.borrow().metatable.is_some() || mt.borrow().fields.get("__gc").is_some() {
-        return None;
+    let t_tracked = {
+        let tb = t.borrow();
+        if tb.metatable.is_some() {
+            return None;
+        }
+        tb.gc_tracked
+    };
+    let mt_tracked = {
+        let mb = mt.borrow();
+        if mb.fields.get("__gc").is_some() {
+            return None;
+        }
+        mb.gc_tracked
+    };
+    if !t_tracked {
+        gc.register_table(&t.to_rc());
+    }
+    if !mt_tracked && !std::ptr::eq(t.as_ptr(), mt.as_ptr()) {
+        gc.register_table(&mt.to_rc());
     }
     t.borrow_mut().metatable = Some(mt.to_rc());
     gc.unpin_table(t.as_ptr());

@@ -14,22 +14,28 @@ pub fn builtin_setmetatable(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, S
     let Some(t) = tbl_val.as_table() else {
         return Err("setmetatable expects a table as first argument".to_string());
     };
-    if let Some(existing_mt) = &t.borrow().metatable
-        && let Some(metaname) = existing_mt.borrow().fields.get("__metatable")
-        && !metaname.is_nil()
-    {
-        return Err("cannot change a protected metatable".to_string());
-    }
+    let t_tracked = {
+        let tb = t.borrow();
+        if let Some(existing_mt) = &tb.metatable
+            && let Some(metaname) = existing_mt.borrow().fields.get("__metatable")
+            && !metaname.is_nil()
+        {
+            return Err("cannot change a protected metatable".to_string());
+        }
+        tb.gc_tracked
+    };
     let t_rc = t.to_rc();
     // Pin tables carrying a finalizer so refcounting alone can
     // never destroy them before a sweep runs their `__gc`; unpin
     // as soon as the metatable stops providing one.
-    let pinned_now = mt_val.as_table().is_some_and(|mt| {
-        mt.borrow()
-            .fields
-            .get("__gc")
-            .is_some_and(|h| h.is_callable())
-    });
+    let (pinned_now, mt_tracked) = match mt_val.as_table() {
+        Some(mt) => {
+            let mb = mt.borrow();
+            let pinned = mb.fields.get("__gc").is_some_and(|h| h.is_callable());
+            (pinned, mb.gc_tracked)
+        }
+        None => (false, true),
+    };
     match mt_val.view() {
         ValueView::Nil => {
             t_rc.borrow_mut().metatable = None;
@@ -37,6 +43,12 @@ pub fn builtin_setmetatable(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, S
             Ok(vec![tbl_val.clone()])
         }
         ValueView::Table(mt) => {
+            if !t_tracked {
+                vm.gc.register_table(&t_rc);
+            }
+            if !mt_tracked && !std::ptr::eq(t.as_ptr(), mt.as_ptr()) {
+                vm.gc.register_table(&mt.to_rc());
+            }
             t_rc.borrow_mut().metatable = Some(mt.to_rc());
             if pinned_now {
                 vm.gc.pin_table(&t_rc);
@@ -94,7 +106,7 @@ pub fn builtin_rawset(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String>
     if key.is_bigint() {
         return Err("table index too large".to_string());
     }
-    vm.gc.write_barrier(table, &val);
+    vm.gc.write_barrier_kv(table, &key, &val);
     t.borrow_mut().raw_set(key, val)?;
     Ok(vec![table.clone()])
 }

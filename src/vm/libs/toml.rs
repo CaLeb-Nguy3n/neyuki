@@ -35,10 +35,15 @@ pub(crate) const NATIVES: &[NativeDef] = &[
 ];
 
 /// `__toml_decode(text)`: the document as a table.
-fn builtin_decode(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+fn builtin_decode(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let text = str_arg(args, 0, "text")?;
+    if vm.gc.step_due() {
+        vm.gc_auto_step()?;
+    }
     let root = decode(text)?;
-    Ok(vec![table_value(root)])
+    let val = table_value(root);
+    vm.gc.register_value_tree(&val);
+    Ok(vec![val])
 }
 
 /// `__toml_encode(value)`: a table as TOML text.

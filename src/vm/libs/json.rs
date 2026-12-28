@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use num_bigint::BigInt;
 
+use crate::vm::gc::GcTracker;
 use crate::vm::libs::args::table_arg;
 use crate::vm::machine::VM;
 use crate::vm::value::{StrRef, Value, ValueView, VmTable};
@@ -64,20 +65,25 @@ fn null_tostring(_vm: &mut VM, _args: &[Value]) -> Result<Vec<Value>, String> {
 
 /// `json.array(t?)`: marks `t` (or a new table) so it always encodes as an
 /// array, even when empty.
-fn json_array(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
-    let table = match args.first() {
-        None => Rc::new(RefCell::new(VmTable::new())),
-        Some(v) if v.is_nil() => Rc::new(RefCell::new(VmTable::new())),
+fn json_array(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+    let table = if args.first().is_none_or(Value::is_nil) {
+        let t = Rc::new(RefCell::new(VmTable::new()));
+        vm.gc.register_table(&t);
+        t
+    } else if is_null(&args[0]) {
         // `json.null` shares one hidden metatable across every use, so
         // marking it would turn every `null` into an empty array.
-        Some(v) if is_null(v) => {
-            return Err("attempted to mutate a frozen table".to_string());
-        }
-        _ => table_arg(args, 0, "t")?.to_rc(),
+        return Err("attempted to mutate a frozen table".to_string());
+    } else {
+        table_arg(args, 0, "t")?.to_rc()
     };
     let meta = table.borrow().metatable.clone();
     let meta = meta.unwrap_or_else(|| {
         let meta = Rc::new(RefCell::new(VmTable::new()));
+        vm.gc.register_table(&meta);
+        let table_val = Value::table(table.clone());
+        let meta_val = Value::table(meta.clone());
+        vm.gc.write_barrier(&table_val, &meta_val);
         table.borrow_mut().metatable = Some(meta.clone());
         meta
     });
@@ -296,7 +302,7 @@ pub(crate) fn write_string(out: &mut String, s: &str) {
 
 /// `json.decode(text, options?)`. With `keepNull`, `null` becomes
 /// `json.null` instead of nil, so object keys holding it stay present.
-fn json_decode(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+fn json_decode(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let text = match args.first() {
         Some(v) if v.is_string() => v.as_str().unwrap(),
         Some(other) => {
@@ -308,20 +314,25 @@ fn json_decode(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
         Some(opts) => opts.borrow().get_str("keepNull").is_truthy(),
         _ => false,
     };
-    Ok(vec![decode_with(text, keep_null)?])
+    if vm.gc.step_due() {
+        vm.gc_auto_step()?;
+    }
+    let val = decode_with(text, keep_null, Some(&mut vm.gc))?;
+    Ok(vec![val])
 }
 
 /// Parses a whole JSON text.
 pub fn decode_from_str(text: &str) -> Result<Value, String> {
-    decode_with(text, false)
+    decode_with(text, false, None)
 }
 
-fn decode_with(text: &str, keep_null: bool) -> Result<Value, String> {
+fn decode_with(text: &str, keep_null: bool, gc: Option<&mut GcTracker>) -> Result<Value, String> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         pos: 0,
         depth: 0,
         keep_null,
+        gc,
     };
     parser.skip_whitespace();
     let value = parser.value()?;
@@ -332,14 +343,15 @@ fn decode_with(text: &str, keep_null: bool) -> Result<Value, String> {
     Ok(value)
 }
 
-struct Parser<'a> {
+struct Parser<'a, 'g> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
     keep_null: bool,
+    gc: Option<&'g mut GcTracker>,
 }
 
-impl Parser<'_> {
+impl Parser<'_, '_> {
     fn error(&self, message: &str) -> String {
         let before = &self.bytes[..self.pos.min(self.bytes.len())];
         let line = before.iter().filter(|b| **b == b'\n').count() + 1;
@@ -524,6 +536,18 @@ impl Parser<'_> {
         }
     }
 
+    fn finish_table(&mut self, mut table: VmTable) -> Value {
+        if let Some(gc) = self.gc.as_deref_mut() {
+            table.gc_tracked = true;
+            let size = GcTracker::table_size(&table);
+            let rc = Rc::new(RefCell::new(table));
+            gc.register_table_sized(&rc, size);
+            Value::table(rc)
+        } else {
+            Value::table(Rc::new(RefCell::new(table)))
+        }
+    }
+
     fn array(&mut self) -> Result<Value, String> {
         self.pos += 1;
         let mut items = Vec::new();
@@ -551,7 +575,7 @@ impl Parser<'_> {
         }
         let mut table = VmTable::new();
         table.array = items;
-        Ok(Value::table(Rc::new(RefCell::new(table))))
+        Ok(self.finish_table(table))
     }
 
     fn object(&mut self) -> Result<Value, String> {
@@ -560,7 +584,7 @@ impl Parser<'_> {
         self.skip_whitespace();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(Value::table(Rc::new(RefCell::new(table))));
+            return Ok(self.finish_table(table));
         }
         loop {
             self.skip_whitespace();
@@ -588,6 +612,6 @@ impl Parser<'_> {
                 _ => return Err(self.error("expected ',' or '}'")),
             }
         }
-        Ok(Value::table(Rc::new(RefCell::new(table))))
+        Ok(self.finish_table(table))
     }
 }

@@ -62,17 +62,15 @@ pub(crate) fn entry_count(t: &VmTable) -> usize {
 /// `insert(t, v)` appends; `insert(t, pos, v)` shifts later elements up.
 fn table_insert(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let t = writable(args, "t")?;
-    if let Some(v) = args.last().filter(|_| args.len() >= 2) {
-        vm.gc.write_barrier(&args[0], v);
-    }
-    let mut tbl = t.borrow_mut();
     match args.len() {
         0 | 1 => Err("insert expects a value".to_string()),
         2 => {
-            tbl.array.push(args[1].clone());
+            vm.gc.write_barrier(&args[0], &args[1]);
+            t.borrow_mut().array.push(args[1].clone());
             Ok(Vec::new())
         }
         _ => {
+            let mut tbl = t.borrow_mut();
             let len = tbl.array.len() as i64;
             let pos = int_arg(args, 1, "pos")?;
             if pos < 1 || pos > len + 1 {
@@ -82,6 +80,7 @@ fn table_insert(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
                     len + 1
                 ));
             }
+            vm.gc.write_barrier(&args[0], &args[2]);
             tbl.array.insert((pos - 1) as usize, args[2].clone());
             Ok(Vec::new())
         }
@@ -354,6 +353,11 @@ fn table_sort(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     };
     if t.borrow().frozen {
         return Err("attempted to mutate a frozen table".to_string());
+    }
+    if vm.gc.is_marking() {
+        for item in &items {
+            vm.gc.write_barrier(&args[0], item);
+        }
     }
     t.borrow_mut().array = items;
     result.map(|_| Vec::new())

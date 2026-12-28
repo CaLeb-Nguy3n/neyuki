@@ -527,13 +527,15 @@ impl VM {
                             sync_ip!();
                         })?;
                     }
-                    let table = if array_cap == 0 && fields_cap == 0 {
+                    let mut table = if array_cap == 0 && fields_cap == 0 {
                         VmTable::new()
                     } else {
                         VmTable::with_capacity(array_cap as usize, fields_cap as usize)
                     };
+                    table.gc_tracked = true;
                     let rc = Rc::new(RefCell::new(table));
-                    let size = 64 + (array_cap as usize) * std::mem::size_of::<Value>();
+                    let slots = array_cap as usize + fields_cap as usize;
+                    let size = 64 + slots * std::mem::size_of::<Value>();
                     self.gc.register_table_sized(&rc, size);
                     set!(dst, Value::table(rc));
                 }
@@ -697,7 +699,7 @@ impl VM {
                     let tbl_val = &reg!(table);
                     let k = &reg!(key);
                     let v = &reg!(val);
-                    self.gc.write_barrier(tbl_val, v);
+                    self.gc.write_barrier_kv(tbl_val, k, v);
                     if let Some(t) = tbl_val.as_table()
                         && !v.is_nil()
                     {
@@ -2970,6 +2972,9 @@ impl VM {
             let (head, tail) = self.stack.split_at_mut(iter_idx + 1);
             if let Some(t) = head[iter_idx].as_table() {
                 let (state_slice, rest) = tail.split_at_mut(2);
+                if state_slice[1].is_nil() {
+                    state_slice[0] = Value::NIL;
+                }
                 Self::table_for_step_into(&t, &mut state_slice[0], &mut rest[..retc_usize]);
                 return Ok(());
             }
@@ -3003,7 +3008,7 @@ impl VM {
         Value::table(Rc::new(RefCell::new(it)))
     }
 
-    fn table_iterator_step(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+    fn table_iterator_step(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
         let Some(it) = args.first().and_then(|v| v.as_table()) else {
             return Ok(vec![Value::NIL]);
         };
@@ -3016,14 +3021,39 @@ impl VM {
         if let Some(t) = tbl.as_table() {
             Self::table_for_step_into(&t, &mut state, &mut vars);
         }
+        vm.gc.write_barrier(&args[0], &state);
         it.borrow_mut().set_str("s", state);
         Ok(vars)
     }
 
+    #[inline]
+    fn is_table_for_snapshot(state_slot: &Value, iter_table: &RefCell<VmTable>) -> bool {
+        let Some(candidate) = state_slot.as_table() else {
+            return false;
+        };
+        if std::ptr::eq(candidate.as_ptr(), std::ptr::from_ref(iter_table)) {
+            return false;
+        }
+        let Ok(tbl) = candidate.try_borrow() else {
+            return false;
+        };
+        if tbl.frozen {
+            return false;
+        }
+        let Some(first) = tbl.array.first() else {
+            return false;
+        };
+        let ValueView::Native(def) = first.view() else {
+            return false;
+        };
+        std::ptr::eq(def, TABLE_FOR_SNAPSHOT)
+    }
+
     /// One step of `for k, v in t`, writing results straight into `vars` with
     /// zero intermediate allocations. `state_slot` holds the progress: nil
-    /// before the first step, an integer while walking the array part, then a
-    /// snapshot of the remaining keys (stored reversed, popped from the end).
+    /// before the first step, an integer while walking the array part, then an
+    /// internal snapshot of the remaining keys (tagged at index 0 with
+    /// `TABLE_FOR_SNAPSHOT`, remaining keys reversed and popped from the end).
     /// Entries removed during the loop are skipped; keys added after the
     /// snapshot are not visited.
     fn table_for_step_into(t: &RefCell<VmTable>, state_slot: &mut Value, vars: &mut [Value]) {
@@ -3040,11 +3070,19 @@ impl VM {
             }
         }
 
+        let existing_snapshot = if Self::is_table_for_snapshot(state_slot, t) {
+            state_slot.as_table().map(|s| s.to_rc())
+        } else {
+            None
+        };
         let tbl = t.borrow();
-        let mut next_index = match state_slot.view() {
-            ValueView::Int(i) => i as usize,
-            ValueView::Table(_) => usize::MAX,
-            _ => 0,
+        let mut next_index = if existing_snapshot.is_some() {
+            usize::MAX
+        } else {
+            match state_slot.view() {
+                ValueView::Int(i) if i >= 0 => i as usize,
+                _ => 0,
+            }
         };
         while next_index < tbl.array.len() {
             let v = &tbl.array[next_index];
@@ -3058,8 +3096,8 @@ impl VM {
                 return;
             }
         }
-        let snapshot = if let Some(snapshot) = state_slot.as_table() {
-            snapshot.to_rc()
+        let snapshot = if let Some(snapshot) = existing_snapshot {
+            snapshot
         } else {
             if tbl.fields.is_empty() && tbl.general.is_none() {
                 drop(tbl);
@@ -3070,14 +3108,16 @@ impl VM {
             }
             let mut keys = crate::vm::table::sorted_keys(&tbl);
             keys.reverse();
-            let mut snapshot = VmTable::new();
-            snapshot.array = keys;
+            let mut snapshot = VmTable::with_capacity(keys.len() + 1, 0);
+            snapshot.array.push(Value::native(TABLE_FOR_SNAPSHOT));
+            snapshot.array.extend(keys);
             let rc = Rc::new(RefCell::new(snapshot));
             *state_slot = Value::table(rc.clone());
             rc
         };
         let mut snapshot = snapshot.borrow_mut();
-        while let Some(key) = snapshot.array.pop() {
+        while snapshot.array.len() > 1 {
+            let key = snapshot.array.pop().expect("snapshot has key");
             let value = tbl.raw_get(&key);
             if !value.is_nil() {
                 drop(snapshot);
@@ -3093,3 +3133,14 @@ impl VM {
         }
     }
 }
+
+fn table_for_snapshot_marker(_vm: &mut VM, _args: &[Value]) -> Result<Vec<Value>, String> {
+    Ok(Vec::new())
+}
+
+/// Private sentinel stored at `snapshot.array[0]` so internal generic-`for`
+/// hash-key snapshots can never collide with user-supplied state tables.
+static TABLE_FOR_SNAPSHOT: &crate::vm::value::NativeDef = &crate::vm::value::NativeDef {
+    name: "__table_for_snapshot",
+    func: table_for_snapshot_marker,
+};
