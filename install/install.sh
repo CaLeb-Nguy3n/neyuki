@@ -7,7 +7,7 @@
 # to PATH in your shell's startup file. Arguments, after `sh -s --` when
 # piped:
 #
-#   --version <tag>   install that release (v0.12.0) instead of the latest
+#   --version <tag>   install that release (v0.16.0) instead of the latest
 #   --no-modify-path  leave the shell startup files alone
 #   --skip-checksum   skip SHA256SUMS verification (legacy releases only)
 #

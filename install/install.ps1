@@ -4,7 +4,7 @@
 #
 # The executable goes to %USERPROFILE%\.neyuki\bin (or $env:NEYUKI_HOME\bin),
 # which is added to your user PATH. Set $env:NEYUKI_VERSION to install a
-# release (v0.12.0) instead of the latest, $env:NEYUKI_NO_MODIFY_PATH=1 to
+# release (v0.16.0) instead of the latest, $env:NEYUKI_NO_MODIFY_PATH=1 to
 # leave PATH alone, and $env:NEYUKI_SKIP_CHECKSUM=1 to skip SHA256SUMS
 # verification for legacy releases only.
 
