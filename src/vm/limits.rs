@@ -84,7 +84,7 @@ impl ExecutionLimits {
     }
 
     pub fn with_timeout(mut self, duration: Duration) -> Self {
-        self.deadline = Some(Instant::now() + duration);
+        self.deadline = Instant::now().checked_add(duration);
         self
     }
 
@@ -128,7 +128,7 @@ impl ExecutionLimits {
 
     /// True once a limit has fired or the interrupt flag has been raised.
     /// `pcall`/`try`/`xpcall` check this so limit errors cannot be caught.
-    #[inline]
+    #[inline(always)]
     pub fn is_tripped(&self) -> bool {
         self.tripped.is_some() || self.interrupt_flag.load(Ordering::Relaxed)
     }

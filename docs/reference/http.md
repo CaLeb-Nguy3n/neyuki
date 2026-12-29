@@ -18,6 +18,8 @@ end
 
 Performs one request. `options` may hold `method` (default `"GET"`), `headers` (a `{ name = value }` table), `body`, `timeout` (seconds for the whole exchange; unlimited by default), `follow` (whether to follow redirects; default `true`) and `maxBody` (the largest response body accepted, default 64 MiB).
 
+When `follow` is true, up to 10 redirects (`301`, `302`, `303`, `307`, `308`) are followed and every hop is checked against `--allow-net` before connecting. On cross-origin redirects (a different scheme, host or port), `Authorization`, `Proxy-Authorization` and `Cookie` headers are stripped; they are kept on same-origin redirects. A `303` redirect changes any method other than `GET` or `HEAD` to `GET`, and `301` or `302` changes `POST` to `GET`, dropping the request body along with `Content-Length` and `Content-Type`.
+
 Only transport failures (DNS, connection, TLS, timeout) raise errors. Every status code comes back as a `Response` with `status`, `ok` (true for 2xx), `headers` (names lower-cased), `body`, `url` (after redirects), `header(name)` (a case-insensitive lookup), `headerValues(name)` (all values for repeated headers such as `set-cookie`) and `bytes()` (the raw binary response body as a `buffer`).
 
 ## http.get(url: string, options: table?): Response

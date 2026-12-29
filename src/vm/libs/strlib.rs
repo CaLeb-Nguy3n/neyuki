@@ -1383,19 +1383,22 @@ impl PackState {
     }
 }
 
-fn read_size(fmt: &[u8], i: &mut usize, default: usize) -> usize {
+fn read_size_opt(fmt: &[u8], i: &mut usize) -> Result<Option<usize>, String> {
     let mut size = 0usize;
     let mut digits = 0;
     while *i < fmt.len() && fmt[*i].is_ascii_digit() {
-        size = size * 10 + (fmt[*i] - b'0') as usize;
+        size = size
+            .checked_mul(10)
+            .and_then(|s| s.checked_add((fmt[*i] - b'0') as usize))
+            .ok_or_else(|| "format size is too large".to_string())?;
         digits += 1;
         *i += 1;
     }
-    if digits == 0 { default } else { size }
+    Ok(if digits == 0 { None } else { Some(size) })
 }
 
 fn int_size(fmt: &[u8], i: &mut usize, default: usize) -> Result<usize, String> {
-    let size = read_size(fmt, i, default);
+    let size = read_size_opt(fmt, i)?.unwrap_or(default);
     if !(1..=MAX_INT_SIZE).contains(&size) {
         return Err(format!(
             "integral size ({}) out of limits [1,{}]",
@@ -1403,6 +1406,18 @@ fn int_size(fmt: &[u8], i: &mut usize, default: usize) -> Result<usize, String> 
         ));
     }
     Ok(size)
+}
+
+fn ensure_pack_capacity(out: &mut Vec<u8>, extra: usize) -> Result<(), String> {
+    let next = out
+        .len()
+        .checked_add(extra)
+        .ok_or_else(|| "packed result is too large".to_string())?;
+    if next > MAX_PACK_OUTPUT {
+        return Err("packed result is too large".to_string());
+    }
+    out.try_reserve(extra)
+        .map_err(|_| "packed result is too large".to_string())
 }
 
 /// Read one option, returning its kind and size (0 for variable-size options).
@@ -1429,10 +1444,8 @@ fn read_option(
         b'I' => (PackKind::Uint, int_size(fmt, i, NATIVE_INT_SIZE)?),
         b's' => (PackKind::String, int_size(fmt, i, 8)?),
         b'c' => {
-            let size = read_size(fmt, i, usize::MAX);
-            if size == usize::MAX {
-                return Err("missing size for format option 'c'".to_string());
-            }
+            let size = read_size_opt(fmt, i)?
+                .ok_or_else(|| "missing size for format option 'c'".to_string())?;
             (PackKind::Char, size)
         }
         b'z' => (PackKind::Zstr, 0),
@@ -1570,6 +1583,7 @@ pub(crate) fn builtin_pack(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, S
     let mut arg_index = 1usize;
     while i < fmt.len() {
         let (kind, size, padding) = read_option_aligned(&mut state, fmt, &mut i, out.len())?;
+        ensure_pack_capacity(&mut out, padding)?;
         out.extend(std::iter::repeat_n(0u8, padding));
         let next = |index: &mut usize| -> Result<Value, String> {
             let value = args
@@ -1582,6 +1596,7 @@ pub(crate) fn builtin_pack(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, S
         match kind {
             PackKind::Int | PackKind::Uint => {
                 let value = format_integer_arg(next(&mut arg_index)?)?;
+                ensure_pack_capacity(&mut out, size)?;
                 pack_int(&mut out, &value, size, state.little, kind == PackKind::Int)?;
             }
             PackKind::Float => {
@@ -1591,6 +1606,7 @@ pub(crate) fn builtin_pack(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, S
                 } else {
                     value.to_be_bytes()
                 };
+                ensure_pack_capacity(&mut out, bytes.len())?;
                 out.extend(bytes);
             }
             PackKind::Double => {
@@ -1600,6 +1616,7 @@ pub(crate) fn builtin_pack(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, S
                 } else {
                     value.to_be_bytes()
                 };
+                ensure_pack_capacity(&mut out, bytes.len())?;
                 out.extend(bytes);
             }
             PackKind::Char => {
@@ -1610,9 +1627,7 @@ pub(crate) fn builtin_pack(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, S
                 }
                 // `c` takes any size, so cap what the zero padding can
                 // allocate (the same limit as `string.rep`).
-                if out.len().saturating_add(size) > MAX_PACK_OUTPUT {
-                    return Err("packed result is too large".to_string());
-                }
+                ensure_pack_capacity(&mut out, size)?;
                 out.extend(value.as_bytes());
                 out.extend(std::iter::repeat_n(0u8, size - value.len()));
             }
@@ -1622,6 +1637,10 @@ pub(crate) fn builtin_pack(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, S
                 if size < 8 && value.len() >= 1usize << (size * 8) {
                     return Err("string length does not fit in given size".to_string());
                 }
+                let extra = size
+                    .checked_add(value.len())
+                    .ok_or_else(|| "packed result is too large".to_string())?;
+                ensure_pack_capacity(&mut out, extra)?;
                 pack_int(
                     &mut out,
                     &BigInt::from(value.len()),
@@ -1637,10 +1656,18 @@ pub(crate) fn builtin_pack(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, S
                 if value.as_bytes().contains(&0) {
                     return Err("string contains zeros".to_string());
                 }
+                let extra = value
+                    .len()
+                    .checked_add(1)
+                    .ok_or_else(|| "packed result is too large".to_string())?;
+                ensure_pack_capacity(&mut out, extra)?;
                 out.extend(value.as_bytes());
                 out.push(0);
             }
-            PackKind::Padding => out.push(0),
+            PackKind::Padding => {
+                ensure_pack_capacity(&mut out, 1)?;
+                out.push(0);
+            }
             PackKind::PaddAlign | PackKind::NoOp => {}
         }
     }
@@ -1658,9 +1685,13 @@ pub(crate) fn builtin_packsize(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value
         if matches!(kind, PackKind::String | PackKind::Zstr) {
             return Err("variable-length format".to_string());
         }
-        total += padding + size;
+        total = total
+            .checked_add(padding)
+            .and_then(|t| t.checked_add(size))
+            .ok_or_else(|| "format result too large".to_string())?;
     }
-    Ok(vec![integer(total as i64)])
+    let total = i64::try_from(total).map_err(|_| "format result too large".to_string())?;
+    Ok(vec![integer(total)])
 }
 
 pub(crate) fn builtin_unpack(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
@@ -1676,7 +1707,10 @@ pub(crate) fn builtin_unpack(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>,
     let mut i = 0usize;
     while i < fmt.len() {
         let (kind, size, padding) = read_option_aligned(&mut state, fmt, &mut i, pos)?;
-        if padding + size > data.len() - pos {
+        let needed = padding
+            .checked_add(size)
+            .ok_or_else(|| "data string too short".to_string())?;
+        if needed > data.len() - pos {
             return Err("data string too short".to_string());
         }
         pos += padding;
