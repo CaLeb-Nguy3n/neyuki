@@ -40,8 +40,11 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 /// interactive loop must never die on input.
 pub fn eval_chunk(vm: &mut VM, source: &str) -> Result<Option<String>, String> {
     let run = || -> Result<Option<String>, String> {
-        let proto =
-            crate::compiler::compile_program(source, "repl", crate::compiler::Options::UNCHECKED)?;
+        let opts = crate::compiler::Options::UNCHECKED;
+        let proto = match crate::compiler::compile_repl_expr(source, "repl", opts) {
+            Some(res) => res?,
+            None => crate::compiler::compile_program(source, "repl", opts)?,
+        };
         let val = vm.execute(proto)?;
         crate::vm::libs::task::run_due(vm);
         Ok(if val.is_nil() {
@@ -125,7 +128,12 @@ pub fn run_repl() -> Result<(), String> {
             status,
             crate::parser::readline::ChunkStatus::Incomplete { .. }
         ) {
-            continue;
+            let buf = rl.current_buffer();
+            let single_line_expr =
+                buf.trim().lines().count() == 1 && crate::compiler::is_complete_repl_expr(buf);
+            if !single_line_expr {
+                continue;
+            }
         }
         let chunk = rl.take_chunk();
         if chunk.trim().is_empty() {
@@ -283,5 +291,60 @@ mod tests {
             Some("3")
         );
         assert_eq!(eval_chunk(&mut vm, "local q = 1").expect("stmt"), None);
+    }
+
+    #[test]
+    fn eval_chunk_bare_expressions_and_statements() {
+        let mut vm = VM::new();
+        assert_eq!(
+            eval_chunk(&mut vm, "1 + 2").expect("add").as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            eval_chunk(&mut vm, "\"hi\"").expect("str").as_deref(),
+            Some("hi")
+        );
+        assert_eq!(
+            eval_chunk(&mut vm, "if true then 42 else 0")
+                .expect("if expr")
+                .as_deref(),
+            Some("42")
+        );
+        assert_eq!(
+            eval_chunk(
+                &mut vm,
+                "match 2 { case 1: \"one\", case 2: \"two\", default: \"other\" }"
+            )
+            .expect("match expr")
+            .as_deref(),
+            Some("two")
+        );
+        assert_eq!(
+            eval_chunk(&mut vm, "false").expect("bool").as_deref(),
+            Some("false")
+        );
+        assert_eq!(eval_chunk(&mut vm, "nil").expect("nil"), None);
+        assert_eq!(eval_chunk(&mut vm, "local a = 5").expect("local"), None);
+        assert_eq!(eval_chunk(&mut vm, "a = 5").expect("assign"), None);
+        assert_eq!(
+            eval_chunk(&mut vm, "a + 1").expect("use global").as_deref(),
+            Some("6")
+        );
+        assert_eq!(
+            eval_chunk(&mut vm, "a = 10\na = a + 5").expect("multi stmt"),
+            None
+        );
+        assert_eq!(
+            eval_chunk(&mut vm, "a")
+                .expect("after multi stmt")
+                .as_deref(),
+            Some("15")
+        );
+        assert_eq!(
+            eval_chunk(&mut vm, "-- comment\n1 + 2")
+                .expect("leading comment")
+                .as_deref(),
+            Some("3")
+        );
     }
 }

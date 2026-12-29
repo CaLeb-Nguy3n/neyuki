@@ -29,6 +29,22 @@ pub struct ParserSnapshot {
     pub pos: usize,
     pub depth: usize,
     marks: usize,
+    brace_block_opens: usize,
+    match_braces: usize,
+    unbraced_match_lines: usize,
+    braced_fn_lines: usize,
+}
+
+/// Parser-derived block facts for `neyuki fmt` so struct literals and table
+/// calls (`Vector { x = 1 }`, `f { x = 1 }`) are never mistaken for brace
+/// blocks.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FmtHints {
+    pub block_brace_lines: std::collections::HashSet<usize>,
+    pub opens_brace_block_lines: std::collections::HashSet<usize>,
+    pub opens_match_brace_lines: std::collections::HashSet<usize>,
+    pub opens_match_end_lines: std::collections::HashSet<usize>,
+    pub braced_fn_lines: std::collections::HashSet<usize>,
 }
 
 /// Where a block's delimiters sit in the token stream, recorded as the
@@ -90,6 +106,10 @@ pub struct Parser {
     /// can tell it from one nested in a block.
     pub(crate) top_level_stmt: bool,
     pub(crate) block_marks: Vec<BlockMark>,
+    pub(crate) brace_block_opens: Vec<usize>,
+    pub(crate) match_braces: Vec<usize>,
+    pub(crate) unbraced_match_lines: Vec<usize>,
+    pub(crate) braced_fn_lines: Vec<usize>,
     /// Statements a declaration expanded into after the one `parse_statement`
     /// returned (`local { a, b } = t` is a hidden local plus one local per
     /// name). The block loops take them right after that statement.
@@ -110,6 +130,50 @@ pub fn block_marks(source: &str) -> Result<(Vec<Token>, Vec<BlockMark>), String>
     let mut parser = Parser::new(source);
     parser.parse_program()?;
     Ok((parser.tokens, parser.block_marks))
+}
+
+/// Parses `source` and returns line-level block hints for `neyuki fmt`.
+pub(crate) fn fmt_hints(source: &str) -> Result<FmtHints, String> {
+    let mut parser = Parser::new(source);
+    parser.parse_program()?;
+    let tokens = &parser.tokens;
+    let is_last_on_line = |idx: usize| -> bool {
+        let Some(tok) = tokens.get(idx) else {
+            return false;
+        };
+        tokens
+            .get(idx + 1)
+            .is_none_or(|next| next.line != tok.line || next.kind == "eof")
+    };
+    let mut hints = FmtHints::default();
+    for idx in parser.brace_block_opens {
+        if let Some(tok) = tokens.get(idx) {
+            hints.block_brace_lines.insert(tok.line);
+            if is_last_on_line(idx) {
+                hints.opens_brace_block_lines.insert(tok.line);
+            }
+        }
+    }
+    for idx in parser.match_braces {
+        if let Some(tok) = tokens.get(idx)
+            && is_last_on_line(idx)
+        {
+            hints.opens_match_brace_lines.insert(tok.line);
+        }
+    }
+    hints
+        .opens_match_end_lines
+        .extend(parser.unbraced_match_lines);
+    hints.braced_fn_lines.extend(parser.braced_fn_lines);
+    Ok(hints)
+}
+
+/// Whether `source` parses completely as a block-header expression (where
+/// top-level `f { ... }` table calls are disallowed because `{` starts a
+/// block body).
+pub(crate) fn header_expr_consumes_all(source: &str) -> bool {
+    let mut parser = Parser::new(source);
+    parser.lex_error.is_none() && expr::parse_header_expr(&mut parser).is_ok() && parser.is_eof()
 }
 
 impl Parser {
@@ -133,6 +197,10 @@ impl Parser {
             case_colon_pos: None,
             top_level_stmt: false,
             block_marks: Vec::new(),
+            brace_block_opens: Vec::new(),
+            match_braces: Vec::new(),
+            unbraced_match_lines: Vec::new(),
+            braced_fn_lines: Vec::new(),
             pending: Vec::new(),
             prologue: Vec::new(),
             no_table_call: false,
@@ -160,6 +228,10 @@ impl Parser {
                 case_colon_pos: None,
                 top_level_stmt: false,
                 block_marks: Vec::new(),
+                brace_block_opens: Vec::new(),
+                match_braces: Vec::new(),
+                unbraced_match_lines: Vec::new(),
+                braced_fn_lines: Vec::new(),
                 pending: Vec::new(),
                 prologue: Vec::new(),
                 no_table_call: false,
@@ -196,6 +268,10 @@ impl Parser {
             pos: self.pos,
             depth: self.depth,
             marks: self.block_marks.len(),
+            brace_block_opens: self.brace_block_opens.len(),
+            match_braces: self.match_braces.len(),
+            unbraced_match_lines: self.unbraced_match_lines.len(),
+            braced_fn_lines: self.braced_fn_lines.len(),
         }
     }
 
@@ -203,6 +279,11 @@ impl Parser {
         self.pos = snapshot.pos;
         self.depth = snapshot.depth;
         self.block_marks.truncate(snapshot.marks);
+        self.brace_block_opens.truncate(snapshot.brace_block_opens);
+        self.match_braces.truncate(snapshot.match_braces);
+        self.unbraced_match_lines
+            .truncate(snapshot.unbraced_match_lines);
+        self.braced_fn_lines.truncate(snapshot.braced_fn_lines);
     }
 
     pub fn commit(&mut self, _snapshot: ParserSnapshot) {}

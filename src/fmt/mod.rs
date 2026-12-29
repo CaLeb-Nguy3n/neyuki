@@ -30,10 +30,12 @@ enum BlockKind {
         braced: bool,
     },
     Normal,
-    /// An `if a then b` expression whose `else` is on a later line. `open`
-    /// counts the `if`s still waiting for their `else`.
+    /// An `if` expression whose `else` (or else-branch value) is on a later
+    /// line. `open` counts `if`s still waiting for an `else` expression;
+    /// `awaiting_else` is true right after a bare `else` line.
     ExprIf {
         open: usize,
+        awaiting_else: bool,
     },
     PendingIf,
     PendingLoop,
@@ -49,7 +51,17 @@ enum BlockKind {
     },
     Brace {
         adds_indent: bool,
+        is_block: bool,
     },
+}
+
+#[derive(Clone, Copy)]
+struct LineFlags {
+    has_block_brace: bool,
+    opens_brace_block: bool,
+    opens_match_brace: bool,
+    opens_match_end: bool,
+    fn_is_braced: bool,
 }
 
 /// Checks whether a line starts with a specific keyword at a word boundary.
@@ -86,95 +98,247 @@ fn has_word_after(s: &str, pos: usize, word: &str) -> bool {
     }
 }
 
-/// Whether `line` starts a `struct Name {` declaration, whose `{` opens the
-/// list of fields and not a block body.
-fn is_struct_header(line: &str) -> bool {
-    let rest = line
-        .strip_prefix("export")
-        .map_or(line, |rest| rest.trim_start());
-    let Some(rest) = rest.strip_prefix("struct") else {
-        return false;
-    };
-    if !rest.starts_with(char::is_whitespace) {
-        return false;
-    }
-    let rest = rest.trim_start();
-    let name_length = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(rest.len());
-    name_length > 0 && rest[name_length..].trim_start().starts_with('{')
-}
-
-/// Byte offsets of the `{`s on a line (stripped of strings and comments)
-/// that open a block body rather than a table.
-fn block_braces(stripped: &str) -> Vec<usize> {
-    let mut found = Vec::new();
-    let mut prev = String::new();
-    let mut word = String::new();
-    for (i, c) in stripped.char_indices() {
-        if c.is_ascii_alphanumeric() || c == '_' {
-            word.push(c);
-            continue;
-        }
-        if !word.is_empty() {
-            prev = std::mem::take(&mut word);
-        }
-        if c.is_whitespace() {
-            continue;
-        }
-        if c == '{' && crate::parser::readline::opens_block(&prev) {
-            found.push(i);
-        }
-        prev = crate::parser::readline::joined_symbol(&prev, c);
-    }
-    found
-}
-
-/// How many `if` and `else` words a line has, where an `else` counts only
-/// when an expression follows it. A line with more `if`s than `else`s starts
-/// an `if` expression that goes on below.
-fn count_if_else(s: &str) -> (usize, usize) {
-    let (mut ifs, mut elses) = (0, 0);
+/// Counts `if` and `else` words on a stripped line (ignoring member names
+/// like `t.if` / `t.else`). An `else` with text after it counts in `elses`; a
+/// trailing bare `else` sets `bare_else`.
+fn count_if_else(s: &str) -> (usize, usize, bool) {
+    let (mut ifs, mut elses, mut bare_else) = (0, 0, false);
     let mut word_start: Option<usize> = None;
-    let mut check = |word: &str, end: usize| match word {
-        "if" => ifs += 1,
-        "else" if !s[end..].trim().is_empty() => elses += 1,
-        _ => {}
+    let mut check = |start: usize, end: usize| {
+        let trimmed_before = s[..start].trim_end();
+        if trimmed_before.ends_with('.')
+            || (trimmed_before.ends_with(':') && s[..start].ends_with(':'))
+        {
+            return;
+        }
+        match &s[start..end] {
+            "if" => {
+                ifs += 1;
+                bare_else = false;
+            }
+            "else" => {
+                if s[end..].trim().is_empty() {
+                    bare_else = true;
+                } else {
+                    elses += 1;
+                    bare_else = false;
+                }
+            }
+            _ => {}
+        }
     };
     for (i, c) in s.char_indices() {
         if c.is_ascii_alphanumeric() || c == '_' {
             word_start.get_or_insert(i);
         } else if let Some(start) = word_start.take() {
-            check(&s[start..i], i);
+            check(start, i);
         }
     }
     if let Some(start) = word_start {
-        check(&s[start..], s.len());
+        check(start, s.len());
     }
-    (ifs, elses)
+    (ifs, elses, bare_else)
 }
 
-/// Whether a `match` expression, as in `local x = match v`, opens a block
-/// closed by `end` on this line: the word follows `=`, `return`, `(` or `,`,
-/// and an expression follows it.
-fn opens_match_expression(stripped: &str) -> bool {
-    let mut search = 0;
-    while let Some(pos) = find_keyword_pos(&stripped[search..], "match") {
-        let at = search + pos;
-        search = at + "match".len();
-        let before = stripped[..at].trim_end();
-        let after = stripped[search..].trim_start();
-        let follows_operator = before.ends_with(['=', '(', ','])
-            || before.ends_with("return")
-            || before.ends_with(" and")
-            || before.ends_with(" or");
-        let has_subject =
-            after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '(' || c == '"');
-        if follows_operator && has_subject && !before.ends_with("==") {
-            return true;
+/// Whether a stripped line ends with an operator that continues an expression
+/// onto the next line (excluding `++`, `--`, and `...`).
+fn ends_with_expr_continuation(s: &str) -> bool {
+    let t = s.trim_end();
+    if t.is_empty() || t.ends_with("++") || t.ends_with("--") {
+        return false;
+    }
+    if t.ends_with([
+        '+', '-', '*', '/', '%', '^', '&', '|', '~', '<', '>', '=', '?', ',',
+    ]) || (t.ends_with("..") && !t.ends_with("..."))
+    {
+        return true;
+    }
+    let last_word = t
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+    let word_start = t.len() - last_word.len();
+    let after_member = t[..word_start].trim_end().ends_with(['.', ':']);
+    !after_member && matches!(last_word, "and" | "or" | "not")
+}
+
+/// Whether the text before an `if` keyword places that `if` in expression
+/// position (`=`, `(`, `[`, `,`, `return`, operator, or a table `{`).
+fn precedes_expr_if(before: &str, has_block_brace: bool) -> bool {
+    let t = before.trim_end();
+    if t.is_empty() {
+        return false;
+    }
+    if t.ends_with('{') {
+        return !has_block_brace;
+    }
+    if t.ends_with([
+        '=', '(', '[', ',', '+', '-', '*', '/', '%', '^', '&', '|', '~', '<', '>', '?', '#',
+    ]) || (t.ends_with("..") && !t.ends_with("..."))
+    {
+        return true;
+    }
+    let last_word = t
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+    let word_start = t.len() - last_word.len();
+    let after_member = t[..word_start].trim_end().ends_with(['.', ':']);
+    !after_member && matches!(last_word, "return" | "and" | "or" | "not")
+}
+
+fn pop_finished_expr_ifs(block_stack: &mut Vec<BlockKind>, indent_level: &mut usize) {
+    while matches!(
+        block_stack.last(),
+        Some(BlockKind::ExprIf {
+            open: 0,
+            awaiting_else: false,
+        })
+    ) {
+        block_stack.pop();
+        *indent_level = indent_level.saturating_sub(1);
+    }
+}
+
+fn apply_closers(
+    closers: &[char],
+    has_block_brace: bool,
+    block_stack: &mut Vec<BlockKind>,
+    indent_level: &mut usize,
+) {
+    for &closer in closers {
+        match (closer, block_stack.last()) {
+            ('}', Some(BlockKind::Brace { adds_indent, .. }))
+            | (')', Some(BlockKind::Paren { adds_indent }))
+            | (']', Some(BlockKind::Bracket { adds_indent })) => {
+                if *adds_indent {
+                    *indent_level = indent_level.saturating_sub(1);
+                }
+                block_stack.pop();
+            }
+            (')', Some(BlockKind::Params)) => {
+                if has_block_brace {
+                    *indent_level = indent_level.saturating_sub(1);
+                }
+                block_stack.pop();
+                if has_block_brace && matches!(block_stack.last(), Some(BlockKind::Normal)) {
+                    block_stack.pop();
+                }
+            }
+            (
+                '}',
+                Some(BlockKind::Match {
+                    has_case,
+                    braced: true,
+                }),
+            ) => {
+                *indent_level = indent_level.saturating_sub(1 + usize::from(*has_case));
+                block_stack.pop();
+            }
+            _ => {}
         }
     }
-    false
+}
+
+fn push_openers(
+    openers: Vec<char>,
+    opens_brace_block: bool,
+    has_block_brace: bool,
+    block_stack: &mut Vec<BlockKind>,
+    indent_level: &mut usize,
+) {
+    // Several delimiters left open on one line (`f(t, {`) indent their
+    // contents once: only the innermost adds a level, and the outer ones
+    // close at the line's own level.
+    let innermost = openers.len().saturating_sub(1);
+    for (i, open) in openers.into_iter().enumerate() {
+        let adds_indent = i == innermost;
+        let is_block = open == '{'
+            && if adds_indent {
+                opens_brace_block
+            } else {
+                has_block_brace
+            };
+        block_stack.push(delimiter_frame(open, adds_indent, is_block));
+        *indent_level += usize::from(adds_indent);
+    }
+}
+
+fn push_expr_if_tail(
+    stripped: &str,
+    openers: &mut Vec<char>,
+    flags: LineFlags,
+    block_stack: &mut Vec<BlockKind>,
+    indent_level: &mut usize,
+) {
+    if flags.opens_match_brace {
+        openers.pop();
+        for open in openers.drain(..) {
+            block_stack.push(delimiter_frame(open, false, false));
+        }
+        block_stack.push(BlockKind::Match {
+            has_case: false,
+            braced: true,
+        });
+        *indent_level += 1;
+        return;
+    }
+    if flags.opens_match_end {
+        for open in openers.drain(..) {
+            block_stack.push(delimiter_frame(open, false, false));
+        }
+        block_stack.push(BlockKind::Match {
+            has_case: false,
+            braced: false,
+        });
+        *indent_level += 1;
+        return;
+    }
+    let fn_opt = find_keyword_pos(stripped, "function");
+    let opens_fn = fn_opt.is_some_and(|pos| {
+        if flags.fn_is_braced {
+            count_unmatched(&stripped[pos + 8..], '{', '}') > 0
+        } else {
+            !has_word_after(stripped, pos + 8, "end")
+        }
+    });
+    if opens_fn {
+        let fn_pos = fn_opt.expect("opens_fn implies a `function` keyword");
+        for open in scan_delimiters(&stripped[..fn_pos]).1 {
+            block_stack.push(delimiter_frame(open, false, false));
+        }
+        let after_fn = scan_delimiters(&stripped[fn_pos + 8..]).1;
+        let params_open = !flags.fn_is_braced && after_fn.first() == Some(&'(');
+        if !flags.fn_is_braced {
+            block_stack.push(BlockKind::Normal);
+            *indent_level += usize::from(!params_open);
+        }
+        let after_last = after_fn.len().saturating_sub(1);
+        for (i, open) in after_fn.into_iter().enumerate() {
+            if params_open && i == 0 {
+                block_stack.push(BlockKind::Params);
+            } else {
+                let is_block = open == '{'
+                    && if i == after_last {
+                        flags.opens_brace_block
+                    } else {
+                        flags.has_block_brace
+                    };
+                block_stack.push(delimiter_frame(open, true, is_block));
+            }
+            *indent_level += 1;
+        }
+        openers.clear();
+        return;
+    }
+    let remaining = std::mem::take(openers);
+    push_openers(
+        remaining,
+        flags.opens_brace_block,
+        flags.has_block_brace,
+        block_stack,
+        indent_level,
+    );
 }
 
 fn count_unmatched(s: &str, open: char, close: char) -> usize {
@@ -216,11 +380,14 @@ fn scan_delimiters(s: &str) -> (Vec<char>, Vec<char>) {
     (closers, openers)
 }
 
-fn delimiter_frame(open: char, adds_indent: bool) -> BlockKind {
+fn delimiter_frame(open: char, adds_indent: bool, is_block: bool) -> BlockKind {
     match open {
         '(' => BlockKind::Paren { adds_indent },
         '[' => BlockKind::Bracket { adds_indent },
-        _ => BlockKind::Brace { adds_indent },
+        _ => BlockKind::Brace {
+            adds_indent,
+            is_block,
+        },
     }
 }
 
@@ -260,8 +427,12 @@ pub fn manifest_block_style(file: &Path) -> Result<BlockStyle, String> {
 
 /// Formats a Neyuki source string.
 pub fn format_source(source: &str) -> Result<String, String> {
-    // 1. Verify syntax before attempting to format
+    // 1. Verify syntax before attempting to format and collect parser-derived
+    // block hints so table calls (`Vector { x = 1 }`, `f { x = 1 }`) are never
+    // mistaken for brace blocks.
     crate::compiler::parse(source)
+        .map_err(|err| format!("cannot format invalid source: {}", err))?;
+    let hints = crate::parser::fmt_hints(source)
         .map_err(|err| format!("cannot format invalid source: {}", err))?;
 
     let newline = if source.contains("\r\n") {
@@ -275,7 +446,8 @@ pub fn format_source(source: &str) -> Result<String, String> {
     let mut block_stack: Vec<BlockKind> = Vec::new();
     let mut indent_level: usize = 0;
 
-    for line in source.lines() {
+    for (line_idx, line) in source.lines().enumerate() {
+        let line_no = line_idx + 1;
         // If inside a multiline raw string or long comment, preserve verbatim
         if let Some(ref closer) = multiline_closer {
             out.push_str(line);
@@ -301,15 +473,14 @@ pub fn format_source(source: &str) -> Result<String, String> {
         let stripped = strip_strings_and_comments(trimmed);
         // Brace blocks (`if x {`) take the place of `then`/`do`/`end`, so the
         // keyword-driven blocks below stand aside for them.
-        let block_braces = if is_struct_header(trimmed) {
-            Vec::new()
-        } else {
-            block_braces(&stripped)
+        let flags = LineFlags {
+            has_block_brace: hints.block_brace_lines.contains(&line_no),
+            opens_brace_block: hints.opens_brace_block_lines.contains(&line_no),
+            opens_match_brace: hints.opens_match_brace_lines.contains(&line_no),
+            opens_match_end: hints.opens_match_end_lines.contains(&line_no),
+            fn_is_braced: hints.braced_fn_lines.contains(&line_no),
         };
-        let has_block_brace = !block_braces.is_empty();
-        let opens_brace_block = block_braces
-            .last()
-            .is_some_and(|&at| at + 1 == stripped.trim_end().len());
+        let has_block_brace = flags.has_block_brace;
 
         let is_case_or_default = (starts_with_keyword(trimmed, "case")
             || starts_with_keyword(trimmed, "default"))
@@ -319,6 +490,15 @@ pub fn format_source(source: &str) -> Result<String, String> {
         // earlier line stay at the expression's indentation.
         let continues_expr_if = matches!(block_stack.last(), Some(BlockKind::ExprIf { .. }))
             && (starts_with_keyword(trimmed, "else") || starts_with_keyword(trimmed, "elseif"));
+        let completes_expr_if_else = !continues_expr_if
+            && !stripped.trim().is_empty()
+            && matches!(
+                block_stack.last(),
+                Some(BlockKind::ExprIf {
+                    awaiting_else: true,
+                    ..
+                })
+            );
 
         let starts_with_closer = starts_with_keyword(trimmed, "end")
             || starts_with_keyword(trimmed, "until")
@@ -336,7 +516,7 @@ pub fn format_source(source: &str) -> Result<String, String> {
             } else {
                 indent_level
             }
-        } else if continues_expr_if {
+        } else if continues_expr_if || completes_expr_if_else {
             indent_level
         } else if starts_with_closer {
             match block_stack.last() {
@@ -351,9 +531,9 @@ pub fn format_source(source: &str) -> Result<String, String> {
                 Some(BlockKind::Paren { adds_indent: false }) if trimmed.starts_with(')') => {
                     indent_level
                 }
-                Some(BlockKind::Brace { adds_indent: false }) if trimmed.starts_with('}') => {
-                    indent_level
-                }
+                Some(BlockKind::Brace {
+                    adds_indent: false, ..
+                }) if trimmed.starts_with('}') => indent_level,
                 Some(BlockKind::Bracket { adds_indent: false }) if trimmed.starts_with(']') => {
                     indent_level
                 }
@@ -388,13 +568,74 @@ pub fn format_source(source: &str) -> Result<String, String> {
                 indent_level += 1;
             }
         } else if continues_expr_if {
-            let (ifs, elses) = count_if_else(&stripped);
-            if let Some(BlockKind::ExprIf { open }) = block_stack.last_mut() {
+            let (closers, mut openers) = scan_delimiters(&stripped);
+            let (ifs, mut elses, mut bare_else) = count_if_else(&stripped);
+            if !bare_else && elses > 0 && ends_with_expr_continuation(&stripped) {
+                elses -= 1;
+                bare_else = true;
+            }
+            if let Some(BlockKind::ExprIf {
+                open,
+                awaiting_else,
+            }) = block_stack.last_mut()
+            {
                 *open = (*open + ifs).saturating_sub(elses);
-                if *open == 0 {
-                    block_stack.pop();
-                    indent_level = indent_level.saturating_sub(1);
+                *awaiting_else = bare_else;
+            }
+            push_expr_if_tail(
+                &stripped,
+                &mut openers,
+                flags,
+                &mut block_stack,
+                &mut indent_level,
+            );
+            pop_finished_expr_ifs(&mut block_stack, &mut indent_level);
+            apply_closers(
+                &closers,
+                has_block_brace,
+                &mut block_stack,
+                &mut indent_level,
+            );
+            if !ends_with_expr_continuation(&stripped) {
+                pop_finished_expr_ifs(&mut block_stack, &mut indent_level);
+            }
+        } else if completes_expr_if_else {
+            let (closers, mut openers) = scan_delimiters(&stripped);
+            let (ifs, mut elses, mut bare_else) = count_if_else(&stripped);
+            if !bare_else && elses > 0 && ends_with_expr_continuation(&stripped) {
+                elses -= 1;
+                bare_else = true;
+            }
+            let continues_plain =
+                ifs == 0 && elses == 0 && !bare_else && ends_with_expr_continuation(&stripped);
+            if let Some(BlockKind::ExprIf {
+                open,
+                awaiting_else,
+            }) = block_stack.last_mut()
+            {
+                if continues_plain {
+                    *awaiting_else = true;
+                } else {
+                    *open = (*open + ifs).saturating_sub(elses + 1);
+                    *awaiting_else = bare_else;
                 }
+            }
+            push_expr_if_tail(
+                &stripped,
+                &mut openers,
+                flags,
+                &mut block_stack,
+                &mut indent_level,
+            );
+            pop_finished_expr_ifs(&mut block_stack, &mut indent_level);
+            apply_closers(
+                &closers,
+                has_block_brace,
+                &mut block_stack,
+                &mut indent_level,
+            );
+            if !ends_with_expr_continuation(&stripped) {
+                pop_finished_expr_ifs(&mut block_stack, &mut indent_level);
             }
         } else {
             // 1. Check if this line satisfies any pending headers (then / do)
@@ -444,7 +685,7 @@ pub fn format_source(source: &str) -> Result<String, String> {
                             indent_level = indent_level.saturating_sub(1);
                         }
                         BlockKind::Paren { adds_indent }
-                        | BlockKind::Brace { adds_indent }
+                        | BlockKind::Brace { adds_indent, .. }
                         | BlockKind::Bracket { adds_indent } => {
                             if adds_indent {
                                 indent_level = indent_level.saturating_sub(1);
@@ -463,39 +704,29 @@ pub fn format_source(source: &str) -> Result<String, String> {
             // 3. Delimiters closed on this line, in source order, so `})`
             // closes the `{` before the `(` it sits inside.
             let (closers, mut openers) = scan_delimiters(&stripped);
-            for closer in closers {
-                match (closer, block_stack.last()) {
-                    ('}', Some(BlockKind::Brace { adds_indent }))
-                    | (')', Some(BlockKind::Paren { adds_indent }))
-                    | (']', Some(BlockKind::Bracket { adds_indent })) => {
-                        if *adds_indent {
-                            indent_level = indent_level.saturating_sub(1);
-                        }
-                        block_stack.pop();
-                    }
-                    (')', Some(BlockKind::Params)) => {
-                        if has_block_brace {
-                            indent_level = indent_level.saturating_sub(1);
-                        }
-                        block_stack.pop();
-                    }
-                    (
-                        '}',
-                        Some(BlockKind::Match {
-                            has_case,
-                            braced: true,
-                        }),
-                    ) => {
-                        indent_level = indent_level.saturating_sub(1 + usize::from(*has_case));
-                        block_stack.pop();
-                    }
-                    _ => {}
-                }
-            }
+            apply_closers(
+                &closers,
+                has_block_brace,
+                &mut block_stack,
+                &mut indent_level,
+            );
 
             // 4. Check for starting multi-line headers or blocks
-            let is_if_start = starts_with_keyword(trimmed, "if")
-                || (starts_with_keyword(trimmed, "elseif") && !has_word(&stripped, "then"));
+            let in_expr_container = matches!(
+                block_stack.last(),
+                Some(
+                    BlockKind::Paren { .. }
+                        | BlockKind::Bracket { .. }
+                        | BlockKind::Brace {
+                            is_block: false,
+                            ..
+                        }
+                        | BlockKind::ExprIf { .. }
+                )
+            );
+            let is_if_start = !in_expr_container
+                && (starts_with_keyword(trimmed, "if")
+                    || (starts_with_keyword(trimmed, "elseif") && !has_word(&stripped, "then")));
             let is_loop_start = (starts_with_keyword(trimmed, "for")
                 || starts_with_keyword(trimmed, "while"))
                 && !has_word(&stripped, "do")
@@ -516,7 +747,7 @@ pub fn format_source(source: &str) -> Result<String, String> {
             } else {
                 let fn_opt = find_keyword_pos(&stripped, "function");
                 let opens_fn = fn_opt.is_some_and(|pos| {
-                    if has_block_brace {
+                    if flags.fn_is_braced {
                         count_unmatched(&stripped[pos + 8..], '{', '}') > 0
                     } else {
                         !has_word_after(&stripped, pos + 8, "end")
@@ -529,7 +760,7 @@ pub fn format_source(source: &str) -> Result<String, String> {
                     // Push enclosing delimiters before callback (no extra
                     // indent), innermost last.
                     for open in scan_delimiters(before_fn).1 {
-                        block_stack.push(delimiter_frame(open, false));
+                        block_stack.push(delimiter_frame(open, false, false));
                     }
 
                     // Push function block; a brace body is pushed with the
@@ -537,33 +768,51 @@ pub fn format_source(source: &str) -> Result<String, String> {
                     // (`function f(`) indents the parameters one level and
                     // hands that level to the body when it closes.
                     let after_fn = scan_delimiters(&stripped[fn_pos + 8..]).1;
-                    let params_open = !has_block_brace && after_fn.first() == Some(&'(');
-                    if !has_block_brace {
+                    let params_open = !flags.fn_is_braced && after_fn.first() == Some(&'(');
+                    if !flags.fn_is_braced {
                         block_stack.push(BlockKind::Normal);
                         indent_level += usize::from(!params_open);
                     }
 
                     // Delimiters opened after function
+                    let after_last = after_fn.len().saturating_sub(1);
                     for (i, open) in after_fn.into_iter().enumerate() {
                         if params_open && i == 0 {
                             block_stack.push(BlockKind::Params);
                         } else {
-                            block_stack.push(delimiter_frame(open, true));
+                            let is_block = open == '{'
+                                && if i == after_last {
+                                    flags.opens_brace_block
+                                } else {
+                                    has_block_brace
+                                };
+                            block_stack.push(delimiter_frame(open, true, is_block));
                         }
                         indent_level += 1;
                     }
                 } else {
-                    // An `if` that is not a statement is an expression, which
-                    // opens a block only when its `else` is on a later line.
-                    let (ifs, elses) = count_if_else(&stripped);
+                    // An `if` in expression position has no `end`, and opens a
+                    // frame only when its `else` expression is on a later line.
+                    let (ifs, mut elses, mut bare_else) = count_if_else(&stripped);
+                    if !bare_else && elses > 0 && ends_with_expr_continuation(&stripped) {
+                        elses -= 1;
+                        bare_else = true;
+                    }
                     let leading_if = starts_with_keyword(trimmed, "if");
                     let in_case_line = starts_with_keyword(trimmed, "case")
                         || starts_with_keyword(trimmed, "default");
-                    let if_is_expression = !(leading_if || in_case_line) || ifs == elses;
-                    let opens_expr_if = !leading_if
-                        && !in_case_line
-                        && ifs > elses
-                        && has_word(&stripped, "then")
+                    let expr_if_pos = if leading_if && in_expr_container {
+                        Some(0)
+                    } else if !leading_if && !in_case_line {
+                        find_keyword_pos(&stripped, "if")
+                            .filter(|&pos| precedes_expr_if(&stripped[..pos], has_block_brace))
+                    } else {
+                        None
+                    };
+                    let if_is_expression =
+                        expr_if_pos.is_some() || (in_case_line && ifs > 0 && ifs == elses);
+                    let opens_expr_if = expr_if_pos.is_some()
+                        && (ifs > elses || bare_else)
                         && !has_word(&stripped, "end")
                         && !has_block_brace
                         && !is_else_or_elseif;
@@ -578,60 +827,87 @@ pub fn format_source(source: &str) -> Result<String, String> {
                         || (has_word(&stripped, "while")
                             && has_word(&stripped, "do")
                             && !has_word(&stripped, "end"))
-                        || (starts_with_keyword(trimmed, "do") && !has_word(&stripped, "end"))
+                        || (starts_with_keyword(trimmed, "do")
+                            && !has_block_brace
+                            && !has_word(&stripped, "end"))
                         || (starts_with_keyword(trimmed, "repeat")
+                            && !has_block_brace
                             && !has_word(&stripped, "until"))
                         || ((starts_with_keyword(trimmed, "enum")
                             || trimmed.strip_prefix("export ").is_some_and(|rest| {
                                 starts_with_keyword(rest.trim_start(), "enum")
                             }))
+                            && !has_block_brace
                             && !has_word(&stripped, "end"));
 
-                    let is_match_block = starts_with_keyword(trimmed, "match")
-                        && !trimmed["match".len()..].trim_start().starts_with('=')
-                        && !has_word(&stripped, "end");
-
-                    if is_match_block && opens_brace_block {
+                    if flags.opens_match_brace {
+                        openers.pop();
+                        for open in openers.drain(..) {
+                            block_stack.push(delimiter_frame(open, false, false));
+                        }
                         block_stack.push(BlockKind::Match {
                             has_case: false,
                             braced: true,
                         });
                         indent_level += 1;
-                        openers.pop();
-                    } else if is_match_block && !has_block_brace {
+                    } else if flags.opens_match_end {
+                        for open in openers.drain(..) {
+                            block_stack.push(delimiter_frame(open, false, false));
+                        }
                         block_stack.push(BlockKind::Match {
                             has_case: false,
                             braced: false,
                         });
                         indent_level += 1;
-                    } else if opens_normal_block && !has_block_brace {
+                    } else if opens_normal_block {
                         block_stack.push(BlockKind::Normal);
                         indent_level += 1;
-                    } else if opens_expr_if && openers.is_empty() {
-                        block_stack.push(BlockKind::ExprIf { open: ifs - elses });
-                        indent_level += 1;
-                    } else if opens_match_expression(&stripped)
-                        && !has_word(&stripped, "end")
-                        && !has_block_brace
-                        && !starts_with_keyword(trimmed, "match")
-                    {
-                        block_stack.push(BlockKind::Match {
-                            has_case: false,
-                            braced: false,
-                        });
-                        indent_level += 1;
+                    } else if opens_expr_if {
+                        let if_pos = expr_if_pos.expect("opens_expr_if implies expr_if_pos");
+                        let before_if = scan_delimiters(&stripped[..if_pos]).1;
+                        let after_if = scan_delimiters(&stripped[if_pos + 2..]).1;
+                        openers.clear();
+                        let added = ifs.saturating_sub(elses).max(usize::from(bare_else));
+                        if before_if.is_empty()
+                            && let Some(BlockKind::ExprIf {
+                                open,
+                                awaiting_else,
+                            }) = block_stack.last_mut()
+                            && !*awaiting_else
+                        {
+                            *open += added;
+                            *awaiting_else = bare_else;
+                        } else {
+                            for open in before_if {
+                                block_stack.push(delimiter_frame(open, false, false));
+                            }
+                            block_stack.push(BlockKind::ExprIf {
+                                open: added,
+                                awaiting_else: bare_else,
+                            });
+                            indent_level += 1;
+                        }
+                        push_openers(
+                            after_if,
+                            flags.opens_brace_block,
+                            has_block_brace,
+                            &mut block_stack,
+                            &mut indent_level,
+                        );
                     }
 
-                    // Several delimiters left open on one line (`f(t, {`)
-                    // indent their contents once: only the innermost adds a
-                    // level, and the outer ones close at the line's own level.
-                    let innermost = openers.len().saturating_sub(1);
-                    for (i, open) in openers.into_iter().enumerate() {
-                        let adds_indent = i == innermost;
-                        block_stack.push(delimiter_frame(open, adds_indent));
-                        indent_level += usize::from(adds_indent);
-                    }
+                    push_openers(
+                        openers,
+                        flags.opens_brace_block,
+                        has_block_brace,
+                        &mut block_stack,
+                        &mut indent_level,
+                    );
                 }
+            }
+
+            if !ends_with_expr_continuation(&stripped) {
+                pop_finished_expr_ifs(&mut block_stack, &mut indent_level);
             }
         }
     }
@@ -994,17 +1270,11 @@ mod tests {
 
     #[test]
     fn test_format_source_indents_struct_fields_and_table_calls() {
-        let input = "struct Vector {\nx: number,\ny: number = 0,\nlabel: string?,\n}\nexport struct P { a: number }\nfunction Vector:length()\nreturn 1\nend\nlocal v = Vector {\nx = 1,\n}\nlocal w = Vector { x = 1 }\nif w.x == 1 {\nprint(w)\n}\n";
-        let expected = "struct Vector {\n    x: number,\n    y: number = 0,\n    label: string?,\n}\nexport struct P { a: number }\nfunction Vector:length()\n    return 1\nend\nlocal v = Vector {\n    x = 1,\n}\nlocal w = Vector { x = 1 }\nif w.x == 1 {\n    print(w)\n}\n";
+        let input = "struct Vector {\nx: number,\ny: number = 0,\nlabel: string?,\n}\nexport struct P { a: number }\nfunction Vector:length()\nreturn 1\nend\nlocal v = Vector {\nx = 1,\n}\nlocal w = Vector { x = 1 }\nif w.x == 1 {\nprint(w)\n}\nlocal struct = {\na = 1,\n}\nif struct {\nprint(struct)\n}\n";
+        let expected = "struct Vector {\n    x: number,\n    y: number = 0,\n    label: string?,\n}\nexport struct P { a: number }\nfunction Vector:length()\n    return 1\nend\nlocal v = Vector {\n    x = 1,\n}\nlocal w = Vector { x = 1 }\nif w.x == 1 {\n    print(w)\n}\nlocal struct = {\n    a = 1,\n}\nif struct {\n    print(struct)\n}\n";
         let formatted = format_source(input).unwrap();
         assert_eq!(formatted, expected);
         assert_eq!(format_source(&formatted).unwrap(), expected);
-        assert!(is_struct_header("struct Vector {"));
-        assert!(is_struct_header("export struct Vector { x: number }"));
-        assert!(!is_struct_header("struct = {"));
-        assert!(!is_struct_header("struct.x = 1"));
-        assert!(!is_struct_header("exports = 1"));
-        assert!(!is_struct_header("if struct {"));
     }
 
     #[test]
@@ -1485,6 +1755,76 @@ mod tests {
         assert_eq!(
             format_source_styled(&braced, BlockStyle::ThenEnd).unwrap(),
             src
+        );
+    }
+
+    #[test]
+    fn test_format_source_struct_literals_in_blocks_and_conditions() {
+        let src = "function f()\nlocal v = Vector { x = 1 }\nif check(Vector { x = 1 }) then\nprint(v)\nelseif check(Vector { x = 2 }) then\nprint(2)\nend\nend\nlocal after = 1\n";
+        let expected = "function f()\n    local v = Vector { x = 1 }\n    if check(Vector { x = 1 }) then\n        print(v)\n    elseif check(Vector { x = 2 }) then\n        print(2)\n    end\nend\nlocal after = 1\n";
+        let formatted = format_source(src).unwrap();
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), expected);
+
+        let inline_fn = "function f() local v = Vector { x = 1 }\nprint(v)\nend\nlocal after = 2\n";
+        let expected_inline =
+            "function f() local v = Vector { x = 1 }\n    print(v)\nend\nlocal after = 2\n";
+        let formatted_inline = format_source(inline_fn).unwrap();
+        assert_eq!(formatted_inline, expected_inline);
+        assert_eq!(format_source(&formatted_inline).unwrap(), expected_inline);
+    }
+
+    #[test]
+    fn test_format_source_multiline_if_expr_no_indent_leak() {
+        let src = "local y = if a then\n1\nelse\n2\nlocal z = 3\nfunction f(a)\nreturn if a then\nVector {\nx = 1,\n}\nelse\nVector {\nx = 2,\n}\nend\nlocal done = 4\n";
+        let expected = "local y = if a then\n    1\n    else\n    2\nlocal z = 3\nfunction f(a)\n    return if a then\n        Vector {\n            x = 1,\n        }\n        else\n        Vector {\n            x = 2,\n        }\nend\nlocal done = 4\n";
+        let formatted = format_source(src).unwrap();
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_format_source_multiline_match_expr_cases() {
+        let src = "function describe(v)\nlocal s = match v {\ncase 1:\n\"one\"\ndefault:\n\"other\"\n}\nreturn s\nend\n";
+        let expected = "function describe(v)\n    local s = match v {\n        case 1:\n            \"one\"\n        default:\n            \"other\"\n    }\n    return s\nend\n";
+        let formatted = format_source(src).unwrap();
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_block_style_elseif_table_call_preserved_safely() {
+        let src = "function demo()\nif a then\nx()\nelseif f { x = 1 } then\ny()\nend\nend\n";
+        let expected_then_end = "function demo()\n    if a then\n        x()\n    elseif f { x = 1 } then\n        y()\n    end\nend\n";
+        assert_eq!(
+            format_source_styled(src, BlockStyle::ThenEnd).unwrap(),
+            expected_then_end
+        );
+        // The enclosing function still converts to braces while the `if` with a
+        // header-level table call in `elseif` keeps `then-end` so `{ x = 1 }`
+        // is never misparsed as the `elseif` body.
+        let expected_braces = "function demo() {\n    if a then\n        x()\n    elseif f { x = 1 } then\n        y()\n    end\n}\n";
+        let braced = format_source_styled(src, BlockStyle::Braces).unwrap();
+        assert_eq!(braced, expected_braces);
+        assert_eq!(
+            format_source_styled(&braced, BlockStyle::Braces).unwrap(),
+            expected_braces
+        );
+        assert_eq!(
+            format_source_styled(&braced, BlockStyle::ThenEnd).unwrap(),
+            expected_then_end
+        );
+
+        // Inside parentheses, `f { x = 1 }` IS valid in a braced `elseif`.
+        let enclosed = "if a then\n    x()\nelseif check(f { x = 1 }) then\n    y()\nend\n";
+        let enclosed_braced = "if a {\n    x()\n} elseif check(f { x = 1 }) {\n    y()\n}\n";
+        assert_eq!(
+            format_source_styled(enclosed, BlockStyle::Braces).unwrap(),
+            enclosed_braced
+        );
+        assert_eq!(
+            format_source_styled(enclosed_braced, BlockStyle::ThenEnd).unwrap(),
+            enclosed
         );
     }
 }

@@ -103,40 +103,780 @@ local STATEMENT_KEYWORDS = {
     ["do"] = true, ["then"] = true, ["break"] = true, ["continue"] = true,
 }
 
--- Tokens before a `{` that settle whether it opens a block or a table.
+local TYPE_STOP_KEYWORDS = {
+    ["end"] = true, ["do"] = true, ["then"] = true, ["else"] = true,
+    ["elseif"] = true, ["until"] = true, ["return"] = true, ["local"] = true,
+    ["const"] = true, ["global"] = true, ["if"] = true, ["for"] = true,
+    ["while"] = true, ["repeat"] = true,
+}
+
+local DECL_PREV = {
+    ["local"] = true, ["const"] = true, ["global"] = true, ["function"] = true,
+    ["enum"] = true, ["struct"] = true, ["type"] = true, ["for"] = true, ["as"] = true,
+}
+
 local BEFORE_BLOCK = {
     [")"] = true, ["]"] = true, ["}"] = true, ["\""] = true, ["'"] = true,
-    ["`"] = true, ["?"] = true, [">"] = true,
+    ["`"] = true, ["..."] = true,
 }
-local BEFORE_TABLE = {
-    ["return"] = true, ["and"] = true, ["or"] = true, ["not"] = true, ["in"] = true,
-    ["until"] = true, ["then"] = true, ["local"] = true, ["const"] = true, ["global"] = true,
+
+local NOT_BEFORE_BLOCK = {
+    [""] = true, ["if"] = true, ["elseif"] = true, ["while"] = true, ["for"] = true,
+    ["in"] = true, ["match"] = true, ["return"] = true, ["and"] = true, ["or"] = true,
+    ["not"] = true, ["until"] = true, ["then"] = true, ["do"] = true, ["else"] = true,
+    ["local"] = true, ["const"] = true, ["global"] = true,
+}
+
+local EXPR_START_PREV = {
+    ["="] = true, ["=="] = true, ["!="] = true, ["~="] = true, ["<"] = true,
+    [">"] = true, ["<="] = true, [">="] = true, ["+"] = true, ["-"] = true,
+    ["*"] = true, ["/"] = true, ["//"] = true, ["%"] = true, ["^"] = true,
+    ["&"] = true, ["|"] = true, ["~"] = true, [".."] = true, ["??"] = true,
+    ["#"] = true, ["("] = true, ["["] = true, [","] = true, ["return"] = true,
+    ["and"] = true, ["or"] = true, ["not"] = true, ["until"] = true, ["in"] = true,
+}
+
+local MATCH_STOP_WORDS = {
+    ["then"] = true, ["do"] = true, ["end"] = true, ["else"] = true,
+    ["elseif"] = true, ["until"] = true, ["and"] = true, ["or"] = true,
+    ["in"] = true, ["local"] = true, ["const"] = true, ["global"] = true,
+    ["return"] = true, ["if"] = true, ["while"] = true, ["for"] = true,
+    ["repeat"] = true, ["break"] = true, ["continue"] = true,
+}
+
+local GUARD_CONT_CHARS = {
+    [":"] = true, ["."] = true, ["["] = true, ["("] = true, ["+"] = true,
+    ["-"] = true, ["*"] = true, ["/"] = true, ["%"] = true, ["^"] = true,
+    ["&"] = true, ["|"] = true, ["~"] = true, ["<"] = true, [">"] = true,
+    ["="] = true, ["!"] = true, ["?"] = true,
+}
+
+local ENUM_STOP_CHARS = {
+    ["="] = true, [","] = true, ["("] = true, ["."] = true, ["["] = true,
+    [":"] = true, ["+"] = true, ["-"] = true, ["*"] = true, ["/"] = true,
+    ["%"] = true, ["^"] = true, ["&"] = true, ["|"] = true, ["?"] = true,
+}
+
+local BIN_CONT_CHARS = {
+    ["+"] = true, ["*"] = true, ["/"] = true, ["%"] = true, ["^"] = true,
+    ["&"] = true, ["|"] = true, ["<"] = true, [">"] = true,
 }
 
 local function is_word_char(ch: string?): boolean
     return ch != nil and #ch == 1 and ch:match("^[%w_]$") != nil
 end
 
+local function is_ident_start(ch: string?): boolean
+    return ch != nil and #ch == 1 and ch:match("^[%a_]$") != nil
+end
+
 local function is_space(ch: string?): boolean
     return ch != nil and ch:trim() == ""
 end
 
--- The previous token after the symbol `ch`: `ch` itself, or `->` / `??`
--- when it completes one.
+local function skip_spaces_same_line(chars, i: int): int
+    while i <= #chars and (chars[i] == " " or chars[i] == "\t") do
+        i += 1
+    end
+    return i
+end
+
+local function skip_whitespace(chars, i: int): int
+    while i <= #chars and is_space(chars[i]) do
+        i += 1
+    end
+    return i
+end
+
+local function read_word(chars, i: int): (string, int)
+    local out = {}
+    while i <= #chars and is_word_char(chars[i]) do
+        table.insert(out, chars[i])
+        i += 1
+    end
+    return table.concat(out), i
+end
+
+local function next_non_space(chars, i: int): string?
+    return chars[skip_spaces_same_line(chars, i)]
+end
+
+local function looks_like_method_call(chars, i: int): boolean
+    local j = skip_spaces_same_line(chars, i)
+    local name, after = read_word(chars, j)
+    return name != "" and chars[skip_spaces_same_line(chars, after)] == "("
+end
+
+local function is_guard_method_call(chars, i: int): boolean
+    local j = skip_spaces_same_line(chars, i)
+    local name, after = read_word(chars, j)
+    if name == "" or chars[after] != "(" then
+        return false
+    end
+    local depth = 1
+    local k = after + 1
+    while k <= #chars and depth > 0 do
+        if chars[k] == "(" then
+            depth += 1
+        elseif chars[k] == ")" then
+            depth -= 1
+        end
+        k += 1
+    end
+    if depth != 0 then
+        return false
+    end
+    k = skip_spaces_same_line(chars, k)
+    local ch = chars[k]
+    if ch == nil then
+        return false
+    end
+    if GUARD_CONT_CHARS[ch] then
+        return true
+    end
+    local w = read_word(chars, k)
+    return w == "and" or w == "or"
+end
+
+local function looks_like_match_header(chars, i: int): boolean
+    local j = skip_spaces_same_line(chars, i)
+    local ch = chars[j]
+    if ch == nil then
+        return false
+    end
+    if ch == "(" then
+        local depth = 1
+        local k = j + 1
+        while k <= #chars and depth > 0 do
+            if chars[k] == "(" then
+                depth += 1
+            elseif chars[k] == ")" then
+                depth -= 1
+            end
+            k += 1
+        end
+        if depth != 0 then
+            return false
+        end
+        k = skip_whitespace(chars, k)
+        if chars[k] == "{" then
+            return true
+        end
+        local w = read_word(chars, k)
+        return w == "case" or w == "default" or w == "end"
+    end
+    if ch == "\"" or ch == "'" or ch == "`" then
+        return true
+    end
+    if is_word_char(ch) then
+        local w = read_word(chars, j)
+        return not MATCH_STOP_WORDS[w]
+    end
+    return false
+end
+
+local function looks_like_enum_header(chars, i: int): boolean
+    local j = skip_spaces_same_line(chars, i)
+    local ch = chars[j]
+    if not is_ident_start(ch) then
+        return false
+    end
+    local name, after = read_word(chars, j)
+    if STATEMENT_KEYWORDS[name] or name == "end" or name == "else" or name == "elseif" or name == "until" then
+        return false
+    end
+    local nxt = chars[skip_spaces_same_line(chars, after)]
+    return nxt == nil or not ENUM_STOP_CHARS[nxt]
+end
+
 local function joined_symbol(prev: string, ch: string): string
     if prev == "-" and ch == ">" then return "->" end
     if prev == "?" and ch == "?" then return "??" end
+    if prev == "." and ch == "." then return ".." end
+    if prev == ".." and ch == "." then return "..." end
+    if prev == "=" and ch == "=" then return "==" end
+    if prev == "!" and ch == "=" then return "!=" end
+    if prev == "~" and ch == "=" then return "~=" end
+    if prev == "<" and ch == "=" then return "<=" end
+    if prev == ">" and ch == "=" then return ">=" end
+    if prev == "/" and ch == "/" then return "//" end
     return ch
 end
 
--- Whether a `{` right after the token `prev` (a word, or a symbol as
--- `joined_symbol` builds it) opens a block rather than a table. A table
--- never follows the end of an expression or type, while a block body does:
--- `if x {`, `function f(): T? {`, `} else {`, `do {`.
-local function opens_block(prev: string): boolean
+local function can_precede_block_brace(prev: string): boolean
     if BEFORE_BLOCK[prev] then return true end
-    if BEFORE_TABLE[prev] then return false end
+    if NOT_BEFORE_BLOCK[prev] then return false end
     return is_word_char(prev:sub(1, 1))
+end
+
+local function same_depths(a, b): boolean
+    return a != nil and b != nil and a.paren == b.paren and a.bracket == b.bracket and a.brace == b.brace
+end
+
+local function copy_depths(d)
+    return { paren = d.paren, bracket = d.bracket, brace = d.brace }
+end
+
+local function new_scanner()
+    return {
+        depths = { paren = 0, bracket = 0, brace = 0 },
+        blocks = {},
+        headers = {},
+        prev = "",
+        just_closed_if_brace = nil,
+        after_case_colon = false,
+    }
+end
+
+local function pop_completed_expr_ifs(s)
+    while #s.blocks > 0 do
+        local top = s.blocks[#s.blocks]
+        if top.kind == "ExprIf" and top.phase == "ElseExpr" and same_depths(top.depths, s.depths) then
+            table.remove(s.blocks)
+        else
+            break
+        end
+    end
+end
+
+local function note_expr_if_value(s)
+    local top = s.blocks[#s.blocks]
+    if top != nil and top.kind == "ExprIf" and top.phase == "ElseStart" and same_depths(top.depths, s.depths) then
+        top.phase = "ElseExpr"
+    end
+end
+
+local function note_expr_if_continuation(s)
+    local top = s.blocks[#s.blocks]
+    if top != nil and top.kind == "ExprIf" and top.phase == "ElseExpr" and same_depths(top.depths, s.depths) then
+        top.phase = "ElseStart"
+    end
+end
+
+local function on_newline(s)
+    local top = s.headers[#s.headers]
+    if top != nil and top.kind == "Function" and same_depths(top.depths, s.depths)
+        and top.stage == "ReturnType" and top.complete then
+        top.stage = "AfterReturnType"
+    end
+end
+
+local function finish_non_brace_headers(s)
+    local top = s.headers[#s.headers]
+    if top == nil or not same_depths(top.depths, s.depths) then
+        return
+    end
+    if top.kind == "Do" or top.kind == "Repeat" or top.kind == "ElseBrace" then
+        table.remove(s.headers)
+    elseif top.kind == "Function" and (top.stage == "AfterParams" or top.stage == "AfterReturnType") then
+        table.remove(s.headers)
+    end
+end
+
+local function is_expr_position(s): boolean
+    local h = s.headers[#s.headers]
+    if h != nil and h.kind == "ElseBrace" and same_depths(h.depths, s.depths) then
+        return false
+    end
+    if s.after_case_colon then
+        for idx = #s.blocks, 1, -1 do
+            local b = s.blocks[idx]
+            if b.kind == "MatchBrace" or b.kind == "MatchEnd" then
+                return b.is_expr
+            end
+        end
+        return false
+    end
+    local top = s.blocks[#s.blocks]
+    if top != nil and top.kind == "ExprIf" and same_depths(top.depths, s.depths) then
+        if top.phase == "ElseStart" then return true end
+        if top.phase == "Then" and s.prev == "then" then return true end
+        if top.phase == "Cond" and (s.prev == "if" or s.prev == "elseif") then return true end
+    end
+    if EXPR_START_PREV[s.prev] then
+        return true
+    end
+    if s.prev == "{" or s.prev == ";" then
+        return top != nil and top.kind == "TableBrace"
+    end
+    if (s.prev == "if" or s.prev == "elseif" or s.prev == "while") and h != nil and same_depths(h.depths, s.depths) then
+        return h.kind == "If" or h.kind == "ElseIfThen" or h.kind == "ElseIfBrace" or h.kind == "While"
+    end
+    return false
+end
+
+local function in_match_body(s): boolean
+    for idx = #s.blocks, 1, -1 do
+        local b = s.blocks[idx]
+        if b.kind == "ExprIf" and b.phase == "ElseExpr" and same_depths(b.depths, s.depths) then
+            continue
+        elseif b.kind == "MatchBrace" then
+            return s.depths.brace == b.brace_depth + 1
+        elseif b.kind == "MatchEnd" then
+            return true
+        else
+            return false
+        end
+    end
+    return false
+end
+
+local function on_quote(s)
+    s.just_closed_if_brace = nil
+    s.after_case_colon = false
+    finish_non_brace_headers(s)
+    local top = s.headers[#s.headers]
+    if top != nil and top.kind == "Function" and top.stage == "ReturnType" and same_depths(top.depths, s.depths) then
+        table.remove(s.headers)
+    end
+    note_expr_if_value(s)
+end
+
+local function on_open_paren(s)
+    s.just_closed_if_brace = nil
+    s.after_case_colon = false
+    local top = s.headers[#s.headers]
+    if top != nil and top.kind == "Function" and same_depths(top.depths, s.depths) then
+        if top.stage == "BeforeParams" then
+            top.stage = "InParams"
+        elseif not (top.stage == "ReturnType" and not top.complete) then
+            table.remove(s.headers)
+        end
+    else
+        finish_non_brace_headers(s)
+    end
+    note_expr_if_value(s)
+    s.depths.paren += 1
+end
+
+local function on_close_paren(s)
+    pop_completed_expr_ifs(s)
+    s.just_closed_if_brace = nil
+    s.after_case_colon = false
+    s.depths.paren = math.max(s.depths.paren - 1, 0)
+    local top = s.headers[#s.headers]
+    if top != nil and top.kind == "Function" and same_depths(top.depths, s.depths) then
+        if top.stage == "InParams" then
+            top.stage = "AfterParams"
+        elseif top.stage == "ReturnType" then
+            top.complete = true
+        end
+    end
+end
+
+local function on_open_bracket(s)
+    s.just_closed_if_brace = nil
+    s.after_case_colon = false
+    local top = s.headers[#s.headers]
+    if top != nil and top.kind == "Function" and same_depths(top.depths, s.depths) then
+        if not (top.stage == "ReturnType" and not top.complete) then
+            table.remove(s.headers)
+        end
+    else
+        finish_non_brace_headers(s)
+    end
+    note_expr_if_value(s)
+    s.depths.bracket += 1
+end
+
+local function on_close_bracket(s)
+    pop_completed_expr_ifs(s)
+    s.just_closed_if_brace = nil
+    s.after_case_colon = false
+    s.depths.bracket = math.max(s.depths.bracket - 1, 0)
+    local top = s.headers[#s.headers]
+    if top != nil and top.kind == "Function" and top.stage == "ReturnType" and same_depths(top.depths, s.depths) then
+        top.complete = true
+    end
+end
+
+local function on_open_brace(s)
+    s.just_closed_if_brace = nil
+    s.after_case_colon = false
+    local bd = s.depths.brace
+    local h = s.headers[#s.headers]
+
+    if h != nil and same_depths(h.depths, s.depths) then
+        if h.kind == "Function" then
+            if h.stage == "AfterParams" or h.stage == "AfterReturnType"
+                or (h.stage == "ReturnType" and h.complete)
+                or (h.stage == "BeforeParams" and s.prev != "function" and can_precede_block_brace(s.prev)) then
+                table.remove(s.headers)
+                if #s.blocks > 0 and s.blocks[#s.blocks].kind == "End" then
+                    table.remove(s.blocks)
+                end
+                table.insert(s.blocks, { kind = "BraceBlock", brace_depth = bd })
+                s.depths.brace += 1
+                return
+            elseif h.stage == "ReturnType" and not h.complete then
+                table.insert(s.blocks, { kind = "TableBrace", brace_depth = bd })
+                s.depths.brace += 1
+                return
+            end
+        elseif h.kind == "Do" then
+            table.remove(s.headers)
+            if #s.blocks > 0 and s.blocks[#s.blocks].kind == "End" then
+                table.remove(s.blocks)
+            end
+            table.insert(s.blocks, { kind = "BraceBlock", brace_depth = bd })
+            s.depths.brace += 1
+            return
+        elseif h.kind == "Repeat" or h.kind == "ElseBrace" or (h.kind == "Enum" and h.named) then
+            table.remove(s.headers)
+            table.insert(s.blocks, { kind = "BraceBlock", brace_depth = bd })
+            s.depths.brace += 1
+            return
+        elseif (h.kind == "If" or h.kind == "ElseIfBrace") and can_precede_block_brace(s.prev) then
+            table.remove(s.headers)
+            table.insert(s.blocks, { kind = "IfBrace", brace_depth = bd })
+            s.depths.brace += 1
+            return
+        elseif (h.kind == "While" or (h.kind == "For" and h.stage == "Ready"))
+            and can_precede_block_brace(s.prev) then
+            table.remove(s.headers)
+            table.insert(s.blocks, { kind = "BraceBlock", brace_depth = bd })
+            s.depths.brace += 1
+            return
+        elseif h.kind == "Match" and can_precede_block_brace(s.prev) then
+            local is_expr = h.is_expr
+            table.remove(s.headers)
+            table.insert(s.blocks, { kind = "MatchBrace", brace_depth = bd, is_expr = is_expr })
+            s.depths.brace += 1
+            return
+        end
+    end
+
+    note_expr_if_value(s)
+    table.insert(s.blocks, { kind = "TableBrace", brace_depth = bd })
+    s.depths.brace += 1
+end
+
+local function on_close_brace(s)
+    pop_completed_expr_ifs(s)
+    s.just_closed_if_brace = nil
+    s.after_case_colon = false
+    s.depths.brace = math.max(s.depths.brace - 1, 0)
+    local top = s.blocks[#s.blocks]
+    if top != nil and top.brace_depth == s.depths.brace then
+        if top.kind == "IfBrace" then
+            table.remove(s.blocks)
+            s.just_closed_if_brace = copy_depths(s.depths)
+        elseif top.kind == "MatchBrace" or top.kind == "BraceBlock" or top.kind == "TableBrace" then
+            table.remove(s.blocks)
+        end
+    end
+    local h = s.headers[#s.headers]
+    if h != nil and h.kind == "Function" and h.stage == "ReturnType" and same_depths(h.depths, s.depths) then
+        h.complete = true
+    end
+end
+
+local function on_colon(s, chars, next_idx: int)
+    s.just_closed_if_brace = nil
+    local h = s.headers[#s.headers]
+    if h != nil and same_depths(h.depths, s.depths) then
+        if h.kind == "Function" then
+            if h.stage == "AfterParams" then
+                h.stage = "ReturnType"
+                h.complete = false
+                return
+            elseif h.stage == "BeforeParams" then
+                if not looks_like_method_call(chars, next_idx) then
+                    h.stage = "ReturnType"
+                    h.complete = false
+                end
+                return
+            end
+        elseif h.kind == "CaseHead" then
+            if not h.in_guard or not is_guard_method_call(chars, next_idx) then
+                table.remove(s.headers)
+                s.after_case_colon = true
+            end
+        end
+    end
+end
+
+local function on_symbol(s, ch: string)
+    s.just_closed_if_brace = nil
+    s.after_case_colon = false
+    local h = s.headers[#s.headers]
+    if h != nil and h.kind == "Function" and same_depths(h.depths, s.depths) then
+        if h.stage == "BeforeParams" and ch == "." then
+            return
+        elseif h.stage == "ReturnType" then
+            if ch == "|" or ch == "." or ch == "<" or ch == "-" then
+                h.complete = false
+                return
+            elseif ch == "?" then
+                h.complete = true
+                return
+            elseif ch == ">" then
+                h.complete = s.prev != "-"
+                return
+            else
+                table.remove(s.headers)
+            end
+        elseif h.stage == "AfterParams" or h.stage == "AfterReturnType" then
+            table.remove(s.headers)
+        end
+    else
+        finish_non_brace_headers(s)
+    end
+
+    if ch == ";" then
+        pop_completed_expr_ifs(s)
+    elseif ch == "," then
+        pop_completed_expr_ifs(s)
+        local top = s.headers[#s.headers]
+        if top != nil and top.kind == "For" and top.stage == "NumericStart" and same_depths(top.depths, s.depths) then
+            top.stage = "Ready"
+        end
+    elseif ch == "=" then
+        local top = s.headers[#s.headers]
+        if top != nil and top.kind == "For" and top.stage == "Vars" and same_depths(top.depths, s.depths) then
+            top.stage = "NumericStart"
+        end
+        if s.prev == "=" or s.prev == "!" or s.prev == "~" or s.prev == "<" or s.prev == ">" then
+            note_expr_if_continuation(s)
+        end
+    elseif ch == "." then
+        if s.prev == ".." then
+            note_expr_if_value(s)
+        elseif s.prev == "." then
+            note_expr_if_continuation(s)
+        end
+    elseif ch == "?" then
+        if s.prev == "?" then
+            note_expr_if_continuation(s)
+        end
+    elseif BIN_CONT_CHARS[ch] then
+        note_expr_if_continuation(s)
+    elseif ch == "-" then
+        if s.prev != "-" then
+            note_expr_if_continuation(s)
+        end
+    end
+end
+
+-- Resolves pending headers before dispatching a keyword/word. Returns true
+-- when the word was fully consumed by a header transition.
+local function handle_header_word(s, word: string, chars, next_idx: int): boolean
+    local h = s.headers[#s.headers]
+    if h != nil and same_depths(h.depths, s.depths) then
+        if h.kind == "Enum" then
+            if not h.named then
+                h.named = true
+                s.just_closed_if_brace = nil
+                s.after_case_colon = false
+                return true
+            end
+            table.remove(s.headers)
+            table.insert(s.blocks, { kind = "End" })
+        elseif h.kind == "Function" then
+            if h.stage == "BeforeParams" then
+                if not STATEMENT_KEYWORDS[word] and word != "end" and word != "else"
+                    and word != "elseif" and word != "until" then
+                    s.just_closed_if_brace = nil
+                    s.after_case_colon = false
+                    return true
+                end
+                table.remove(s.headers)
+            elseif h.stage == "ReturnType" then
+                if not h.complete and not TYPE_STOP_KEYWORDS[word] then
+                    h.complete = true
+                    s.just_closed_if_brace = nil
+                    s.after_case_colon = false
+                    return true
+                end
+                table.remove(s.headers)
+            elseif h.stage == "AfterParams" or h.stage == "AfterReturnType" then
+                table.remove(s.headers)
+            end
+        elseif h.kind == "Do" or h.kind == "Repeat" then
+            table.remove(s.headers)
+        elseif h.kind == "ElseBrace" then
+            if word == "if" then
+                table.remove(s.headers)
+                table.insert(s.headers, { kind = "If", depths = copy_depths(s.depths) })
+                s.just_closed_if_brace = nil
+                s.after_case_colon = false
+                return true
+            end
+            table.remove(s.headers)
+        elseif h.kind == "CaseHead" and word == "if" and not h.in_guard then
+            h.in_guard = true
+            s.just_closed_if_brace = nil
+            s.after_case_colon = false
+            return true
+        elseif h.kind == "Match" then
+            if word == "case" or (word == "default" and next_non_space(chars, next_idx) == ":") then
+                local is_expr = h.is_expr
+                table.remove(s.headers)
+                table.insert(s.blocks, { kind = "MatchEnd", is_expr = is_expr })
+                table.insert(s.headers, { kind = "CaseHead", depths = copy_depths(s.depths), in_guard = false })
+                s.just_closed_if_brace = nil
+                s.after_case_colon = false
+                return true
+            elseif word == "end" then
+                table.remove(s.headers)
+                s.just_closed_if_brace = nil
+                s.after_case_colon = false
+                return true
+            end
+        elseif h.kind == "For" and word == "in" and h.stage == "Vars" then
+            h.stage = "Ready"
+            s.just_closed_if_brace = nil
+            s.after_case_colon = false
+            return true
+        end
+    end
+
+    if (word == "case" or (word == "default" and next_non_space(chars, next_idx) == ":")) and in_match_body(s) then
+        pop_completed_expr_ifs(s)
+        table.insert(s.headers, { kind = "CaseHead", depths = copy_depths(s.depths), in_guard = false })
+        s.just_closed_if_brace = nil
+        s.after_case_colon = false
+        return true
+    end
+
+    local closed_if = s.just_closed_if_brace
+    s.just_closed_if_brace = nil
+    if word == "else" and same_depths(closed_if, s.depths) then
+        table.insert(s.headers, { kind = "ElseBrace", depths = copy_depths(s.depths) })
+        s.after_case_colon = false
+        return true
+    end
+    if word == "elseif" and same_depths(closed_if, s.depths) then
+        table.insert(s.headers, { kind = "ElseIfBrace", depths = copy_depths(s.depths) })
+        s.after_case_colon = false
+        return true
+    end
+    return false
+end
+
+local function on_word(s, word: string, word_after_member: boolean, chars, next_idx: int)
+    if word_after_member then
+        local top = s.headers[#s.headers]
+        if top != nil and top.kind == "Function" and same_depths(top.depths, s.depths)
+            and top.stage == "ReturnType" and not top.complete and not TYPE_STOP_KEYWORDS[word] then
+            top.complete = true
+        end
+        s.just_closed_if_brace = nil
+        s.after_case_colon = false
+        return
+    end
+    if handle_header_word(s, word, chars, next_idx) then
+        return
+    end
+
+    local d = copy_depths(s.depths)
+    if word == "if" then
+        if is_expr_position(s) then
+            note_expr_if_value(s)
+            table.insert(s.blocks, { kind = "ExprIf", depths = d, phase = "Cond" })
+        else
+            pop_completed_expr_ifs(s)
+            table.insert(s.headers, { kind = "If", depths = d })
+        end
+    elseif word == "then" then
+        local h = s.headers[#s.headers]
+        local b = s.blocks[#s.blocks]
+        if h != nil and h.kind == "If" and same_depths(h.depths, d) then
+            table.remove(s.headers)
+            table.insert(s.blocks, { kind = "IfThen" })
+        elseif h != nil and h.kind == "ElseIfThen" and same_depths(h.depths, d) then
+            table.remove(s.headers)
+        elseif b != nil and b.kind == "ExprIf" and b.phase == "Cond" and same_depths(b.depths, d) then
+            b.phase = "Then"
+        end
+    elseif word == "elseif" then
+        pop_completed_expr_ifs(s)
+        local b = s.blocks[#s.blocks]
+        if b != nil and b.kind == "ExprIf" and b.phase == "Then" and same_depths(b.depths, d) then
+            b.phase = "Cond"
+        elseif b != nil and b.kind == "IfThen" then
+            table.insert(s.headers, { kind = "ElseIfThen", depths = d })
+        else
+            table.insert(s.headers, { kind = "ElseIfBrace", depths = d })
+        end
+    elseif word == "else" then
+        pop_completed_expr_ifs(s)
+        local b = s.blocks[#s.blocks]
+        local h = s.headers[#s.headers]
+        if b != nil and b.kind == "ExprIf" and b.phase == "Then" and same_depths(b.depths, d) then
+            b.phase = "ElseStart"
+        elseif h != nil and h.kind == "If" and same_depths(h.depths, d) then
+            table.remove(s.headers)
+        end
+    elseif word == "function" then
+        note_expr_if_value(s)
+        table.insert(s.blocks, { kind = "End" })
+        table.insert(s.headers, { kind = "Function", depths = d, stage = "BeforeParams", complete = false })
+    elseif word == "while" then
+        pop_completed_expr_ifs(s)
+        table.insert(s.headers, { kind = "While", depths = d })
+    elseif word == "for" then
+        pop_completed_expr_ifs(s)
+        table.insert(s.headers, { kind = "For", depths = d, stage = "Vars" })
+    elseif word == "do" then
+        local h = s.headers[#s.headers]
+        if h != nil and (h.kind == "While" or h.kind == "For") and same_depths(h.depths, d) then
+            table.remove(s.headers)
+            table.insert(s.blocks, { kind = "End" })
+        else
+            pop_completed_expr_ifs(s)
+            table.insert(s.blocks, { kind = "End" })
+            table.insert(s.headers, { kind = "Do", depths = d })
+        end
+    elseif word == "repeat" then
+        pop_completed_expr_ifs(s)
+        table.insert(s.blocks, { kind = "Repeat" })
+        table.insert(s.headers, { kind = "Repeat", depths = d })
+    elseif word == "end" then
+        pop_completed_expr_ifs(s)
+        local b = s.blocks[#s.blocks]
+        local h = s.headers[#s.headers]
+        if b != nil and (b.kind == "End" or b.kind == "IfThen" or b.kind == "MatchEnd") then
+            table.remove(s.blocks)
+        elseif h != nil and same_depths(h.depths, d)
+            and (h.kind == "If" or h.kind == "ElseIfThen" or h.kind == "ElseIfBrace"
+                or h.kind == "While" or h.kind == "For" or h.kind == "Match" or h.kind == "CaseHead") then
+            table.remove(s.headers)
+        end
+    elseif word == "until" then
+        pop_completed_expr_ifs(s)
+        local b = s.blocks[#s.blocks]
+        if b != nil and b.kind == "Repeat" then
+            table.remove(s.blocks)
+        end
+    elseif word == "match" then
+        if not DECL_PREV[s.prev] and looks_like_match_header(chars, next_idx) then
+            local is_expr = is_expr_position(s)
+            if is_expr then
+                note_expr_if_value(s)
+            else
+                pop_completed_expr_ifs(s)
+            end
+            table.insert(s.headers, { kind = "Match", depths = d, is_expr = is_expr })
+        else
+            note_expr_if_value(s)
+        end
+    elseif word == "enum" then
+        if not DECL_PREV[s.prev] and looks_like_enum_header(chars, next_idx) then
+            pop_completed_expr_ifs(s)
+            table.insert(s.headers, { kind = "Enum", depths = d, named = false })
+        else
+            note_expr_if_value(s)
+        end
+    elseif word == "local" or word == "const" or word == "global"
+        or word == "return" or word == "break" or word == "continue" then
+        pop_completed_expr_ifs(s)
+    elseif word == "and" or word == "or" then
+        note_expr_if_continuation(s)
+    elseif word != "not" then
+        note_expr_if_value(s)
+    end
+    s.after_case_colon = false
 end
 
 -- Whether the buffer holds complete constructs or needs more lines.
@@ -146,18 +886,9 @@ function EngineMethods:analyze_buffer()
         return ChunkStatus.Empty
     end
 
-    local block_depth, paren_depth, bracket_depth, brace_depth = 0, 0, 0, 0
-    local quote = nil -- the open quote character, if inside a string
+    local s = new_scanner()
+    local quote = nil
     local word = {}
-    -- The last word or symbol seen, to tell a `{` that opens a block
-    -- (`if x {`, `function f() {`) from one that opens a table.
-    local prev = ""
-    -- Brace depths of `function`s still waiting for a body: a block `{`
-    -- there replaces the `end` the keyword was counted for.
-    local fn_bodies = {}
-    -- Brace depth of an `elseif` waiting for its `then` or `{`: a `then`
-    -- there continues the open `if` instead of starting a new block.
-    local elseif_depth = nil
     local prev_char = nil
     local prev_non_ws = nil
     local word_after_member = false
@@ -176,7 +907,7 @@ function EngineMethods:analyze_buffer()
                 i += 1
             elseif ch == quote then
                 quote = nil
-                prev = ch
+                s.prev = ch
             end
             prev_char = ch
             if not is_space(ch) then prev_non_ws = ch end
@@ -192,6 +923,7 @@ function EngineMethods:analyze_buffer()
                 i += 1
                 if c == "\n" then
                     prev_char = c
+                    on_newline(s)
                     break
                 end
             end
@@ -199,31 +931,27 @@ function EngineMethods:analyze_buffer()
             continue
         end
 
-        if ch == "'" or ch == "\"" or ch == "`" then
+        if ch == "\n" then
+            word = {}
+            word_after_member = false
+            on_newline(s)
+        elseif ch == "'" or ch == "\"" or ch == "`" then
+            on_quote(s)
             quote = ch
         elseif ch == "(" then
-            paren_depth += 1
+            on_open_paren(s)
         elseif ch == ")" then
-            paren_depth = math.max(paren_depth - 1, 0)
+            on_close_paren(s)
         elseif ch == "[" then
-            bracket_depth += 1
+            on_open_bracket(s)
         elseif ch == "]" then
-            bracket_depth = math.max(bracket_depth - 1, 0)
+            on_close_bracket(s)
         elseif ch == "{" then
-            if opens_block(prev) then
-                if elseif_depth == brace_depth then
-                    elseif_depth = nil
-                end
-                if fn_bodies[#fn_bodies] == brace_depth then
-                    table.remove(fn_bodies)
-                    block_depth = math.max(block_depth - 1, 0)
-                elseif prev == "do" then
-                    block_depth = math.max(block_depth - 1, 0)
-                end
-            end
-            brace_depth += 1
+            on_open_brace(s)
         elseif ch == "}" then
-            brace_depth = math.max(brace_depth - 1, 0)
+            on_close_brace(s)
+        elseif ch == ":" then
+            on_colon(s, chars, i)
         elseif is_word_char(ch) then
             if #word == 0 then
                 word_after_member = prev_non_ws == "." or prev_non_ws == ":"
@@ -231,38 +959,21 @@ function EngineMethods:analyze_buffer()
             table.insert(word, ch)
             if not is_word_char(chars[i]) then
                 local w = table.concat(word)
-                if not word_after_member then
-                    if w == "function" then
-                        block_depth += 1
-                        table.insert(fn_bodies, brace_depth)
-                    elseif w == "then" then
-                        if elseif_depth == brace_depth then
-                            elseif_depth = nil
-                        else
-                            block_depth += 1
-                        end
-                    elseif w == "do" or w == "repeat" then
-                        block_depth += 1
-                    elseif w == "elseif" then
-                        elseif_depth = brace_depth
-                    elseif w == "end" or w == "until" then
-                        block_depth = math.max(block_depth - 1, 0)
-                    end
-                    -- A statement keyword means the function header is over.
-                    if STATEMENT_KEYWORDS[w] then
-                        fn_bodies = {}
-                    end
-                end
-                prev = w
+                on_word(s, w, word_after_member, chars, i)
+                s.prev = w
                 word = {}
                 word_after_member = false
             end
+        elseif is_space(ch) then
+            word = {}
+            word_after_member = false
         else
             word = {}
             word_after_member = false
+            on_symbol(s, ch)
         end
         if not is_space(ch) and not is_word_char(ch) then
-            prev = joined_symbol(prev, ch)
+            s.prev = joined_symbol(s.prev, ch)
         end
         prev_char = ch
         if not is_space(ch) then prev_non_ws = ch end
@@ -274,11 +985,27 @@ function EngineMethods:analyze_buffer()
     if quote == "`" then
         return ChunkStatus.Incomplete(1, "Unterminated template literal")
     end
-    if paren_depth > 0 or bracket_depth > 0 or brace_depth > 0 then
-        return ChunkStatus.Incomplete(paren_depth + bracket_depth + brace_depth, "Unclosed delimiter")
+    if s.depths.paren > 0 or s.depths.bracket > 0 or s.depths.brace > 0 then
+        return ChunkStatus.Incomplete(s.depths.paren + s.depths.bracket + s.depths.brace, "Unclosed delimiter")
     end
-    if block_depth > 0 then
-        return ChunkStatus.Incomplete(block_depth, "Unclosed block (expected 'end' or 'until')")
+
+    local unclosed_blocks = 0
+    local unclosed_expr_ifs = 0
+    for _, block in ipairs(s.blocks) do
+        if block.kind == "End" or block.kind == "IfThen" or block.kind == "Repeat" or block.kind == "MatchEnd" then
+            unclosed_blocks += 1
+        elseif block.kind == "ExprIf" and block.phase != "ElseExpr" then
+            unclosed_expr_ifs += 1
+        end
+    end
+    if unclosed_blocks > 0 then
+        return ChunkStatus.Incomplete(unclosed_blocks, "Unclosed block (expected 'end' or 'until')")
+    end
+    if unclosed_expr_ifs > 0 then
+        return ChunkStatus.Incomplete(unclosed_expr_ifs, "Incomplete if-expression (expected 'else')")
+    end
+    if #s.headers > 0 then
+        return ChunkStatus.Incomplete(#s.headers, "Incomplete block header")
     end
     return ChunkStatus.Complete
 end
