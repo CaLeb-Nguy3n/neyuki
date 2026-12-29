@@ -10,7 +10,7 @@ use super::install::{self, Target};
 use super::manifest::PackageManifest;
 use super::paths::{self, MANIFEST, PackageName};
 use super::publish;
-use super::registry::Registry;
+use super::registry::{FORBIDDEN, Registry};
 use super::resolver::{default_requirement, parse_spec};
 use super::store::PackageStore;
 use super::tarball;
@@ -67,6 +67,8 @@ pub fn run_pkg_cli(args: &[String]) -> Result<(), String> {
         "whoami" => whoami(),
         "publish" => publish_package(flag("--dry-run")),
         "yank" => yank(&positional, flag("--undo")),
+        "owner" | "owners" => owner(&registry(), &positional, project_package),
+        "org" | "orgs" => org(&registry(), &positional, flag("--owner")),
         "help" | "--help" | "-h" => {
             print_pkg_help();
             Ok(())
@@ -100,7 +102,17 @@ fn print_pkg_help() {
     println!("  logout | whoami");
     println!("  publish [--dry-run]         Upload this project as a new version");
     println!("  yank <version> [--undo]     Hide a version from new installs");
-    println!("\nPackages are named @user/package. In code, require(\"@pkg/user/package\") loads");
+    println!("\nOwners and organizations:");
+    println!("  owner list [pkg]            Show who may publish a package");
+    println!("  owner add [pkg] <user>      Let someone publish and yank it");
+    println!("  owner remove [pkg] <user>   Take that back (a package keeps one owner)");
+    println!("  org create <org>            Create an organization; you own it");
+    println!("  org list [org]              Your organizations, or one's members and packages");
+    println!("  org add <org> <user> [--owner]");
+    println!("  org remove <org> <user>     Remove a member, or leave");
+    println!("  org role <org> <user> <owner|member>");
+    println!("\nPackages are named @user/package or @org/package. Without [pkg], owner uses");
+    println!("this project's package. In code, require(\"@pkg/user/package\") loads");
     println!("one from ./neyuki_packages, and require(\"@user/package\") one installed with -g.");
     println!("NEYUKI_REGISTRY, NEYUKI_TOKEN, NEYUKI_PATH and NEYUKI_HOME override the defaults.");
 }
@@ -178,7 +190,7 @@ fn init_project(name: Option<&str>) -> Result<(), String> {
     println!("Created {} for '{}'.", MANIFEST, name);
     if name.parse::<PackageName>().is_err() {
         println!(
-            "To publish it, set name to @<your username>/{}.",
+            "To publish it, set name to @<your username or organization>/{}.",
             name.trim_start_matches('@')
         );
     }
@@ -470,9 +482,11 @@ fn publish_package(dry_run: bool) -> Result<(), String> {
     }
     let name: PackageName = manifest.name.parse()?;
     let registry = registry();
-    if !dry_run {
-        registry.whoami()?;
-    }
+    let publisher = if dry_run {
+        None
+    } else {
+        Some(registry.whoami()?.0)
+    };
     let unpacked: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();
     println!(
         "{}@{}: {} file{}",
@@ -493,7 +507,9 @@ fn publish_package(dry_run: bool) -> Result<(), String> {
         println!("Dry run: nothing was uploaded.");
         return Ok(());
     }
-    let result = registry.publish(&name, &manifest.version, &metadata, &archive)?;
+    let result = registry
+        .publish(&name, &manifest.version, &metadata, &archive)
+        .map_err(|e| name_refused(e, publisher.as_deref()))?;
     println!(
         "Published {}@{}: {}",
         name,
@@ -531,7 +547,10 @@ fn yank(args: &[&str], undo: bool) -> Result<(), String> {
         let manifest = read_manifest(&root.join(MANIFEST))?;
         (manifest.name.parse()?, Version::from_str(spec)?)
     };
-    let result = registry().yank(&name, &version, !undo)?;
+    let registry = registry();
+    let result = registry
+        .yank(&name, &version, !undo)
+        .map_err(|e| explain(&registry, e))?;
     let latest = result
         .get("latest")
         .and_then(|v| v.as_str())
@@ -544,4 +563,300 @@ fn yank(args: &[&str], undo: bool) -> Result<(), String> {
         latest
     );
     Ok(())
+}
+
+/// Adds who was refused to a "permission denied" error, since a token for
+/// the wrong account is the usual cause.
+fn name_refused(err: String, user: Option<&str>) -> String {
+    match user {
+        Some(user) if err.starts_with(FORBIDDEN) => {
+            format!("{}\nYou are logged in as {}.", err, user)
+        }
+        _ => err,
+    }
+}
+
+/// `name_refused`, asking the registry who the token belongs to.
+fn explain(registry: &Registry, err: String) -> String {
+    if !err.starts_with(FORBIDDEN) {
+        return err;
+    }
+    let user = registry.whoami().ok().map(|(name, _)| name);
+    name_refused(err, user.as_deref())
+}
+
+/// This project's package name, for commands that take an optional one.
+fn project_package() -> Result<PackageName, String> {
+    let root = project_root()?;
+    read_manifest(&root.join(MANIFEST))?.name.parse()
+}
+
+/// `owner list|add|remove [<@scope/package>] [user]`. Without a package
+/// name, the project's package (from `project`).
+fn owner(
+    registry: &Registry,
+    args: &[&str],
+    project: impl Fn() -> Result<PackageName, String>,
+) -> Result<(), String> {
+    let usage = "usage: neyuki pkg owner list|add|remove [<@scope/package>] [user]";
+    let (action, rest) = args.split_first().ok_or(usage)?;
+    let (name, rest) = match rest.first() {
+        Some(first) if first.starts_with('@') && first.contains('/') => {
+            (PackageName::from_str(first)?, &rest[1..])
+        }
+        _ => (project()?, rest),
+    };
+    match (*action, rest) {
+        ("list" | "ls", []) => {
+            let owners = registry.owners(&name)?;
+            if owners.owners.is_empty() {
+                println!("{} has no owners besides its organization.", name);
+            } else {
+                println!("Owners of {}:", name);
+                for user in &owners.owners {
+                    println!("  {}", user);
+                }
+            }
+            if let Some(org) = owners.org {
+                println!(
+                    "Every member of the organization @{} can publish it too ('neyuki pkg org list {}').",
+                    org, org
+                );
+            }
+            Ok(())
+        }
+        ("add", [user]) => {
+            registry
+                .add_owner(&name, user)
+                .map_err(|e| explain(registry, e))?;
+            println!(
+                "{} can now publish and yank {}.",
+                user.trim_start_matches('@'),
+                name
+            );
+            Ok(())
+        }
+        ("remove" | "rm", [user]) => {
+            registry
+                .remove_owner(&name, user)
+                .map_err(|e| explain(registry, e))?;
+            println!("{} no longer owns {}.", user.trim_start_matches('@'), name);
+            Ok(())
+        }
+        _ => Err(usage.to_string()),
+    }
+}
+
+/// `org create|list|add|remove|role ...`: organizations, the scopes a
+/// group of users publishes under together.
+fn org(registry: &Registry, args: &[&str], as_owner: bool) -> Result<(), String> {
+    let usage = "usage: neyuki pkg org create <org> | list [org] | add <org> <user> [--owner] \
+                 | remove <org> <user> | role <org> <user> <owner|member>";
+    let at = |name: &str| format!("@{}", name.trim_start_matches('@'));
+    let user = |name: &str| name.trim_start_matches('@').to_string();
+    match args {
+        ["create", name] => {
+            registry.create_org(name)?;
+            println!(
+                "Created the organization {}. Packages named {}/<package> can now be published by its members.",
+                at(name),
+                at(name)
+            );
+            println!(
+                "Add people with 'neyuki pkg org add {} <user>'.",
+                user(name)
+            );
+            Ok(())
+        }
+        ["list" | "ls"] => {
+            let orgs = registry.my_orgs()?;
+            if orgs.is_empty() {
+                println!(
+                    "You are not in any organization. Create one with 'neyuki pkg org create <name>'."
+                );
+            }
+            for (name, role) in orgs {
+                println!("{}  ({})", at(&name), role);
+            }
+            Ok(())
+        }
+        ["list" | "ls", name] => {
+            let info = registry.org(name)?;
+            println!("{}", at(&info.name));
+            if !info.description.is_empty() {
+                println!("{}", info.description);
+            }
+            println!("{}/orgs/{}\n", registry.base(), info.name);
+            println!("Members ({}):", info.members.len());
+            for member in &info.members {
+                println!("  {}  ({})", member.name, member.role);
+            }
+            println!("Packages ({}):", info.packages.len());
+            for package in &info.packages {
+                println!("  {}", package);
+            }
+            Ok(())
+        }
+        ["add", name, member] => {
+            let role = if as_owner { "owner" } else { "member" };
+            registry
+                .add_org_member(name, member, role)
+                .map_err(|e| explain(registry, e))?;
+            println!("Added {} to {} as {}.", user(member), at(name), role);
+            Ok(())
+        }
+        ["remove" | "rm", name, member] => {
+            registry
+                .remove_org_member(name, member)
+                .map_err(|e| explain(registry, e))?;
+            println!("Removed {} from {}.", user(member), at(name));
+            Ok(())
+        }
+        ["role", name, member, role @ ("owner" | "member")] => {
+            registry
+                .set_org_role(name, member, role)
+                .map_err(|e| explain(registry, e))?;
+            println!("{} is now {} of {}.", user(member), an(role), at(name));
+            Ok(())
+        }
+        ["role", _, _, other] => Err(format!("'{}' is not a role; use owner or member", other)),
+        _ => Err(usage.to_string()),
+    }
+}
+
+fn an(role: &str) -> String {
+    if role == "owner" {
+        "an owner".to_string()
+    } else {
+        "a member".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pkg::test_server::TestServer;
+    use serde_json::{Value as Json, json};
+
+    fn demo() -> Result<PackageName, String> {
+        "@alice/demo".parse()
+    }
+
+    fn no_project() -> Result<PackageName, String> {
+        Err("no project".to_string())
+    }
+
+    #[test]
+    fn owner_and_org_commands() {
+        let server = TestServer::start(17433, |request| {
+            let ok = |body: &str| (200, body.to_string());
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/api/me") => ok(r#"{"user":{"username":"alice","emailVerified":true}}"#),
+                ("GET", "/api/me/orgs") => ok(r#"{"orgs":[{"name":"acme","role":"owner"}]}"#),
+                ("GET", "/api/packages/@alice/demo/owners") => {
+                    ok(r#"{"org":null,"owners":[{"username":"alice"}]}"#)
+                }
+                ("GET", "/api/orgs/acme") => ok(
+                    r#"{"org":{"name":"acme"},"members":[{"username":"alice","role":"owner"}],"packages":[]}"#,
+                ),
+                ("POST", "/api/packages/@acme/locked/owners") => (
+                    403,
+                    r#"{"error":"Only owners of the organization @acme can change who owns @acme/locked.","code":"forbidden"}"#
+                        .to_string(),
+                ),
+                _ => ok("{}"),
+            }
+        });
+        let registry = Registry::at(server.base.clone(), Some("nyk_test".into()));
+        // Each request as "METHOD path" and its JSON body (null for none).
+        let sent = || -> Vec<(String, Json)> {
+            let list = server
+                .requests()
+                .into_iter()
+                .map(|r| {
+                    let body = serde_json::from_str(&r.body).unwrap_or(Json::Null);
+                    (format!("{} {}", r.method, r.path), body)
+                })
+                .collect();
+            server.clear();
+            list
+        };
+        let call = |line: &str, body: Json| (line.to_string(), body);
+
+        // Without a package name, `owner` uses the project's package.
+        owner(&registry, &["add", "bob"], demo).unwrap();
+        assert_eq!(
+            sent(),
+            vec![call(
+                "POST /api/packages/@alice/demo/owners",
+                json!({ "username": "bob" })
+            )]
+        );
+        owner(&registry, &["remove", "@acme/router", "bob"], no_project).unwrap();
+        assert_eq!(
+            sent(),
+            vec![call(
+                "DELETE /api/packages/@acme/router/owners/bob",
+                Json::Null
+            )]
+        );
+        owner(&registry, &["list"], demo).unwrap();
+        assert_eq!(
+            sent(),
+            vec![call("GET /api/packages/@alice/demo/owners", Json::Null)]
+        );
+        assert!(
+            owner(&registry, &["add"], demo)
+                .unwrap_err()
+                .contains("usage")
+        );
+        assert_eq!(
+            owner(&registry, &["list"], no_project).unwrap_err(),
+            "no project"
+        );
+        assert!(sent().is_empty());
+
+        // A refusal names the account the token belongs to.
+        let err = owner(&registry, &["add", "@acme/locked", "bob"], no_project).unwrap_err();
+        assert_eq!(
+            err,
+            "permission denied: Only owners of the organization @acme can change who owns \
+             @acme/locked.\nYou are logged in as alice."
+        );
+        server.clear();
+
+        org(&registry, &["create", "@acme"], false).unwrap();
+        org(&registry, &["add", "acme", "bob"], false).unwrap();
+        org(&registry, &["add", "acme", "carol"], true).unwrap();
+        org(&registry, &["role", "acme", "bob", "owner"], false).unwrap();
+        org(&registry, &["remove", "acme", "carol"], false).unwrap();
+        org(&registry, &["list"], false).unwrap();
+        org(&registry, &["list", "acme"], false).unwrap();
+        assert_eq!(
+            sent(),
+            vec![
+                call("POST /api/orgs", json!({ "name": "acme" })),
+                call(
+                    "POST /api/orgs/acme/members",
+                    json!({ "username": "bob", "role": "member" })
+                ),
+                call(
+                    "POST /api/orgs/acme/members",
+                    json!({ "username": "carol", "role": "owner" })
+                ),
+                call("PUT /api/orgs/acme/members/bob", json!({ "role": "owner" })),
+                call("DELETE /api/orgs/acme/members/carol", Json::Null),
+                call("GET /api/me/orgs", Json::Null),
+                call("GET /api/orgs/acme", Json::Null),
+            ]
+        );
+        let err = org(&registry, &["role", "acme", "bob", "admin"], false).unwrap_err();
+        assert!(err.contains("not a role"), "{err}");
+        assert!(
+            org(&registry, &["create"], false)
+                .unwrap_err()
+                .contains("usage")
+        );
+        assert!(sent().is_empty());
+    }
 }

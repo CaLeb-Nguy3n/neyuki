@@ -190,7 +190,7 @@ Paths in `require` may not contain `..` or be absolute.
 
 ### The package registry
 
-Packages are published to [neyuki.cc/packages](https://neyuki.cc/packages) under their author's username, as `@user/package`. A published version never changes; its author can only yank it, which hides it from new installs while lockfiles that already name it keep working.
+Packages are published to [neyuki.cc/packages](https://neyuki.cc/packages) under their author's username or an organization, as `@user/package` or `@org/package`. A published version never changes; its owners can only yank it, which hides it from new installs while lockfiles that already name it keep working.
 
 ```text
 neyuki pkg init [name]              create neyuki.toml (entry = "init.nyk")
@@ -205,6 +205,14 @@ neyuki pkg search <words> | info <pkg>
 neyuki pkg login [token] | logout | whoami
 neyuki pkg publish [--dry-run]      upload this project as a new version
 neyuki pkg yank <version> [--undo]  hide a version from new installs
+neyuki pkg owner list [pkg]         show who may publish a package
+neyuki pkg owner add [pkg] <user>   let someone publish and yank it
+neyuki pkg owner remove [pkg] <user>
+neyuki pkg org create <org>         create an organization, owned by you
+neyuki pkg org list [org]           your organizations, or one's members and packages
+neyuki pkg org add <org> <user> [--owner]
+neyuki pkg org remove <org> <user>  remove a member, or leave
+neyuki pkg org role <org> <user> <owner|member>
 ```
 
 Dependencies go in `neyuki.toml` with quoted keys, and requirements use `^`, `~`, `=`, `>`, `>=`, `<`, `<=`, `*` or a comma-separated range such as `">=1.2, <2"`. A bare version means `^`. A prerelease only matches a requirement that names a prerelease of the same version.
@@ -226,6 +234,14 @@ keywords = ["http", "router"]
 Every package installs once, flat, into `neyuki_packages/<user>/<package>/`, so all requirements on a package must agree on one version. `neyuki.lock` records the exact version and SHA-256 checksum of each one. Installs keep the locked versions while they still fit the manifest, download only what changed, refuse an archive whose checksum differs from the lockfile, and remove packages that are no longer needed. `--frozen` fails instead of changing the lockfile, for CI.
 
 To publish, create an account at neyuki.cc, confirm your email, create an API token on the account page and run `neyuki pkg login`. `publish` uploads every file in the project except hidden files, `neyuki_packages/`, `target/`, `node_modules/`, `neyuki.lock` and what `.neyukiignore` lists (one glob per line), up to 10 MB compressed (40 MB for the publishers of the official native packages, which ship one library per target); a `README.md` becomes the package page.
+
+#### Owners and organizations
+
+Each package has a list of owners who may publish new versions, yank them and change the list. Whoever first publishes a package under their username is its first owner. `neyuki pkg owner add @yuki/router kai` lets the user `kai` publish and yank it too, and `owner remove` takes that back; the last owner of a package under a username cannot be removed. Without a package name, `owner` uses the project's `neyuki.toml`. Owners can also be managed on the package's page at neyuki.cc.
+
+An organization is a scope that a group of people share. `neyuki pkg org create tools` creates `@tools`, with you as its owner, and `neyuki pkg org add tools kai` adds `kai` as a member (`--owner` makes them an owner). Every member can publish and yank packages named `@tools/<package>`: set `name = "@tools/router"` in `neyuki.toml` and run `neyuki pkg publish`. Owners add and remove members and change their roles with `org role`; anyone can leave with `org remove <org> <their username>`, but an organization always keeps one owner. Organization owners can also add outside co-owners to one of its packages with `owner add`. Users and organizations share one set of names, and each organization has a page at `neyuki.cc/orgs/<name>` listing its members and packages.
+
+People are added directly by username; they get an email if their address is confirmed. When the registry refuses a request, `neyuki pkg` prints its reason after `permission denied:` and names the account the token belongs to.
 
 `NEYUKI_REGISTRY` points `neyuki pkg` at another registry, `NEYUKI_TOKEN` supplies a token (for CI), `NEYUKI_PATH` moves the global packages (default `~/.neyuki/packages`) and `NEYUKI_HOME` moves `~/.neyuki`, where `neyuki pkg login` keeps its token.
 

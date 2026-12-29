@@ -62,7 +62,7 @@ This document outlines the architectural milestones and engineering trajectory f
 - [x] `@user/package` registry: publish, yank, search, package and profile pages, download counts.
 - [x] `neyuki pkg`: add, remove, install (`--frozen`), update, global installs (`-g`), login, publish (`.neyukiignore`), yank, search, info; `neyuki.lock` with SHA-256 checksums.
 - [x] `require("@pkg/user/package")` for project packages and `require("@user/package")` for global ones.
-- [ ] Organizations and co-owners for shared scopes.
+- [x] Organizations (`@org/package`, with owner and member roles) and per-package co-owners: `neyuki pkg org` and `neyuki pkg owner`, organization pages on neyuki.cc, and owners on package pages.
 
 ---
 

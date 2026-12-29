@@ -171,7 +171,7 @@ pub fn collect(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
 pub fn metadata(manifest: &PackageManifest, files: &[(String, Vec<u8>)]) -> Result<Json, String> {
     let name: super::PackageName = manifest.name.parse().map_err(|e: String| {
         format!(
-            "{}. Set name in {} to @<your username>/<package>",
+            "{}. Set name in {} to @<your username or organization>/<package>",
             e, MANIFEST
         )
     })?;

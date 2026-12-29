@@ -15,6 +15,9 @@ pub mod store;
 pub mod tarball;
 pub mod version;
 
+#[cfg(test)]
+mod test_server;
+
 pub use cli::run_pkg_cli;
 pub use lockfile::{LockedPackage, Lockfile};
 pub use manifest::{AppManifest, BlockStyle, FmtManifest, PackageManifest};
