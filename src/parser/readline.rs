@@ -179,13 +179,38 @@ impl ReadLineEngine {
                 continue;
             }
 
-            // Line comment `--` (only when preceded by start-of-input or whitespace,
-            // matching CommentEngine so postfix `x--` is not mistaken for a comment).
+            // Line or long-bracket comment `--` / `--[=[ ... ]=]` (only when
+            // preceded by start-of-input or whitespace, matching CommentEngine
+            // so postfix `x--` is not mistaken for a comment).
             if ch == '-'
                 && chars.get(i) == Some(&'-')
                 && prev_char.is_none_or(|p| p.is_whitespace())
             {
                 i += 1;
+                let comment_start = if chars.get(i) == Some(&'-') && chars.get(i + 1) != Some(&'-')
+                {
+                    i + 1
+                } else {
+                    i
+                };
+                if let Some((level, body_start)) = long_bracket_open(&chars, comment_start) {
+                    let Some((after_close, saw_newline)) =
+                        find_long_bracket_close(&chars, body_start, level)
+                    else {
+                        return ChunkStatus::Incomplete {
+                            depth: 1,
+                            reason: "Unterminated block comment",
+                        };
+                    };
+                    i = after_close;
+                    if saw_newline {
+                        scanner.on_newline();
+                    }
+                    prev_char = Some(' ');
+                    word.clear();
+                    word_after_member = false;
+                    continue;
+                }
                 while i < chars.len() {
                     let c = chars[i];
                     i += 1;
@@ -196,6 +221,7 @@ impl ReadLineEngine {
                     }
                 }
                 word.clear();
+                word_after_member = false;
                 continue;
             }
 
@@ -219,7 +245,27 @@ impl ReadLineEngine {
                 }
                 '(' => scanner.on_open_paren(),
                 ')' => scanner.on_close_paren(),
-                '[' => scanner.on_open_bracket(),
+                '[' => {
+                    if let Some((level, body_start)) = long_bracket_open(&chars, i - 1) {
+                        word.clear();
+                        word_after_member = false;
+                        scanner.on_quote();
+                        let Some((after_close, _)) =
+                            find_long_bracket_close(&chars, body_start, level)
+                        else {
+                            return ChunkStatus::Incomplete {
+                                depth: 1,
+                                reason: "Unterminated string literal",
+                            };
+                        };
+                        i = after_close;
+                        scanner.prev = "\"".to_string();
+                        prev_char = Some(']');
+                        prev_non_ws = Some(']');
+                        continue;
+                    }
+                    scanner.on_open_bracket();
+                }
                 ']' => scanner.on_close_bracket(),
                 '{' => scanner.on_open_brace(),
                 '}' => scanner.on_close_brace(),
@@ -1302,6 +1348,44 @@ fn read_word(chars: &[char], i: usize) -> (String, usize) {
     (out, j)
 }
 
+/// If `chars[start..]` starts a long bracket `[=[`, returns `(level, after_open)`.
+fn long_bracket_open(chars: &[char], start: usize) -> Option<(usize, usize)> {
+    if chars.get(start) != Some(&'[') {
+        return None;
+    }
+    let mut j = start + 1;
+    let mut level = 0;
+    while chars.get(j) == Some(&'=') {
+        level += 1;
+        j += 1;
+    }
+    (chars.get(j) == Some(&'[')).then_some((level, j + 1))
+}
+
+/// Scans from `start` for the closing `]=*]` matching `level`, returning
+/// `(after_close, saw_newline)` if found.
+fn find_long_bracket_close(chars: &[char], start: usize, level: usize) -> Option<(usize, bool)> {
+    let mut j = start;
+    let mut saw_newline = false;
+    while j < chars.len() {
+        if chars[j] == '\n' {
+            saw_newline = true;
+        } else if chars[j] == ']' {
+            let mut k = j + 1;
+            let mut eq = 0;
+            while eq < level && chars.get(k) == Some(&'=') {
+                eq += 1;
+                k += 1;
+            }
+            if eq == level && chars.get(k) == Some(&']') {
+                return Some((k + 1, saw_newline));
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
 fn looks_like_method_call(chars: &[char], i: usize) -> bool {
     let j = skip_spaces_same_line(chars, i);
     let (name, after) = read_word(chars, j);
@@ -1387,7 +1471,7 @@ fn looks_like_match_header(chars: &[char], i: usize) -> bool {
         let (w, _) = read_word(chars, k);
         return matches!(w.as_str(), "case" | "default" | "end");
     }
-    if matches!(ch, '"' | '\'' | '`') {
+    if matches!(ch, '"' | '\'' | '`') || long_bracket_open(chars, j).is_some() {
         return true;
     }
     if is_word_char(ch) {
@@ -1653,5 +1737,42 @@ mod tests {
             ChunkStatus::Incomplete { .. }
         ));
         assert_eq!(engine.feed_line("end\n"), ChunkStatus::Complete);
+    }
+
+    #[test]
+    fn test_readline_long_brackets_and_parser_test_file() {
+        // Unbalanced keywords inside long-bracket strings and comments must be ignored.
+        let mut engine = ReadLineEngine::new();
+        assert!(matches!(
+            engine.feed_line("local s = [[\nif ok > 5\nend\n"),
+            ChunkStatus::Incomplete { .. }
+        ));
+        assert_eq!(engine.feed_line("]]\n"), ChunkStatus::Complete);
+        let _ = engine.take_chunk();
+
+        assert!(matches!(
+            engine.feed_line("local s = [=[\n]] if a then\n"),
+            ChunkStatus::Incomplete { .. }
+        ));
+        assert_eq!(engine.feed_line("]=]\n"), ChunkStatus::Complete);
+        let _ = engine.take_chunk();
+
+        assert!(matches!(
+            engine.feed_line("--[[\nif a then\n"),
+            ChunkStatus::Incomplete { .. }
+        ));
+        assert_eq!(engine.feed_line("]]\n"), ChunkStatus::Complete);
+        let _ = engine.take_chunk();
+
+        // Feeding the entire bootstrap parser test suite (which contains
+        // multi-line `[[ ... ]]` snippets with intentional syntax errors)
+        // must finish Complete.
+        let parser_tests = include_str!("../../bootstrap/tests/parser.nyk");
+        let mut full = ReadLineEngine::new();
+        let mut status = ChunkStatus::Empty;
+        for line in parser_tests.split_inclusive('\n') {
+            status = full.feed_line(line);
+        }
+        assert_eq!(status, ChunkStatus::Complete);
     }
 }

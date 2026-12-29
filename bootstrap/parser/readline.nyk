@@ -197,6 +197,44 @@ local function read_word(chars, i: int): (string, int)
     return table.concat(out), i
 end
 
+local function long_bracket_open(chars, start: int): (int?, int?)
+    if chars[start] != "[" then
+        return nil, nil
+    end
+    local j = start + 1
+    local level = 0
+    while chars[j] == "=" do
+        level += 1
+        j += 1
+    end
+    if chars[j] == "[" then
+        return level, j + 1
+    end
+    return nil, nil
+end
+
+local function find_long_bracket_close(chars, start: int, level: int): (int?, boolean)
+    local j = start
+    local saw_newline = false
+    while j <= #chars do
+        if chars[j] == "\n" then
+            saw_newline = true
+        elseif chars[j] == "]" then
+            local k = j + 1
+            local eq = 0
+            while eq < level and chars[k] == "=" do
+                eq += 1
+                k += 1
+            end
+            if eq == level and chars[k] == "]" then
+                return k + 1, saw_newline
+            end
+        end
+        j += 1
+    end
+    return nil, saw_newline
+end
+
 local function next_non_space(chars, i: int): string?
     return chars[skip_spaces_same_line(chars, i)]
 end
@@ -265,7 +303,7 @@ local function looks_like_match_header(chars, i: int): boolean
         local w = read_word(chars, k)
         return w == "case" or w == "default" or w == "end"
     end
-    if ch == "\"" or ch == "'" or ch == "`" then
+    if ch == "\"" or ch == "'" or ch == "`" or long_bracket_open(chars, j) != nil then
         return true
     end
     if is_word_char(ch) then
@@ -914,10 +952,26 @@ function EngineMethods:analyze_buffer()
             continue
         end
 
-        -- Line comment `--`, only at the start or after a space, so the
-        -- postfix `x--` is not one.
+        -- Line or long-bracket comment `--` / `--[=[ ... ]=]`, only at the
+        -- start or after a space, so the postfix `x--` is not one.
         if ch == "-" and chars[i] == "-" and (prev_char == nil or is_space(prev_char)) then
             i += 1
+            local comment_start = (chars[i] == "-" and chars[i + 1] != "-") and (i + 1) or i
+            local level, body_start = long_bracket_open(chars, comment_start)
+            if level != nil and body_start != nil then
+                local after_close, saw_newline = find_long_bracket_close(chars, body_start, level)
+                if after_close == nil then
+                    return ChunkStatus.Incomplete(1, "Unterminated block comment")
+                end
+                i = after_close
+                if saw_newline then
+                    on_newline(s)
+                end
+                prev_char = " "
+                word = {}
+                word_after_member = false
+                continue
+            end
             while i <= #chars do
                 local c = chars[i]
                 i += 1
@@ -928,6 +982,7 @@ function EngineMethods:analyze_buffer()
                 end
             end
             word = {}
+            word_after_member = false
             continue
         end
 
@@ -943,6 +998,21 @@ function EngineMethods:analyze_buffer()
         elseif ch == ")" then
             on_close_paren(s)
         elseif ch == "[" then
+            local level, body_start = long_bracket_open(chars, i - 1)
+            if level != nil and body_start != nil then
+                word = {}
+                word_after_member = false
+                on_quote(s)
+                local after_close = find_long_bracket_close(chars, body_start, level)
+                if after_close == nil then
+                    return ChunkStatus.Incomplete(1, "Unterminated string literal")
+                end
+                i = after_close
+                s.prev = "\""
+                prev_char = "]"
+                prev_non_ws = "]"
+                continue
+            end
             on_open_bracket(s)
         elseif ch == "]" then
             on_close_bracket(s)
