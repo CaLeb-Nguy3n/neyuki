@@ -386,6 +386,13 @@ fn pack_files(
     meta: &BTreeMap<String, String>,
     files: &BTreeMap<String, PathBuf>,
 ) -> Result<Vec<u8>, String> {
+    let mut total_size = 0u64;
+    for (bundle_path, disk_path) in files {
+        let len = fs::metadata(disk_path)
+            .map_err(|err| format!("cannot read {}: {}", disk_path.display(), err))?
+            .len();
+        total_size = bundle::check_entry_size(bundle_path, len, total_size)?;
+    }
     let mut contents = Vec::with_capacity(files.len());
     for (bundle_path, disk_path) in files {
         let data = fs::read(disk_path)
@@ -625,12 +632,33 @@ pub(crate) fn collect_assets(
                 asset
             )
         })?;
-        let disk = root.join(&normalized);
-        if disk.is_dir() {
+        let mut cur = root.to_path_buf();
+        let mut meta = None;
+        for part in normalized.split('/') {
+            cur.push(part);
+            let step = match fs::symlink_metadata(&cur) {
+                Ok(m) => m,
+                Err(_) => {
+                    return Err(format!(
+                        "asset {} not found",
+                        root.join(&normalized).display()
+                    ));
+                }
+            };
+            if step.file_type().is_symlink() {
+                return Err(format!("asset {} must not be a symlink", cur.display()));
+            }
+            meta = Some(step);
+        }
+        let disk = cur;
+        let Some(meta) = meta else {
+            return Err(format!("asset {} not found", disk.display()));
+        };
+        if meta.is_dir() {
             let mut found = Vec::new();
             walk(root, &disk, &mut found, false)?;
             files.extend(found);
-        } else if disk.is_file() {
+        } else if meta.is_file() {
             files.insert(normalized, disk);
         } else {
             return Err(format!("asset {} not found", disk.display()));
@@ -708,12 +736,20 @@ fn walk(
             continue;
         }
         let path = entry.path();
-        if path.is_dir() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        // Skip symlinks so cycles cannot loop and links cannot pull files
+        // from outside the project root.
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
             if top_level_filter && dir == root && matches!(&*name, "target" | "dist") {
                 continue;
             }
             walk(root, &path, out, top_level_filter)?;
-        } else if path.is_file() {
+        } else if kind.is_file() {
             let relative = path
                 .strip_prefix(root)
                 .map_err(|_| format!("{} is outside the project", path.display()))?;
