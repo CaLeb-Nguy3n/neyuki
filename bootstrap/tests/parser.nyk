@@ -381,6 +381,81 @@ describe("parser constructs", function()
         expect(#guard_body("function() return s.r end")):toBe(1)
     end)
 
+    it("parses or, range, negative literal, struct and guarded wildcard patterns", function()
+        local program = parse([[
+match v {
+    case 1 | 2 | 3: print(1)
+    case -5..-1: print(2)
+    case 0.5..2: print(3)
+    case -10: print(4)
+    case P { x, y = 1 | 2, inner = m.Q { z }, .. }: print(x, z)
+    case A(x) | B(x) | C(x): print(x)
+    case _ if v != nil: print(v)
+    default: print(0)
+}
+]])
+        expect(#program):toBe(1)
+        local chain = program[1].data.then_branch[2]
+        expect(chain.__variant):toBe("If")
+        -- 7 cases (1 `if` + 6 `elseif`s) and a `default`.
+        expect(#chain.data.else_if_branches):toBe(6)
+        expect(chain.data.else_branch != nil):toBe(true)
+        -- `case 1 | 2 | 3:` lowers to `(v == 1 or v == 2) or v == 3`.
+        expect(chain.data.condition.op == BinOp.Or):toBe(true)
+        -- `case -5..-1:` guards on `type(v) == "number"`.
+        expect(chain.data.else_if_branches[1].condition.op == BinOp.And):toBe(true)
+        -- `case A(x) | B(x) | C(x):` picks `x` via an immediately-called function.
+        local pick_local = chain.data.else_if_branches[5].body[1]
+        expect(pick_local.name):toBe("x")
+        expect(pick_local.initializer.__variant):toBe("Call")
+        expect(pick_local.initializer.callee.__variant):toBe("Function")
+        -- `case _ if v != nil:` lowers to `true and (v != nil)`.
+        expect(chain.data.else_if_branches[6].condition.op == BinOp.And):toBe(true)
+    end)
+
+    it("rejects invalid match patterns", function()
+        expect(contains(parse_err("match v {\ncase A(x) | B: print(1)\n}"), "same names")):toBe(true)
+        expect(contains(parse_err("match v {\ncase A(x) | B(y): print(1)\n}"), "same names")):toBe(true)
+        expect(contains(parse_err("match v {\ncase P { x, y = x }: print(1)\n}"), "bound twice")):toBe(true)
+        expect(contains(parse_err("match v {\ncase 3..1: print(1)\n}"), "empty")):toBe(true)
+        expect(contains(parse_err("match v {\ncase \"a\"..\"b\": print(1)\n}"), "number literals")):toBe(true)
+        expect(contains(parse_err("match v {\ncase 1..n: print(1)\n}"), "number literals")):toBe(true)
+        expect(contains(parse_err("match v {\ncase a.b.c: print(1)\n}"), "Enum.Variant")):toBe(true)
+    end)
+
+    it("runs guarded wildcards, negative literals, qualified structs and multi-way or-patterns", function()
+        struct Pt { x: number, y: number = 0 }
+        local geo = { Pt = Pt }
+        enum Tag { A(v), B(v), C(v), None }
+
+        local function classify(v)
+            return match v {
+                case -1: "neg-one"
+                case 0.5..2: "frac"
+                case geo.Pt { x, y = 0 }: `pt:{x}`
+                case _ if type(v) == "string": `str:{v}`
+                default: "other"
+            }
+        end
+        expect(classify(-1)):toBe("neg-one")
+        expect(classify(1.5)):toBe("frac")
+        expect(classify(Pt { x = 4 })):toBe("pt:4")
+        expect(classify("hi")):toBe("str:hi")
+        expect(classify(false)):toBe("other")
+
+        local function pick_tag(t)
+            return match t {
+                case Tag.A(v) | Tag.B(v) | Tag.C(v) if v > 0: v
+                case Tag.None | _: 0
+            }
+        end
+        expect(pick_tag(Tag.A(1))):toBe(1)
+        expect(pick_tag(Tag.B(2))):toBe(2)
+        expect(pick_tag(Tag.C(3))):toBe(3)
+        expect(pick_tag(Tag.C(-1))):toBe(0)
+        expect(pick_tag(Tag.None)):toBe(0)
+    end)
+
     it("keeps match, enum and type as ordinary names", function()
         local program = parse("local match = 1\nmatch = 2\nenum.x = 1\ntype(x)\nexport = 1")
         expect(program[2].__variant):toBe("Assign")

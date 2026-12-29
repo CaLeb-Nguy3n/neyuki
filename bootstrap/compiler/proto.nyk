@@ -231,7 +231,13 @@ local function write_constant(w, c)
         end
     elseif k == "Float" then
         w:u8(3)
-        w:f64(c.v)
+        -- The sign of a computed NaN depends on the CPU; the VM ignores it.
+        if c.v != c.v then
+            w:u32(0)
+            w:u32(0x7FF80000)
+        else
+            w:f64(c.v)
+        end
     else
         w:u8(4)
         w:str(c.v)

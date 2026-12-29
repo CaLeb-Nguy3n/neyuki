@@ -50,6 +50,22 @@ describe("tokenizer", function()
         expect(tokens[10].value):toBe("->")
     end)
 
+    it("does not read ?.. as optional chaining", function()
+        local opt = tokenize("a?.b")
+        expect(opt[2].value):toBe("?.")
+        expect(opt[3].value):toBe("b")
+
+        local range = tokenize("a?..b")
+        expect(range[2].value):toBe("?")
+        expect(range[3].value):toBe("..")
+        expect(range[4].value):toBe("b")
+
+        local spread = tokenize("a?...b")
+        expect(spread[2].value):toBe("?")
+        expect(spread[3].value):toBe("...")
+        expect(spread[4].value):toBe("b")
+    end)
+
     it("skips long bracket comments", function()
         local tokens = tokenize("--[[ a\nb ]] x")
         expect(tokens[1].value):toBe("x")

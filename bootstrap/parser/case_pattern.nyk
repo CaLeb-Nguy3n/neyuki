@@ -1,0 +1,497 @@
+-- Patterns of a `case`, ported from `src/parser/case_pattern.rs`.
+--
+-- A pattern is parsed into a `Pat` tree, checked, and lowered to a condition
+-- on the matched value and the locals the case body starts with.
+--
+-- pattern  = primary { "|" primary }
+-- primary  = "_" | name | literal | number ".." number
+--          | [Enum "."] Variant ["(" [pattern {"," pattern}] ")"]
+--          | name {"." name} "{" [field {"," field}] [".."] "}"
+-- field    = name ["=" pattern]
+-- literal  = number | string | "true" | "false" | "nil"
+
+local ExprP = require("parser/expr")
+local NodeId = require("ast/node_id")
+local LiteralM = require("ast/literal")
+local ExprM = require("ast/expr")
+local StmtM = require("ast/stmt")
+local Op = require("ast/op")
+
+local Expr = ExprM.Expr
+local Stmt = StmtM.Stmt
+local Literal = LiteralM.Literal
+local BinOp, UnOp = Op.BinOp, Op.UnOp
+local debug_str = LiteralM.debug_str
+
+-- The binding power just above `..`, which the operand of a literal or range
+-- is parsed with.
+local ABOVE_CONCAT = 19
+
+local CasePattern = {}
+
+local parse_pattern
+
+-- The number a literal, or a literal with a minus sign, stands for.
+local function number_value(expr)
+    local v = expr.__variant
+    if v == "Literal" then
+        local lv = expr.value.__variant
+        if lv == "Int" or lv == "Float" then
+            return expr.value
+        end
+        return nil
+    elseif v == "Unary" and expr.op == UnOp.Neg then
+        local inner = number_value(expr.expr)
+        if inner == nil then return nil end
+        if inner.__variant == "Int" then
+            return Literal.Int(-inner.value)
+        elseif inner.__variant == "Float" then
+            return Literal.Float(-inner.value)
+        end
+        return nil
+    end
+    return nil
+end
+
+-- Orders two number literals (`Int` or `Float`) like `compare_numbers` in
+-- `src/ast/matching.rs`, returning true when `lo <= hi`.
+local function range_in_order(lo, hi): boolean
+    local klo, khi = lo.__variant, hi.__variant
+    if klo == "Int" and khi == "Int" then
+        return lo.value <= hi.value
+    elseif klo == "Int" and khi == "Float" then
+        return lo.value + 0.0 <= hi.value
+    elseif klo == "Float" and khi == "Int" then
+        return lo.value <= hi.value + 0.0
+    elseif klo == "Float" and khi == "Float" then
+        return lo.value <= hi.value
+    end
+    return false
+end
+
+local function parse_literal_or_range(parser)
+    local line = parser:peek().line
+    local operand = ExprP.parse_precedence(parser, ABOVE_CONCAT)
+    if not parser:match_symbol("..") then
+        return { k = "Lit", expr = operand }
+    end
+    local hi = ExprP.parse_precedence(parser, ABOVE_CONCAT)
+    local lo_value = number_value(operand)
+    local hi_value = number_value(hi)
+    if lo_value == nil or hi_value == nil then
+        parser:fail(`[line {line}] a range pattern takes number literals on both sides, like 1..10`)
+    end
+    if not range_in_order(lo_value, hi_value) then
+        parser:fail(`[line {line}] the range pattern is empty: its start is greater than its end`)
+    end
+    return { k = "Range", lo = operand, hi = hi }
+end
+
+local function parse_variant_args(parser, enum_name: string?, variant: string)
+    local args = {}
+    if not parser:check_symbol(")") then
+        while true do
+            table.insert(args, parse_pattern(parser))
+            if not parser:match_symbol(",") then break end
+        end
+    end
+    parser:expect_symbol(")")
+    return { k = "Variant", enum_name = enum_name, variant = variant, args = args }
+end
+
+-- The fields of `Point { x, y = py, .. }`, after the `{`. `..` only says
+-- that other fields exist; fields a pattern leaves out are never looked at.
+local function parse_struct_fields(parser, callee: {string})
+    local fields = {}
+    while true do
+        if parser:match_symbol("}") then
+            break
+        end
+        if parser:match_symbol("..") then
+            parser:expect_symbol("}")
+            break
+        end
+        local name = parser:expect_name()
+        local sub
+        if parser:match_symbol("=") then
+            sub = parse_pattern(parser)
+        else
+            sub = { k = "Bind", name = name }
+        end
+        table.insert(fields, { name = name, pat = sub })
+        if not parser:match_symbol(",") then
+            parser:expect_symbol("}")
+            break
+        end
+    end
+    return { k = "Struct", callee = callee, fields = fields }
+end
+
+local function parse_primary_inner(parser)
+    if parser:match_keyword("true") then
+        return { k = "Lit", expr = ExprM.bool(true) }
+    end
+    if parser:match_keyword("false") then
+        return { k = "Lit", expr = ExprM.bool(false) }
+    end
+    if parser:match_keyword("nil") then
+        return { k = "Lit", expr = ExprM.nil_() }
+    end
+
+    local tok = parser:peek()
+    local next_tok = parser.tokens[parser.pos + 1]
+    local next_is_number = next_tok != nil and next_tok.kind == "number"
+    if tok.kind == "number" or tok.kind == "string" or (parser:check_symbol("-") and next_is_number) then
+        return parse_literal_or_range(parser)
+    end
+
+    if parser:match_word("_") then
+        return { k = "Any" }
+    end
+
+    local line = tok.line
+    if tok.kind != "name" then
+        parser:fail(`[line {line}] expected a pattern, got {debug_str(tok.value)}`)
+    end
+    local first = parser:expect_name()
+    local names = { first }
+    while parser:match_symbol(".") do
+        table.insert(names, parser:expect_name())
+    end
+    if parser:check_symbol("{") then
+        parser.pos += 1
+        return parse_struct_fields(parser, names)
+    end
+    if #names == 1 then
+        if parser:match_symbol("(") then
+            return parse_variant_args(parser, nil, first)
+        end
+        return { k = "Bind", name = first }
+    elseif #names == 2 then
+        if parser:match_symbol("(") then
+            return parse_variant_args(parser, names[1], names[2])
+        end
+        return { k = "Variant", enum_name = names[1], variant = names[2], args = nil }
+    end
+    parser:fail(`[line {line}] expected 'Enum.Variant' or a struct pattern, got '{table.concat(names, ".")}'`)
+end
+
+local function parse_primary(parser)
+    parser:enter()
+    local pat = parse_primary_inner(parser)
+    parser.depth -= 1
+    return pat
+end
+
+parse_pattern = function(parser)
+    local alts = { parse_primary(parser) }
+    while parser:match_symbol("|") do
+        table.insert(alts, parse_primary(parser))
+    end
+    if #alts == 1 then
+        return alts[1]
+    end
+    return { k = "Or", alts = alts }
+end
+
+local function list_contains(list: {string}, target: string): boolean
+    for _, item in ipairs(list) do
+        if item == target then return true end
+    end
+    return false
+end
+
+local names_bound
+
+local function names_bound_all(parser, pats: {any}, line: int): {string}
+    local names = {}
+    for _, pat in ipairs(pats) do
+        for _, name in ipairs(names_bound(parser, pat, line)) do
+            if list_contains(names, name) then
+                parser:fail(`[line {line}] the name '{name}' is bound twice in one pattern`)
+            end
+            table.insert(names, name)
+        end
+    end
+    return names
+end
+
+-- The names the pattern binds, in the order they are written. Alternatives of
+-- an or-pattern have to bind the same names, and a name is bound once.
+names_bound = function(parser, pat, line: int): {string}
+    local k = pat.k
+    if k == "Bind" then
+        return { pat.name }
+    elseif k == "Any" or k == "Lit" or k == "Range" then
+        return {}
+    elseif k == "Variant" then
+        if pat.args == nil then return {} end
+        return names_bound_all(parser, pat.args, line)
+    elseif k == "Struct" then
+        local subs = {}
+        for i, field in ipairs(pat.fields) do
+            subs[i] = field.pat
+        end
+        return names_bound_all(parser, subs, line)
+    end
+    local alts = pat.alts
+    local first = names_bound(parser, alts[1], line)
+    for i = 2, #alts do
+        local names = names_bound(parser, alts[i], line)
+        local missing = nil
+        for _, n in ipairs(first) do
+            if not list_contains(names, n) then
+                missing = n
+                break
+            end
+        end
+        if missing == nil then
+            for _, n in ipairs(names) do
+                if not list_contains(first, n) then
+                    missing = n
+                    break
+                end
+            end
+        end
+        if missing != nil then
+            parser:fail(`[line {line}] every alternative of an or-pattern must bind the same names, but '{missing}' is not bound in all of them`)
+        end
+    end
+    return first
+end
+
+-- Whether the pattern fits every value: a name or `_`, or an or-pattern
+-- with one of those as an alternative.
+local function is_catch_all(pat): boolean
+    local k = pat.k
+    if k == "Bind" or k == "Any" then
+        return true
+    elseif k == "Or" then
+        for _, alt in ipairs(pat.alts) do
+            if is_catch_all(alt) then return true end
+        end
+    end
+    return false
+end
+
+-- Whether the pattern, or an alternative of it, names an enum variant.
+local function has_variant(pat): boolean
+    local k = pat.k
+    if k == "Variant" then
+        return true
+    elseif k == "Or" then
+        for _, alt in ipairs(pat.alts) do
+            if has_variant(alt) then return true end
+        end
+    end
+    return false
+end
+
+local function variable(name: string)
+    return Expr.Variable(name, NodeId.next())
+end
+
+local function extend_path(path: {any}, step): {any}
+    local inner = {}
+    for i, s in ipairs(path) do
+        inner[i] = s
+    end
+    table.insert(inner, step)
+    return inner
+end
+
+-- The part of the matched value `path` leads to.
+local function subject(root: string, path: {any})
+    local object = variable(root)
+    for _, step in ipairs(path) do
+        if step.kind == "field" then
+            object = Expr.Member(object, step.value, NodeId.next())
+        else
+            local index = ExprM.int(step.value)
+            object = Expr.Index(object, index, NodeId.next())
+        end
+    end
+    return object
+end
+
+local function binary(left, op, right)
+    return Expr.Binary(left, op, right, NodeId.next())
+end
+
+-- `left and right`, where a side that fits every value is left out.
+local function and_then(left, right)
+    if left != nil and right != nil then
+        return binary(left, BinOp.And, right)
+    end
+    return left ?? right
+end
+
+local function type_is(value, name: string)
+    local call = Expr.Call(variable("type"), { value }, NodeId.next())
+    return binary(call, BinOp.Eq, ExprM.string(name))
+end
+
+local lower
+
+local function lower_variant(parser, root: string, path: {any}, enum_name: string?, variant: string, args: {any}?, helpers)
+    local is_table = type_is(subject(root, path), "table")
+    local function variant_field(field: string)
+        return Expr.Member(subject(root, path), field, NodeId.next())
+    end
+    local check_variant = binary(variant_field("__variant"), BinOp.Eq, ExprM.string(variant))
+    local cond = binary(is_table, BinOp.And, check_variant)
+    if enum_name != nil then
+        local check_enum = binary(variant_field("__enum"), BinOp.Eq, ExprM.string(enum_name))
+        cond = binary(cond, BinOp.And, check_enum)
+    end
+    if args == nil then
+        -- `Config.size` may be a constant in a table instead of a variant, so
+        -- a value equal to it fits as well.
+        local direct = Expr.Member(variable(enum_name ?? ""), variant, NodeId.next())
+        return {
+            cond = binary(cond, BinOp.Or, binary(subject(root, path), BinOp.Eq, direct)),
+            binds = {},
+        }
+    end
+    local out_cond = cond
+    local out_binds = {}
+    for i, arg in ipairs(args) do
+        local inner = extend_path(path, { kind = "index", value = i })
+        local lowered = lower(parser, arg, root, inner, helpers)
+        out_cond = and_then(out_cond, lowered.cond)
+        for _, b in ipairs(lowered.binds) do
+            table.insert(out_binds, b)
+        end
+    end
+    return { cond = out_cond, binds = out_binds }
+end
+
+-- An or-pattern fits when any alternative does. A name it binds takes its
+-- value from the first alternative that fits, which a function picks.
+local function lower_or(parser, alts: {any}, root: string, path: {any}, helpers)
+    local start = parser:current_loc()
+    local lowered = {}
+    for i, alt in ipairs(alts) do
+        lowered[i] = lower(parser, alt, root, path, helpers)
+    end
+    -- One alternative that fits every value makes the whole pattern do so.
+    local all_have_cond = true
+    for _, alt in ipairs(lowered) do
+        if alt.cond == nil then
+            all_have_cond = false
+            break
+        end
+    end
+    local cond = nil
+    if all_have_cond and #lowered > 0 then
+        cond = lowered[1].cond
+        for i = 2, #lowered do
+            cond = binary(cond, BinOp.Or, lowered[i].cond)
+        end
+    end
+
+    local names = {}
+    for i, b in ipairs(lowered[1].binds) do
+        names[i] = b.name
+    end
+    local binds = {}
+    for _, name in ipairs(names) do
+        local branches = {}
+        for i, alt in ipairs(alts) do
+            local done = lowered[i]
+            local init = nil
+            for j, b in ipairs(done.binds) do
+                if b.name == name then
+                    init = b.init
+                    table.remove(done.binds, j)
+                    break
+                end
+            end
+            if init == nil then
+                init = ExprM.nil_()
+            end
+            local alt_cond = lower(parser, alt, root, path, helpers).cond
+            if alt_cond == nil then
+                alt_cond = ExprM.bool(true)
+            end
+            table.insert(branches, { condition = alt_cond, body = { helpers.return_one(init) } })
+        end
+        local last_branch = table.remove(branches)
+        local last = last_branch != nil and last_branch.body or {}
+        local first_cond, first_body
+        if #branches == 0 then
+            first_cond = ExprM.bool(true)
+            first_body = last
+        else
+            local first = table.remove(branches, 1)
+            first_cond = first.condition
+            first_body = first.body
+        end
+        local pick = StmtM.if_stmt(first_cond, first_body, branches, last, NodeId.next())
+        table.insert(binds, { name = name, init = helpers.call_on_the_spot(parser, { pick }, start) })
+    end
+    return { cond = cond, binds = binds }
+end
+
+lower = function(parser, pat, root: string, path: {any}, helpers)
+    local k = pat.k
+    if k == "Any" then
+        return { cond = nil, binds = {} }
+    elseif k == "Bind" then
+        return { cond = nil, binds = { { name = pat.name, init = subject(root, path) } } }
+    elseif k == "Lit" then
+        return { cond = binary(subject(root, path), BinOp.Eq, pat.expr), binds = {} }
+    elseif k == "Range" then
+        local above = binary(subject(root, path), BinOp.Ge, pat.lo)
+        local below = binary(subject(root, path), BinOp.Le, pat.hi)
+        local cond = binary(
+            type_is(subject(root, path), "number"),
+            BinOp.And,
+            binary(above, BinOp.And, below)
+        )
+        return { cond = cond, binds = {} }
+    elseif k == "Variant" then
+        return lower_variant(parser, root, path, pat.enum_name, pat.variant, pat.args, helpers)
+    elseif k == "Struct" then
+        local callee = pat.callee
+        local class = variable(callee[1] ?? "")
+        for i = 2, #callee do
+            class = Expr.Member(class, callee[i], NodeId.next())
+        end
+        local is_fn = Expr.Member(class, "is", NodeId.next())
+        local is_instance = Expr.Call(is_fn, { subject(root, path) }, NodeId.next())
+        local out_cond = is_instance
+        local out_binds = {}
+        for _, field in ipairs(pat.fields) do
+            local inner = extend_path(path, { kind = "field", value = field.name })
+            local lowered = lower(parser, field.pat, root, inner, helpers)
+            out_cond = and_then(out_cond, lowered.cond)
+            for _, b in ipairs(lowered.binds) do
+                table.insert(out_binds, b)
+            end
+        end
+        return { cond = out_cond, binds = out_binds }
+    end
+    return lower_or(parser, pat.alts, root, path, helpers)
+end
+
+-- Parses the pattern after `case` and lowers it: the condition that tells
+-- whether `match_var_name` fits, the locals that bind its names, and whether
+-- the pattern names a variant or fits every value.
+function CasePattern.parse_pattern_test(parser, match_var_name: string, helpers)
+    local line = parser:peek().line
+    local pat = parse_pattern(parser)
+    names_bound(parser, pat, line)
+    local lowered = lower(parser, pat, match_var_name, {}, helpers)
+    local stmts = {}
+    for _, bind in ipairs(lowered.binds) do
+        table.insert(stmts, Stmt.Local(bind.name, false, false, nil, bind.init, NodeId.next()))
+    end
+    local cond = lowered.cond
+    if cond == nil then
+        cond = ExprM.bool(true)
+    end
+    return cond, stmts, has_variant(pat), is_catch_all(pat)
+end
+
+return CasePattern

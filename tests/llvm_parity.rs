@@ -3206,7 +3206,7 @@ fn or_range_and_struct_patterns_match_the_vm() {
         .replace("\\t", "\t");
     check_extern_case(
         "match_patterns",
-        include_str!("fixtures/match_patterns.txt"),
+        include_str!("fixtures/match_patterns.nyk"),
         Expect::Output(Box::leak(expected.into_boxed_str())),
     );
 }
