@@ -136,4 +136,38 @@ return total, res";
         };
         assert_eq!(value.ty, NeyukiType::String);
     }
+
+    #[test]
+    fn test_thir_widens_reassignments_respects_any_and_mod_float() {
+        let code = "\
+local z = 1
+z = 2.5
+local x: any = \"5\"
+x = 2.5
+local a = 3.5
+local r = a % 2
+local function f(v)
+  return v % 2
+end
+return z, x, r, f";
+        let stmts = compile_source(code).expect("syntax error");
+        let hir = lower_ast(&stmts, None, OptLevel::O0);
+        let thir = lower_hir_to_thir(&hir);
+
+        let z = thir.bindings.iter().find(|b| b.name == "z").unwrap();
+        let x = thir.bindings.iter().find(|b| b.name == "x").unwrap();
+        let r = thir.bindings.iter().find(|b| b.name == "r").unwrap();
+        let f = thir.bindings.iter().find(|b| b.name == "f").unwrap();
+        assert_eq!(z.ty, NeyukiType::Number);
+        assert_eq!(x.ty, NeyukiType::Any);
+        assert_eq!(r.ty, NeyukiType::Float);
+        assert_eq!(
+            f.ty,
+            NeyukiType::Function {
+                params: vec![NeyukiType::Any],
+                return_type: Box::new(NeyukiType::Number),
+                is_vararg: false,
+            }
+        );
+    }
 }

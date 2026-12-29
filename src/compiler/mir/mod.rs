@@ -6,6 +6,7 @@ pub mod lower;
 pub mod opt;
 pub mod pretty;
 pub mod to_ir;
+pub mod typeck;
 
 pub use cfg::{
     BasicBlockData, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBody, MirConst, MirProgram,
@@ -16,6 +17,7 @@ pub use lower::lower_thir_to_mir;
 pub use opt::optimize_mir;
 pub use pretty::dump_mir;
 pub use to_ir::mir_to_ir;
+pub use typeck::infer_mir_types;
 
 #[cfg(test)]
 mod tests {

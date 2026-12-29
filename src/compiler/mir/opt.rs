@@ -119,7 +119,7 @@ fn eval_mir_binary(op: BinOp, lhs: &MirConst, rhs: &MirConst) -> Option<MirConst
     }
 }
 
-fn push_term_successors(term: &TerminatorKind, out: &mut Vec<BasicBlockId>) {
+pub(crate) fn push_term_successors(term: &TerminatorKind, out: &mut Vec<BasicBlockId>) {
     out.clear();
     match term {
         TerminatorKind::Goto(bb) => out.push(*bb),
@@ -587,6 +587,7 @@ pub fn optimize_mir(program: &mut MirProgram, opt_level: OptLevel) {
         return;
     }
     optimize_body(&mut program.main);
+    crate::compiler::mir::typeck::infer_mir_types(program);
 }
 
 #[cfg(test)]
