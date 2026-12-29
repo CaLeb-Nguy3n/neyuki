@@ -365,4 +365,40 @@ print(y, v, bump(), va(1))";
         assert!(main.contains(", i32 1, ptr %argv)"), "{}", main);
         assert!(!main.contains("ptr null)"), "{}", main);
     }
+
+    #[test]
+    fn test_known_recursive_function_uses_direct_calls_without_upval_argv_or_ret_buf() {
+        let code = "\
+local function fib(k)
+  if k < 2 then
+    return k
+  end
+  return fib(k - 1) + fib(k - 2)
+end
+print(fib(10))";
+        let ll = emit(code);
+        let fib_direct = function_body(&ll, "nyk_fn_0_0_fib.direct");
+        assert!(
+            fib_direct.contains("call fastcc %NykVal @nyk_fn_0_0_fib.direct(ptr %env, %NykVal"),
+            "{}",
+            fib_direct
+        );
+        assert!(!fib_direct.contains("__nyk_upval_get"), "{}", fib_direct);
+        assert!(!fib_direct.contains("__nyk_ret_buf"), "{}", fib_direct);
+        assert!(!fib_direct.contains("%argv"), "{}", fib_direct);
+        // Generic wrapper still exists for indirect callers.
+        assert!(
+            ll.contains("define i32 @nyk_fn_0_0_fib(ptr %env, ptr %args, i32 %argc)"),
+            "{}",
+            ll
+        );
+        // Reassigned locals fall back to dynamic dispatch.
+        let dyn_ll = emit(
+            "local f = function(x) return x + 1 end\n\
+             f = function(x) return x + 2 end\n\
+             print(f(5))",
+        );
+        let main = function_body(&dyn_ll, "nyk_main");
+        assert!(!main.contains(".direct("), "{}", main);
+    }
 }
