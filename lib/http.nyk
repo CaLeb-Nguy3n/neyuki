@@ -205,7 +205,7 @@ function http.query(params: {[string]: any}): string
         end
         table.insert(keys, key)
     end
-    table.sort(keys, function(a: string, b: string): boolean return a <= b end)
+    table.sort(keys, function(a: string, b: string): boolean return a < b end)
     local parts = {}
     for _, key in keys do
         table.insert(parts, __http_url_encode(key) .. "=" .. __http_url_encode(tostring(params[key])))
@@ -256,7 +256,9 @@ end
 
 -- Joins a host and a port into `host:port`, bracketing IPv6 literals.
 function hostPort(host: string, port: number): string
-    if (string.find(host, ":", 1, true) != nil) then host = "[" .. host .. "]" end
+    if (string.find(host, ":", 1, true) != nil and string.sub(host, 1, 1) != "[") then
+        host = "[" .. host .. "]"
+    end
     return host .. ":" .. tostring(port)
 end
 
@@ -377,7 +379,7 @@ function http.listen(options: ServerOptions | number | nil): Server
     local server = {}
     server.host = host
     server.port = port
-    server.url = "http://" .. host .. ":" .. tostring(port)
+    server.url = "http://" .. hostPort(host, port)
 
     function checkOpen()
         if (closed) then error("server on " .. server.url .. " is closed") end
@@ -1066,10 +1068,11 @@ local function stripPrefix(pathname: string, prefix: string): string?
     return nil
 end
 
-local function normalizePathname(rawPathname: string): (boolean, string)
-    if (#rawPathname == 0) then return true, "/" end
+local function normalizePathname(rawPathname: string): (boolean, string, {string}, boolean)
+    if (#rawPathname == 0) then return true, "/", {}, false end
     local hasTrailingSlash = #rawPathname > 1 and string.sub(rawPathname, #rawPathname, #rawPathname) == "/"
     local decodedSegs = {}
+    local pathSegs = {}
     local start = 1
     if (string.sub(rawPathname, 1, 1) == "/") then start = 2 end
     local len = #rawPathname
@@ -1085,16 +1088,19 @@ local function normalizePathname(rawPathname: string): (boolean, string)
         end
         if (#rawSeg > 0 and rawSeg != ".") then
             local okDec, dec = try(__http_path_decode, rawSeg)
-            if (not okDec) then return false, "" end
+            if (not okDec) then return false, "", {}, false end
             if (dec != ".") then
                 decodedSegs[#decodedSegs + 1] = dec
+                -- Keep decoded slashes escaped in `pathname` so `%2F` cannot
+                -- turn into a separator for prefix checks or static files.
+                pathSegs[#pathSegs + 1] = string.gsub(dec, "/", "%%2F")
             end
         end
     end
-    if (#decodedSegs == 0) then return true, "/" end
-    local norm = "/" .. table.concat(decodedSegs, "/")
+    if (#pathSegs == 0) then return true, "/", {}, hasTrailingSlash end
+    local norm = "/" .. table.concat(pathSegs, "/")
     if (hasTrailingSlash) then norm = norm .. "/" end
-    return true, norm
+    return true, norm, decodedSegs, hasTrailingSlash
 end
 
 local function splitSegments(path: string, strictSlash: boolean): {string}
@@ -1295,7 +1301,7 @@ function http.router(options: {[string]: any}?): {[string]: any}
         if (hasGet and not hasHead) then
             list[#list + 1] = "HEAD"
         end
-        table.sort(list, function(a: string, b: string): boolean return a <= b end)
+        table.sort(list, function(a: string, b: string): boolean return a < b end)
         return table.concat(list, ", ")
     end
 
@@ -1315,7 +1321,18 @@ function http.router(options: {[string]: any}?): {[string]: any}
     -- mounted as a sub-router, `fallbackNext` lets unmatched paths fall through.
     local function dispatch(ctx: any, fallbackNext: (() -> any)?): any
         local function runRoute(): any
-            local segs = splitSegments(ctx.pathname, strictSlash)
+            local segs
+            if (ctx._segments != nil and ctx.pathname == ctx._segPathname) then
+                segs = {}
+                for i = 1, #ctx._segments do
+                    segs[i] = ctx._segments[i]
+                end
+                if (strictSlash and ctx._trailingSlash and #segs > 0) then
+                    segs[#segs + 1] = ""
+                end
+            else
+                segs = splitSegments(ctx.pathname, strictSlash)
+            end
             local okDecode, matchedNode, captured = try(matchNode, rootNode, segs, 1, {})
             if (not okDecode) then
                 return { status = 400, body = "Bad Request" }
@@ -1377,15 +1394,30 @@ function http.router(options: {[string]: any}?): {[string]: any}
             end
 
             local savedPath = ctx.pathname
+            local savedSegs = ctx._segments
+            local savedSegPath = ctx._segPathname
             ctx.pathname = subPath
+            if (savedSegs != nil and savedPath == savedSegPath) then
+                local drop = #splitSegments(entry.prefix, false)
+                local subSegs = {}
+                for i = drop + 1, #savedSegs do
+                    subSegs[#subSegs + 1] = savedSegs[i]
+                end
+                ctx._segments = subSegs
+                ctx._segPathname = subPath
+            end
             local nextCalled = false
             local okMw, result = try(entry.fn, ctx, function()
                 if (nextCalled) then error("next() called multiple times") end
                 nextCalled = true
                 ctx.pathname = savedPath
+                ctx._segments = savedSegs
+                ctx._segPathname = savedSegPath
                 return runMiddleware(idx + 1)
             end)
             ctx.pathname = savedPath
+            ctx._segments = savedSegs
+            ctx._segPathname = savedSegPath
             if (not okMw) then error(result) end
             return normalizeReplyTable(result)
         end
@@ -1483,7 +1515,7 @@ function http.router(options: {[string]: any}?): {[string]: any}
             error("handle expects a Request from server:accept()")
         end
         local rawPathname, queryParams = request:query()
-        local okPath, pathname = normalizePathname(rawPathname)
+        local okPath, pathname, decodedSegs, hasTrailingSlash = normalizePathname(rawPathname)
         if (not okPath) then
             request:respond({ status = 400, body = "Bad Request" })
             return
@@ -1523,6 +1555,9 @@ function http.router(options: {[string]: any}?): {[string]: any}
             method = request.method,
             path = request.path,
             pathname = pathname,
+            _segments = decodedSegs,
+            _trailingSlash = hasTrailingSlash,
+            _segPathname = pathname,
             query = queryParams,
             headers = request.headers,
             body = request.body,

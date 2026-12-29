@@ -211,7 +211,7 @@ Sets a custom error handler `function(err, req)` for uncaught errors in middlewa
 
 ## Router:handle(request: Request): ()
 
-Dispatches a single accepted `Request` through the router's middleware and routes and sends its response. Calling `req:respond(reply)` directly inside a route or middleware flushes any pending `Set-Cookie` headers and session updates; `req:forward(target)` relays the upstream response directly as-is. When a handler raises an error (answered with a 500 or by `onError`), session changes made during that request are not saved. The request path is percent-decoded exactly once before middleware, mounts, routes and `http.static` see it.
+Dispatches a single accepted `Request` through the router's middleware and routes and sends its response. Calling `req:respond(reply)` directly inside a route or middleware flushes any pending `Set-Cookie` headers and session updates; `req:forward(target)` relays the upstream response directly as-is. When a handler raises an error (answered with a 500 or by `onError`), session changes made during that request are not saved. The request path is percent-decoded once before middleware, mounts, routes and `http.static` see it, while keeping encoded slashes (`%2F`) escaped in `req.pathname` so they stay within a single segment and do not act as path separators for prefix checks or `http.static`; `:param` and `*wildcard` route parameters receive the decoded `/` value.
 
 ## Router:serve(options: number | table?): never
 
