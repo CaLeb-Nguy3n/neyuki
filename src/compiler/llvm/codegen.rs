@@ -10,9 +10,65 @@ use crate::ast::op::{BinOp, UnOp};
 use crate::compiler::llvm::runtime::RuntimeMode;
 use crate::compiler::llvm::types::{LlvmTypeHint, format_llvm_cstring, sanitize_ident};
 use crate::compiler::mir::{
-    BasicBlockId, LocalId, MirBody, MirConst, MirProgram, MirSpreadSource, Operand, Place,
-    Projection, Rvalue, StatementKind, TerminatorKind,
+    BasicBlockId, LocalId, LocalKind, MirBody, MirConst, MirProgram, MirSpreadSource, Operand,
+    Place, Projection, Rvalue, StatementKind, TerminatorKind,
 };
+
+#[derive(Clone, Debug)]
+struct DirectFnInfo {
+    symbol: String,
+    num_params: u8,
+    has_upvalues: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KnownTarget {
+    Unassigned,
+    /// Provably holds a closure of `target_scope`. `self_env` is true only
+    /// when loaded inside `target_scope` from an upvalue pointing to its own
+    /// defining local in its immediate parent, so `%env` already matches.
+    Known {
+        target_scope: usize,
+        self_env: bool,
+    },
+    Dynamic,
+}
+
+impl KnownTarget {
+    fn join(self, other: Self) -> Self {
+        if self == other {
+            return self;
+        }
+        match (self, other) {
+            (Self::Unassigned, x) | (x, Self::Unassigned) => x,
+            (
+                Self::Known {
+                    target_scope: a,
+                    self_env: sa,
+                },
+                Self::Known {
+                    target_scope: b,
+                    self_env: sb,
+                },
+            ) if a == b => Self::Known {
+                target_scope: a,
+                self_env: sa && sb,
+            },
+            _ => Self::Dynamic,
+        }
+    }
+}
+
+/// Whether `body` has fixed arity and always returns a single value, so it can
+/// be entered via a direct `%NykVal (...)` fast path.
+fn is_direct_eligible(body: &MirBody) -> bool {
+    !body.is_vararg
+        && body.blocks.iter().all(|bb| match &bb.terminator {
+            TerminatorKind::Return(ops) => ops.len() <= 1,
+            TerminatorKind::SpreadReturn { .. } => false,
+            _ => true,
+        })
+}
 
 pub struct LlvmModuleCollector {
     pub string_literals: Vec<(String, String, usize)>,
@@ -27,6 +83,10 @@ pub struct LlvmModuleCollector {
     pub fn_names: HashMap<(usize, usize, usize), String>,
     /// Unique child scope ID allocated for each nested function.
     child_scopes: HashMap<(usize, usize, usize), usize>,
+    /// Nested functions eligible for direct `%NykVal` calls, by `(module, scope_id)`.
+    direct_fns: HashMap<(usize, usize), DirectFnInfo>,
+    /// Locals proven to hold a single closure target, by `(module, scope_id, local)`.
+    known_locals: HashMap<(usize, usize, LocalId), KnownTarget>,
     next_scope_id: usize,
 }
 
@@ -40,6 +100,8 @@ impl LlvmModuleCollector {
             field_sites: 0,
             fn_names: HashMap::new(),
             child_scopes: HashMap::new(),
+            direct_fns: HashMap::new(),
+            known_locals: HashMap::new(),
             next_scope_id: 1,
         }
     }
@@ -67,6 +129,7 @@ impl LlvmModuleCollector {
     /// Collects module `module` of the program (0 is the entry script).
     pub fn collect_program(&mut self, prog: &MirProgram, module: usize) {
         self.collect_body(&prog.main, module, 0);
+        self.analyze_known_callees(&prog.main, module);
     }
 
     fn collect_body(&mut self, body: &MirBody, module: usize, scope_id: usize) {
@@ -80,15 +143,253 @@ impl LlvmModuleCollector {
                 idx,
                 sanitize_ident(child.name.as_deref().unwrap_or("anon"))
             );
-            self.fn_names.insert((module, scope_id, idx), child_name);
+            self.fn_names
+                .insert((module, scope_id, idx), child_name.clone());
             self.child_scopes
                 .insert((module, scope_id, idx), child_scope);
+            if is_direct_eligible(child) {
+                self.direct_fns.insert(
+                    (module, child_scope),
+                    DirectFnInfo {
+                        symbol: child_name,
+                        num_params: child.num_params,
+                        has_upvalues: !child.upvalues.is_empty(),
+                    },
+                );
+            }
             self.collect_body(child, module, child_scope);
         }
         for bb in &body.blocks {
             for stmt in &bb.statements {
                 if let StatementKind::SetGlobal { name, .. } = &stmt.kind {
                     self.user_globals.insert(name.clone());
+                }
+            }
+        }
+    }
+
+    /// Computes which locals across `main` and its nested functions provably
+    /// hold a single closure target, tracking transitive upvalues and mutations.
+    fn analyze_known_callees(&mut self, main: &MirBody, module: usize) {
+        struct FlatScope<'a> {
+            scope_id: usize,
+            parent_scope: Option<usize>,
+            body: &'a MirBody,
+            upvalue_targets: Vec<Option<(usize, LocalId)>>,
+        }
+
+        fn flatten<'a>(
+            collector: &LlvmModuleCollector,
+            module: usize,
+            scope_id: usize,
+            parent_idx: Option<usize>,
+            body: &'a MirBody,
+            out: &mut Vec<FlatScope<'a>>,
+        ) {
+            let idx = out.len();
+            let parent_scope = parent_idx.map(|p| out[p].scope_id);
+            let upvalue_targets = match parent_idx {
+                Some(p) => body
+                    .upvalues
+                    .iter()
+                    .map(|u| {
+                        if u.in_stack {
+                            u.parent_local.map(|l| (p, l))
+                        } else {
+                            out[p]
+                                .upvalue_targets
+                                .get(u.index as usize)
+                                .copied()
+                                .flatten()
+                        }
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            out.push(FlatScope {
+                scope_id,
+                parent_scope,
+                body,
+                upvalue_targets,
+            });
+            for (fn_idx, child) in body.functions.iter().enumerate() {
+                if let Some(&child_scope) = collector.child_scopes.get(&(module, scope_id, fn_idx))
+                {
+                    flatten(collector, module, child_scope, Some(idx), child, out);
+                }
+            }
+        }
+
+        let mut scopes = Vec::new();
+        flatten(self, module, 0, None, main, &mut scopes);
+
+        let mut state: Vec<Vec<KnownTarget>> = scopes
+            .iter()
+            .map(|s| {
+                s.body
+                    .locals
+                    .iter()
+                    .map(|decl| {
+                        if decl.kind == LocalKind::Arg {
+                            KnownTarget::Dynamic
+                        } else {
+                            KnownTarget::Unassigned
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let eval_op = |state: &[Vec<KnownTarget>], fn_idx: usize, op: &Operand| -> KnownTarget {
+            match op {
+                Operand::Copy(p) | Operand::Move(p) if p.projections.is_empty() => state[fn_idx]
+                    .get(p.local.0 as usize)
+                    .copied()
+                    .unwrap_or(KnownTarget::Dynamic),
+                _ => KnownTarget::Dynamic,
+            }
+        };
+
+        let join_slot = |state: &mut [Vec<KnownTarget>],
+                         fn_idx: usize,
+                         local: LocalId,
+                         val: KnownTarget|
+         -> bool {
+            let lidx = local.0 as usize;
+            if let Some(slot) = state[fn_idx].get_mut(lidx) {
+                let next = slot.join(val);
+                if next != *slot {
+                    *slot = next;
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for fn_idx in 0..scopes.len() {
+                let scope_id = scopes[fn_idx].scope_id;
+                let parent_scope = scopes[fn_idx].parent_scope;
+                let body = scopes[fn_idx].body;
+                for bb in &body.blocks {
+                    for stmt in &bb.statements {
+                        match &stmt.kind {
+                            StatementKind::Assign(place, rvalue)
+                                if place.projections.is_empty() =>
+                            {
+                                let val = match rvalue {
+                                    Rvalue::Closure { fn_idx: child, .. } => self
+                                        .child_scopes
+                                        .get(&(module, scope_id, *child))
+                                        .copied()
+                                        .map_or(KnownTarget::Dynamic, |target_scope| {
+                                            KnownTarget::Known {
+                                                target_scope,
+                                                self_env: false,
+                                            }
+                                        }),
+                                    Rvalue::Use(op) => eval_op(&state, fn_idx, op),
+                                    Rvalue::Upvalue(up_idx) => {
+                                        if let Some((owner_idx, owner_local)) = scopes[fn_idx]
+                                            .upvalue_targets
+                                            .get(*up_idx as usize)
+                                            .copied()
+                                            .flatten()
+                                        {
+                                            let owner_val = state[owner_idx]
+                                                .get(owner_local.0 as usize)
+                                                .copied()
+                                                .unwrap_or(KnownTarget::Dynamic);
+                                            match owner_val {
+                                                KnownTarget::Known { target_scope, .. } => {
+                                                    let owner_scope = scopes[owner_idx].scope_id;
+                                                    let self_env = target_scope == scope_id
+                                                        && parent_scope == Some(owner_scope);
+                                                    KnownTarget::Known {
+                                                        target_scope,
+                                                        self_env,
+                                                    }
+                                                }
+                                                other => other,
+                                            }
+                                        } else {
+                                            KnownTarget::Dynamic
+                                        }
+                                    }
+                                    _ => KnownTarget::Dynamic,
+                                };
+                                if join_slot(&mut state, fn_idx, place.local, val) {
+                                    changed = true;
+                                }
+                            }
+                            StatementKind::SetUpval { index, value } => {
+                                if let Some((owner_idx, owner_local)) = scopes[fn_idx]
+                                    .upvalue_targets
+                                    .get(*index as usize)
+                                    .copied()
+                                    .flatten()
+                                {
+                                    let val = match eval_op(&state, fn_idx, value) {
+                                        KnownTarget::Known { target_scope, .. } => {
+                                            KnownTarget::Known {
+                                                target_scope,
+                                                self_env: false,
+                                            }
+                                        }
+                                        other => other,
+                                    };
+                                    if join_slot(&mut state, owner_idx, owner_local, val) {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            StatementKind::VarargMany(dsts) => {
+                                for &d in dsts {
+                                    if join_slot(&mut state, fn_idx, d, KnownTarget::Dynamic) {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    match &bb.terminator {
+                        TerminatorKind::Call { dsts, .. }
+                        | TerminatorKind::SpreadCall { dsts, .. } => {
+                            for &d in dsts {
+                                if join_slot(&mut state, fn_idx, d, KnownTarget::Dynamic) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        TerminatorKind::ForPrep { base, loop_var, .. } => {
+                            if join_slot(&mut state, fn_idx, *base, KnownTarget::Dynamic) {
+                                changed = true;
+                            }
+                            if join_slot(&mut state, fn_idx, *loop_var, KnownTarget::Dynamic) {
+                                changed = true;
+                            }
+                        }
+                        TerminatorKind::TForStep { vars, .. } => {
+                            for &v in vars {
+                                if join_slot(&mut state, fn_idx, v, KnownTarget::Dynamic) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        for (fn_idx, scope) in scopes.iter().enumerate() {
+            for (lidx, &target) in state[fn_idx].iter().enumerate() {
+                if matches!(target, KnownTarget::Known { .. }) {
+                    self.known_locals
+                        .insert((module, scope.scope_id, LocalId(lidx as u32)), target);
                 }
             }
         }
@@ -1013,7 +1314,240 @@ impl<'a> FunctionEmitter<'a> {
         }
     }
 
+    /// Resolves `callee` to a direct-call target when it is a local proven to
+    /// hold a single direct-eligible closure.
+    fn resolve_direct_call(&self, callee: &Operand) -> Option<(DirectFnInfo, bool)> {
+        let (Operand::Copy(place) | Operand::Move(place)) = callee else {
+            return None;
+        };
+        if !place.projections.is_empty() {
+            return None;
+        }
+        let KnownTarget::Known {
+            target_scope,
+            self_env,
+        } = self
+            .collector
+            .known_locals
+            .get(&(self.module, self.scope_id, place.local))
+            .copied()?
+        else {
+            return None;
+        };
+        let info = self
+            .collector
+            .direct_fns
+            .get(&(self.module, target_scope))?
+            .clone();
+        Some((info, self_env))
+    }
+
+    /// Finds pure callee temporaries (such as `fib`'s `Rvalue::Upvalue(0)`)
+    /// whose only reads are direct call sites that do not need their `%NykVal`
+    /// (because the callee captures nothing or reuses `%env`), so their loads
+    /// can be elided completely.
+    fn find_elidable_callee_temps(&self, body: &MirBody) -> HashSet<LocalId> {
+        let n = body.locals.len();
+        let mut total_reads = vec![0u32; n];
+        let mut direct_callee_reads = vec![0u32; n];
+        let mut pure_only = vec![true; n];
+
+        let bump = |counts: &mut [u32], local: LocalId| {
+            if let Some(slot) = counts.get_mut(local.0 as usize) {
+                *slot = slot.saturating_add(1);
+            }
+        };
+        fn mark_op(op: &Operand, counts: &mut [u32]) {
+            if let Operand::Copy(p) | Operand::Move(p) = op {
+                if let Some(slot) = counts.get_mut(p.local.0 as usize) {
+                    *slot = slot.saturating_add(1);
+                }
+                for proj in &p.projections {
+                    if let Projection::Index(idx) = proj {
+                        mark_op(idx, counts);
+                    }
+                }
+            }
+        }
+        fn mark_spread(src: &MirSpreadSource, counts: &mut [u32]) {
+            if let MirSpreadSource::Call {
+                callee,
+                args,
+                trailing,
+            } = src
+            {
+                mark_op(callee, counts);
+                for a in args {
+                    mark_op(a, counts);
+                }
+                if let Some(inner) = trailing {
+                    mark_spread(inner, counts);
+                }
+            }
+        }
+
+        for bb in &body.blocks {
+            for stmt in &bb.statements {
+                match &stmt.kind {
+                    StatementKind::Assign(place, rvalue) => {
+                        if place.projections.is_empty() {
+                            let is_pure_callee_load = matches!(rvalue, Rvalue::Upvalue(_))
+                                || matches!(
+                                    rvalue,
+                                    Rvalue::Use(Operand::Copy(p) | Operand::Move(p))
+                                        if p.projections.is_empty()
+                                );
+                            if !is_pure_callee_load
+                                && let Some(flag) = pure_only.get_mut(place.local.0 as usize)
+                            {
+                                *flag = false;
+                            }
+                        } else {
+                            bump(&mut total_reads, place.local);
+                            for proj in &place.projections {
+                                if let Projection::Index(idx) = proj {
+                                    mark_op(idx, &mut total_reads);
+                                }
+                            }
+                        }
+                        match rvalue {
+                            Rvalue::Use(op) => mark_op(op, &mut total_reads),
+                            Rvalue::BinaryOp { lhs, rhs, .. } => {
+                                mark_op(lhs, &mut total_reads);
+                                mark_op(rhs, &mut total_reads);
+                            }
+                            Rvalue::UnaryOp { src, .. } => mark_op(src, &mut total_reads),
+                            Rvalue::Closure { captures, .. } => {
+                                for &cap in captures.iter().flatten() {
+                                    bump(&mut total_reads, cap);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    StatementKind::SetGlobal { value, .. }
+                    | StatementKind::SetUpval { value, .. } => mark_op(value, &mut total_reads),
+                    StatementKind::AppendArray { table, value } => {
+                        bump(&mut total_reads, *table);
+                        mark_op(value, &mut total_reads);
+                    }
+                    StatementKind::CloseUpvals(vars) => {
+                        for &v in vars {
+                            bump(&mut total_reads, v);
+                        }
+                    }
+                    StatementKind::VarargMany(dsts) => {
+                        for &d in dsts {
+                            if let Some(flag) = pure_only.get_mut(d.0 as usize) {
+                                *flag = false;
+                            }
+                        }
+                    }
+                    StatementKind::DebugLocal { .. } | StatementKind::DebugScopeEnd { .. } => {}
+                }
+            }
+            match &bb.terminator {
+                TerminatorKind::Goto(_) | TerminatorKind::Unreachable => {}
+                TerminatorKind::SwitchBool { cond, .. } => mark_op(cond, &mut total_reads),
+                TerminatorKind::Call {
+                    dsts, callee, args, ..
+                } => {
+                    mark_op(callee, &mut total_reads);
+                    if let Some((info, self_env)) = self.resolve_direct_call(callee)
+                        && (!info.has_upvalues || self_env)
+                        && let Operand::Copy(p) | Operand::Move(p) = callee
+                        && p.projections.is_empty()
+                    {
+                        bump(&mut direct_callee_reads, p.local);
+                    }
+                    for a in args {
+                        mark_op(a, &mut total_reads);
+                    }
+                    for &d in dsts {
+                        if let Some(flag) = pure_only.get_mut(d.0 as usize) {
+                            *flag = false;
+                        }
+                    }
+                }
+                TerminatorKind::SpreadCall {
+                    dsts,
+                    callee,
+                    fixed_args,
+                    trailing,
+                    ..
+                } => {
+                    mark_op(callee, &mut total_reads);
+                    for a in fixed_args {
+                        mark_op(a, &mut total_reads);
+                    }
+                    mark_spread(trailing, &mut total_reads);
+                    for &d in dsts {
+                        if let Some(flag) = pure_only.get_mut(d.0 as usize) {
+                            *flag = false;
+                        }
+                    }
+                }
+                TerminatorKind::SpreadList { table, source, .. } => {
+                    bump(&mut total_reads, *table);
+                    mark_spread(source, &mut total_reads);
+                }
+                TerminatorKind::SpreadReturn { values, source } => {
+                    for v in values {
+                        mark_op(v, &mut total_reads);
+                    }
+                    mark_spread(source, &mut total_reads);
+                }
+                TerminatorKind::ForPrep {
+                    base,
+                    limit,
+                    step,
+                    loop_var,
+                    ..
+                } => {
+                    for &id in [base, limit, step, loop_var] {
+                        bump(&mut total_reads, id);
+                    }
+                }
+                TerminatorKind::ForLoop { base, .. } => bump(&mut total_reads, *base),
+                TerminatorKind::TForStep {
+                    base,
+                    state,
+                    ctrl,
+                    vars,
+                    ..
+                } => {
+                    for &id in [base, state, ctrl].into_iter().chain(vars.iter()) {
+                        bump(&mut total_reads, id);
+                    }
+                }
+                TerminatorKind::Return(ops) => {
+                    for op in ops {
+                        mark_op(op, &mut total_reads);
+                    }
+                }
+            }
+        }
+
+        let mut elidable = HashSet::new();
+        for (idx, decl) in body.locals.iter().enumerate() {
+            if decl.kind == LocalKind::Temp
+                && !self.boxed.contains(&decl.id)
+                && pure_only[idx]
+                && total_reads[idx] > 0
+                && total_reads[idx] == direct_callee_reads[idx]
+            {
+                elidable.insert(decl.id);
+            }
+        }
+        elidable
+    }
+
     pub fn emit_body(mut self, body: &MirBody, llvm_name: &str) -> String {
+        let is_direct = self.scope_id != 0
+            && self
+                .collector
+                .direct_fns
+                .contains_key(&(self.module, self.scope_id));
         // A local that a closure captures is shared with it, so it lives in
         // a heap cell instead of a stack slot.
         for bb in &body.blocks {
@@ -1023,6 +1557,7 @@ impl<'a> FunctionEmitter<'a> {
                 }
             }
         }
+        let skip_callee_temps = self.find_elidable_callee_temps(body);
         for bb in &body.blocks {
             if let TerminatorKind::ForPrep {
                 base,
@@ -1072,15 +1607,27 @@ impl<'a> FunctionEmitter<'a> {
             "@{}.closure = internal constant [1 x ptr] [ptr @{}]\n",
             llvm_name, llvm_name
         );
-        let _ = writeln!(
-            self.out,
-            "define i32 @{}(ptr %env, ptr %args, i32 %argc) {{",
-            llvm_name
-        );
+        let num_params = body.num_params as usize;
+        if is_direct {
+            let mut sig = String::from("ptr %env");
+            for i in 0..num_params {
+                let _ = write!(sig, ", %NykVal %arg_{}", i);
+            }
+            let _ = writeln!(
+                self.out,
+                "define internal fastcc %NykVal @{}.direct({}) {{",
+                llvm_name, sig
+            );
+        } else {
+            let _ = writeln!(
+                self.out,
+                "define i32 @{}(ptr %env, ptr %args, i32 %argc) {{",
+                llvm_name
+            );
+        }
         self.out.push_str("entry:\n");
         let entry_pos = self.out.len();
-        let num_params = body.num_params as usize;
-        if body.is_vararg {
+        if !is_direct && body.is_vararg {
             // `...` is what follows the named parameters in the arguments.
             let _ = writeln!(
                 self.out,
@@ -1093,6 +1640,9 @@ impl<'a> FunctionEmitter<'a> {
 
         // Allocate stack slots for all MIR locals so mem2reg/O1 can promote them cleanly.
         for decl in &body.locals {
+            if skip_callee_temps.contains(&decl.id) {
+                continue;
+            }
             let hint = LlvmTypeHint::from_neyuki(&decl.ty).ir_comment_name();
             let name = decl.name.as_deref().unwrap_or("tmp");
             let zero = self.tmp();
@@ -1134,15 +1684,22 @@ impl<'a> FunctionEmitter<'a> {
         // a missing one is nil.
         let mut arg_idx = 0usize;
         for decl in &body.locals {
-            if matches!(decl.kind, crate::compiler::mir::LocalKind::Arg) && arg_idx < num_params {
-                let arg = self.list_get("%args", "%argc", arg_idx);
-                self.store_local(decl.id, &arg);
+            if matches!(decl.kind, LocalKind::Arg) && arg_idx < num_params {
+                if is_direct {
+                    let arg = format!("%arg_{}", arg_idx);
+                    self.store_local(decl.id, &arg);
+                } else {
+                    let arg = self.list_get("%args", "%argc", arg_idx);
+                    self.store_local(decl.id, &arg);
+                }
                 arg_idx += 1;
             }
         }
 
         if let Some(first_bb) = body.blocks.first() {
             let _ = writeln!(self.out, "  br label %{}", Self::bb_name(first_bb.id));
+        } else if is_direct {
+            self.out.push_str("  ret %NykVal zeroinitializer\n");
         } else {
             self.out.push_str("  ret i32 0\n");
         }
@@ -1153,6 +1710,10 @@ impl<'a> FunctionEmitter<'a> {
             for stmt in &bb.statements {
                 match &stmt.kind {
                     StatementKind::Assign(place, rvalue) => {
+                        if place.projections.is_empty() && skip_callee_temps.contains(&place.local)
+                        {
+                            continue;
+                        }
                         let val = self.eval_rvalue(rvalue);
                         self.store_place(place, &val);
                     }
@@ -1246,12 +1807,52 @@ impl<'a> FunctionEmitter<'a> {
                     target,
                     ..
                 } => {
-                    let (c_val, argv, argc, _) = self.eval_call_parts(callee, args, None);
-                    let n = self.emit_call(&c_val, &argv, &argc, args);
-                    let vals = self.read_results(&n, dsts.len());
-                    self.store_call_results(dsts, &vals);
+                    if let Some((info, self_env)) = self.resolve_direct_call(callee) {
+                        let callee_env = if !info.has_upvalues {
+                            format!("{}.closure", info.symbol)
+                        } else if self_env {
+                            "%env".to_string()
+                        } else {
+                            let c_val = self.eval_operand(callee);
+                            let raw = self.tmp();
+                            let _ =
+                                writeln!(self.out, "  {} = extractvalue %NykVal {}, 1", raw, c_val);
+                            let env = self.tmp();
+                            let _ = writeln!(self.out, "  {} = inttoptr i64 {} to ptr", env, raw);
+                            env
+                        };
+                        let arg_vals: Vec<String> =
+                            args.iter().map(|a| self.eval_operand(a)).collect();
+                        let mut call_args = format!("ptr {}", callee_env);
+                        for i in 0..info.num_params as usize {
+                            let a = arg_vals
+                                .get(i)
+                                .map(String::as_str)
+                                .unwrap_or("zeroinitializer");
+                            let _ = write!(call_args, ", %NykVal {}", a);
+                        }
+                        let res = self.tmp();
+                        let _ = writeln!(
+                            self.out,
+                            "  {} = call fastcc %NykVal {}.direct({})",
+                            res, info.symbol, call_args
+                        );
+                        if let Some((&first, rest)) = dsts.split_first() {
+                            self.store_local(first, &res);
+                            for &extra in rest {
+                                self.store_local(extra, "zeroinitializer");
+                            }
+                        }
+                    } else {
+                        let (c_val, argv, argc, _) = self.eval_call_parts(callee, args, None);
+                        let n = self.emit_call(&c_val, &argv, &argc, args);
+                        let vals = self.read_results(&n, dsts.len());
+                        self.store_call_results(dsts, &vals);
+                    }
                     let _ = writeln!(self.out, "  br label %{}", Self::bb_name(*target));
                 }
+                // shortcut: SpreadCall still uses generic dispatch; upgrade if
+                // spread calls to known functions show up in profiles.
                 TerminatorKind::SpreadCall {
                     dsts,
                     callee,
@@ -1633,16 +2234,28 @@ impl<'a> FunctionEmitter<'a> {
                     );
                 }
                 TerminatorKind::Return(ops) => {
-                    // A bare `return` gives one nil, as in the VM.
-                    let vals: Vec<String> = if ops.is_empty() {
-                        vec!["zeroinitializer".to_string()]
+                    if is_direct {
+                        let val = ops
+                            .first()
+                            .map(|o| self.eval_operand(o))
+                            .unwrap_or_else(|| "zeroinitializer".to_string());
+                        let _ = writeln!(self.out, "  ret %NykVal {}", val);
                     } else {
-                        ops.iter().map(|o| self.eval_operand(o)).collect()
-                    };
-                    self.emit_return(&vals, None);
+                        // A bare `return` gives one nil, as in the VM.
+                        let vals: Vec<String> = if ops.is_empty() {
+                            vec!["zeroinitializer".to_string()]
+                        } else {
+                            ops.iter().map(|o| self.eval_operand(o)).collect()
+                        };
+                        self.emit_return(&vals, None);
+                    }
                 }
                 TerminatorKind::Unreachable => {
-                    self.emit_return(&["zeroinitializer".to_string()], None);
+                    if is_direct {
+                        self.out.push_str("  ret %NykVal zeroinitializer\n");
+                    } else {
+                        self.emit_return(&["zeroinitializer".to_string()], None);
+                    }
                 }
             }
         }
@@ -1656,6 +2269,33 @@ impl<'a> FunctionEmitter<'a> {
             );
         }
         self.out.insert_str(entry_pos, &self.entry_allocas);
+
+        if is_direct {
+            // Generic closure entrypoint used by indirect calls, `pcall`, and
+            // runtime callbacks.
+            let _ = writeln!(
+                self.out,
+                "\ndefine i32 @{}(ptr %env, ptr %args, i32 %argc) {{\nentry:",
+                llvm_name
+            );
+            let mut call_args = String::from("ptr %env");
+            for i in 0..num_params {
+                let _ = writeln!(
+                    self.out,
+                    "  %a{} = call %NykVal @__nyk_list_get(ptr %args, i32 %argc, i32 {})",
+                    i, i
+                );
+                let _ = write!(call_args, ", %NykVal %a{}", i);
+            }
+            let _ = writeln!(
+                self.out,
+                "  %res = call fastcc %NykVal @{}.direct({})\n  \
+                 %area = call ptr @__nyk_ret_buf(i32 1)\n  \
+                 store %NykVal %res, ptr %area\n  \
+                 ret i32 1\n}}",
+                llvm_name, call_args
+            );
+        }
 
         let mut combined = child_defs;
         combined.push_str(&self.out);

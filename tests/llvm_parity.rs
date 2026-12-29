@@ -4606,3 +4606,59 @@ print(table.concat(big_out, \",\"))
         Expect::SameAsVm,
     );
 }
+
+#[test]
+fn direct_calls_match_vm_across_recursion_closures_arity_and_reassignment() {
+    check_extern_case(
+        "direct_calls_parity",
+        "\
+local function fib(k)
+    if k < 2 then return k end
+    return fib(k - 1) + fib(k - 2)
+end
+print(fib(15))
+
+-- Recursive closure factory capturing distinct environments.
+local function make_adder(base)
+    local function add(n)
+        if n <= 0 then return base end
+        return add(n - 1) + 1
+    end
+    return add
+end
+local a10 = make_adder(10)
+local a20 = make_adder(20)
+print(a10(4), a20(4))
+
+-- Arity mismatch (missing args become nil, surplus args still evaluate) and extra result slots.
+local side = 0
+local function bump()
+    side += 1
+    return side
+end
+local function pair_sum(a, b)
+    return (a ?? 100) + (b ?? 200)
+end
+local r1, r2 = pair_sum(5)
+local r3 = pair_sum(1, 2, bump())
+print(r1, r2, r3, side)
+
+-- Reassigned function and upvalue mutation must stay dynamic.
+local f = function(x) return x + 1 end
+f = function(x) return x * 10 end
+print(f(3))
+
+local g = function(x) return x + 1 end
+local function swap_g()
+    g = function(x) return x + 50 end
+end
+swap_g()
+print(g(3))
+
+-- Indirect call through pcall still uses the generic wrapper.
+local ok, val = pcall(fib, 10)
+print(ok, val)
+",
+        Expect::SameAsVm,
+    );
+}
