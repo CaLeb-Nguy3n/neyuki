@@ -193,6 +193,16 @@ impl ModuleLoader {
         bytes: &[u8],
         requested_name: &str,
     ) -> Result<Rc<Proto>, String> {
+        self.compile_bytes_with_options(path, bytes, requested_name, crate::compiler::Options::RUN)
+    }
+
+    pub fn compile_bytes_with_options(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        requested_name: &str,
+        options: crate::compiler::Options,
+    ) -> Result<Rc<Proto>, String> {
         let path_buf = path.to_path_buf();
         if let Some(cached) = self.cache.get_proto(&path_buf) {
             return Ok(cached);
@@ -210,7 +220,7 @@ impl ModuleLoader {
                     crate::bytecode::deserialize::version_error(version)
                 ));
             };
-            Self::compile_source(&source_path, &source, requested_name)?
+            Self::compile_source(&source_path, &source, requested_name, options)?
         } else if bytes.starts_with(crate::bytecode::MAGIC)
             || path.extension().is_some_and(|ext| ext == "nykb")
         {
@@ -220,7 +230,7 @@ impl ModuleLoader {
                 .map_err(|e| format!("bytecode verification failed: {}", e))?;
             p
         } else {
-            Self::compile_source(path, bytes, requested_name)?
+            Self::compile_source(path, bytes, requested_name, options)?
         };
 
         let rc = Rc::new(proto);
@@ -228,15 +238,16 @@ impl ModuleLoader {
         Ok(rc)
     }
 
-    fn compile_source(path: &Path, bytes: &[u8], requested_name: &str) -> Result<Proto, String> {
+    fn compile_source(
+        path: &Path,
+        bytes: &[u8],
+        requested_name: &str,
+        options: crate::compiler::Options,
+    ) -> Result<Proto, String> {
         let src = std::str::from_utf8(bytes)
             .map_err(|_| format!("cannot read module '{}': invalid UTF-8", requested_name))?;
-        crate::compiler::compile_program(
-            src,
-            &path.to_string_lossy(),
-            crate::compiler::Options::RUN,
-        )
-        .map_err(|err| format!("in module '{}': {}", requested_name, err))
+        crate::compiler::compile_program(src, &path.to_string_lossy(), options)
+            .map_err(|err| format!("in module '{}': {}", requested_name, err))
     }
 }
 

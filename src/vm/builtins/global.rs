@@ -518,7 +518,12 @@ pub fn builtin_require(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String
         vm.permissions.check_read(&path.to_string_lossy())?;
     }
     let (resolved_path, bytes) = loader.read_located(&located)?;
-    let proto = loader.compile_bytes(&resolved_path, &bytes, pkg)?;
+    let compile_opts = if vm.dap.is_some() || vm.hook.is_some() {
+        crate::compiler::Options::DEBUG
+    } else {
+        crate::compiler::Options::RUN
+    };
+    let proto = loader.compile_bytes_with_options(&resolved_path, &bytes, pkg, compile_opts)?;
     // While the module runs, a `require` cycle back into it gets an empty
     // table instead of running it again (docs/modules.md, §3.2).
     let pending = Value::table(std::rc::Rc::new(std::cell::RefCell::new(
