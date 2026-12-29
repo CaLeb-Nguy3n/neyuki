@@ -135,8 +135,8 @@ assert(logged() == "y", "every value runs once before the error")
 ok = try(function() p["other"] = 1 end)
 assert(not ok, "instances stay sealed")
 assert(count(P { x = 1 }) == 1 and count(P { x = same(1) }) == 1, "one value")
-local nest = Q { v = P { x = P { x = same(4) }, y = 1 } }
-assert(nest.v.x.x == 4, "literals nest")
+local nest = Q { v = Q { id = 0, v = P { x = same(4), y = 1 } } }
+assert(nest.v.v.x == 4 and nest.v.v.y == 1, "literals nest")
 
 -- A replaced `new` or `__call` is respected
 struct R { x: number }

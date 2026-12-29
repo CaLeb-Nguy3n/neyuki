@@ -68,16 +68,28 @@ pub struct Member {
     pub children: Vec<Member>,
 }
 
-/// A `type` or `export type` declaration, or a `struct`, whose type is the
-/// record of its fields.
+/// What kind of type declaration a `TypeDecl` represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeKind {
+    Alias,
+    Struct,
+    Enum,
+}
+
+/// A `type` or `export type` declaration, a `struct` (whose type is the record
+/// of its fields), or an `enum` (whose variants are values or constructors).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeDecl {
     pub name: String,
     pub ty: String,
     pub exported: bool,
-    pub is_struct: bool,
+    pub kind: TypeKind,
     pub doc: String,
     pub pos: Pos,
+    /// Methods written for a `struct`: `function S:m()` and `function S.m()`.
+    pub methods: Vec<Member>,
+    /// Variants of an `enum`.
+    pub variants: Vec<Member>,
 }
 
 /// What a file exports.
@@ -311,16 +323,80 @@ impl Extractor<'_> {
             .iter()
             .filter_map(|stmt| match stmt {
                 Stmt::Local { name, id, .. } => {
-                    let decl = self.matches.get_struct(*id)?;
-                    let at = &decl.name_span.start;
-                    let offset = self.offset(at.line, at.column)?;
+                    if let Some(decl) = self.matches.get_struct(*id) {
+                        let at = &decl.name_span.start;
+                        let offset = self.offset(at.line, at.column)?;
+                        return Some(TypeDecl {
+                            name: name.clone(),
+                            ty: decl.record_type(),
+                            exported: decl.exported,
+                            kind: TypeKind::Struct,
+                            doc: self.docs_above(offset),
+                            pos: self.pos(offset, name.len()),
+                            methods: self.table_members(stmts, name),
+                            variants: Vec::new(),
+                        });
+                    }
+                    let decl = self.matches.get_enum(*id)?;
+                    let stmt_start = self.start_of(*id)?;
+                    let offset = self
+                        .find_name(stmt_start, name, false)
+                        .unwrap_or(stmt_start);
+                    let variants_text: Vec<String> = decl
+                        .variants
+                        .iter()
+                        .map(|variant| {
+                            if variant.fields.is_empty() {
+                                variant.name.clone()
+                            } else {
+                                format!("{}({})", variant.name, variant.fields.join(", "))
+                            }
+                        })
+                        .collect();
+                    let ty = if variants_text.is_empty() {
+                        "{}".to_string()
+                    } else {
+                        format!("{{ {} }}", variants_text.join(", "))
+                    };
+                    let variants = decl
+                        .variants
+                        .iter()
+                        .map(|variant| {
+                            let (kind, params) = if variant.fields.is_empty() {
+                                (EntryKind::Value, Vec::new())
+                            } else {
+                                let params = variant
+                                    .fields
+                                    .iter()
+                                    .map(|field| Param {
+                                        name: field.clone(),
+                                        ty: "any".to_string(),
+                                        optional: false,
+                                        label: field.clone(),
+                                    })
+                                    .collect();
+                                (EntryKind::Function, params)
+                            };
+                            Member {
+                                name: variant.name.clone(),
+                                kind,
+                                params,
+                                returns: decl.name.clone(),
+                                doc: String::new(),
+                                pos: Some(self.pos(offset, name.len())),
+                                children: Vec::new(),
+                            }
+                        })
+                        .collect();
                     Some(TypeDecl {
                         name: name.clone(),
-                        ty: decl.record_type(),
+                        ty,
                         exported: decl.exported,
-                        is_struct: true,
-                        doc: self.docs_above(offset),
+                        kind: TypeKind::Enum,
+                        doc: self.docs_above(stmt_start),
                         pos: self.pos(offset, name.len()),
+                        methods: Vec::new(),
+                        variants,
                     })
                 }
                 Stmt::TypeAlias {
@@ -335,9 +411,11 @@ impl Extractor<'_> {
                         name: name.clone(),
                         ty: ty.clone(),
                         exported: *exported,
-                        is_struct: false,
+                        kind: TypeKind::Alias,
                         doc: self.docs_above(offset),
                         pos: self.pos(offset, name.len()),
+                        methods: Vec::new(),
+                        variants: Vec::new(),
                     })
                 }
                 _ => None,
@@ -790,27 +868,19 @@ fn member_entry(member: &Member, full_name: String, display_prefix: &str) -> Ent
 }
 
 fn type_entry(decl: &TypeDecl, full_name: String) -> Entry {
+    let export = if decl.exported { "export " } else { "" };
+    let signature = match decl.kind {
+        TypeKind::Struct => format!("{export}struct {} {}", decl.name, decl.ty),
+        TypeKind::Enum => format!("{export}enum {} {}", decl.name, decl.ty),
+        TypeKind::Alias => format!("{export}type {} = {}", decl.name, decl.ty),
+    };
     Entry {
         name: full_name,
         kind: EntryKind::Value,
         owner: None,
         params: Vec::new(),
         returns: decl.ty.clone(),
-        signature: if decl.is_struct {
-            format!(
-                "{}struct {} {}",
-                if decl.exported { "export " } else { "" },
-                decl.name,
-                decl.ty
-            )
-        } else {
-            format!(
-                "{}type {} = {}",
-                if decl.exported { "export " } else { "" },
-                decl.name,
-                decl.ty
-            )
-        },
+        signature,
         doc: decl.doc.clone(),
         page: String::new(),
     }
@@ -1387,6 +1457,21 @@ impl MemberSource for ProjectSource<'_> {
             {
                 return Some(type_entry(decl, name.to_string()));
             }
+            // A struct method (`@m0.Point:len`) or enum variant (`@m0.Shape.Circle`).
+            if path.len() == 2
+                && let Some(decl) = shape.types.iter().find(|decl| decl.name == *first)
+            {
+                if name.contains(':')
+                    && let Some(method) = decl.methods.iter().find(|m| m.name == path[1])
+                {
+                    return Some(member_entry(method, name.to_string(), &decl.name));
+                }
+                if decl.kind == TypeKind::Enum
+                    && let Some(variant) = decl.variants.iter().find(|v| v.name == path[1])
+                {
+                    return Some(member_entry(variant, name.to_string(), &decl.name));
+                }
+            }
             // A field of a record type: `@m0.Options.name`.
             let (field, owner_path) = path.split_last()?;
             let fields = type_fields_at(&shape.types, owner_path)?;
@@ -1396,11 +1481,28 @@ impl MemberSource for ProjectSource<'_> {
                 .find(|entry| entry.name == name);
         }
         // Types of the document and of bundled modules.
+        if let Some((owner, method_name)) = name.rsplit_once(':') {
+            let parts: Vec<&str> = owner.split('.').collect();
+            let (types, path) = self.types_for(&parts)?;
+            if path.len() == 1
+                && let Some(decl) = types.iter().find(|decl| decl.name == path[0])
+                && let Some(method) = decl.methods.iter().find(|m| m.name == method_name)
+            {
+                return Some(member_entry(method, name.to_string(), &decl.name));
+            }
+        }
         let parts: Vec<&str> = name.split('.').collect();
         let (types, path) = self.types_for(&parts)?;
         if path.len() == 1 {
             let decl = types.iter().find(|decl| decl.name == path[0])?;
             return Some(type_entry(decl, name.to_string()));
+        }
+        if path.len() == 2
+            && let Some(decl) = types.iter().find(|decl| decl.name == path[0])
+            && decl.kind == TypeKind::Enum
+            && let Some(variant) = decl.variants.iter().find(|v| v.name == path[1])
+        {
+            return Some(member_entry(variant, name.to_string(), &decl.name));
         }
         let (field, owner_path) = path.split_last()?;
         let fields = type_fields_at(&types, owner_path)?;
@@ -1444,21 +1546,83 @@ impl MemberSource for ProjectSource<'_> {
                     })
                     .collect();
             }
+            if path.len() == 1
+                && let Some(decl) = shape.types.iter().find(|decl| decl.name == path[0])
+                && decl.kind == TypeKind::Enum
+            {
+                return decl
+                    .variants
+                    .iter()
+                    .map(|variant| {
+                        member_entry(variant, format!("{namespace}.{}", variant.name), &decl.name)
+                    })
+                    .collect();
+            }
             return type_fields_at(&shape.types, &path)
                 .map(|fields| field_entries(fields, namespace))
                 .unwrap_or_default();
         }
         let parts: Vec<&str> = namespace.split('.').collect();
         match self.types_for(&parts) {
-            Some((types, path)) => type_fields_at(&types, path)
-                .map(|fields| field_entries(fields, namespace))
-                .unwrap_or_default(),
+            Some((types, path)) => {
+                if path.len() == 1
+                    && let Some(decl) = types.iter().find(|decl| decl.name == path[0])
+                    && decl.kind == TypeKind::Enum
+                {
+                    return decl
+                        .variants
+                        .iter()
+                        .map(|variant| {
+                            member_entry(
+                                variant,
+                                format!("{namespace}.{}", variant.name),
+                                &decl.name,
+                            )
+                        })
+                        .collect();
+                }
+                type_fields_at(&types, path)
+                    .map(|fields| field_entries(fields, namespace))
+                    .unwrap_or_default()
+            }
             None => Vec::new(),
         }
     }
 
     fn type_methods(&self, type_name: &str) -> Vec<Entry> {
-        self.api.type_methods(type_name)
+        let methods = self.api.type_methods(type_name);
+        if !methods.is_empty() {
+            return methods;
+        }
+        if let Some((index, path)) = split_key(type_name) {
+            if path.len() == 1
+                && let Some((_, shape)) = self.module(index)
+                && let Some(decl) = shape.types.iter().find(|decl| decl.name == path[0])
+            {
+                return decl
+                    .methods
+                    .iter()
+                    .filter(|m| m.kind == EntryKind::Method)
+                    .map(|m| member_entry(m, format!("{type_name}:{}", m.name), &decl.name))
+                    .collect();
+            }
+            return Vec::new();
+        }
+        let parts: Vec<&str> = type_name.split('.').collect();
+        let Some((types, path)) = self.types_for(&parts) else {
+            return Vec::new();
+        };
+        if path.len() != 1 {
+            return Vec::new();
+        }
+        let Some(decl) = types.iter().find(|decl| decl.name == path[0]) else {
+            return Vec::new();
+        };
+        decl.methods
+            .iter()
+            .filter(|m| m.kind == EntryKind::Method)
+            .map(|m| member_entry(m, format!("{type_name}:{}", m.name), &decl.name))
+            .collect()
     }
 
     fn type_names(&self) -> Vec<String> {
@@ -1523,6 +1687,13 @@ impl MemberSource for ProjectSource<'_> {
                     .iter()
                     .find(|decl| decl.name == path[0])
                     .map(|decl| decl.pos)
+            } else if path.len() == 2 && name.contains(':') {
+                shape
+                    .types
+                    .iter()
+                    .find(|decl| decl.name == path[0])
+                    .and_then(|decl| decl.methods.iter().find(|m| m.name == path[1]))
+                    .and_then(|method| method.pos)
             } else {
                 None
             }

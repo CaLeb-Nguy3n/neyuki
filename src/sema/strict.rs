@@ -20,6 +20,7 @@ use crate::ast::ty::TypeExpr;
 use crate::diagnostics::diagnostic::Diagnostic;
 use crate::diagnostics::error_code::ErrorCode;
 use crate::diagnostics::span::Span;
+use crate::lsp::api::MemberSource;
 use crate::sema::analyzer::SemanticAnalyzer;
 use crate::sema::modules::Qualified;
 use crate::sema::symbol::SymbolKind;
@@ -37,7 +38,7 @@ fn closed_fields(ty: &NeyukiType) -> Option<&[(String, NeyukiType)]> {
 }
 
 /// `T?` is accessed as `T` once it is known to be there.
-fn strip_optional(ty: NeyukiType) -> NeyukiType {
+pub(super) fn strip_optional(ty: NeyukiType) -> NeyukiType {
     match ty {
         NeyukiType::Optional(inner) => strip_optional(*inner),
         other => other,
@@ -49,7 +50,7 @@ impl<'a> SemanticAnalyzer<'a> {
     /// known from annotations alone: a variable or parameter that has one,
     /// or a field or element of such a value. Inferred types (of table
     /// literals, call results) are not declared and give `None`.
-    fn declared_type_of(&self, expr: &Expr) -> Option<(NeyukiType, String)> {
+    pub(super) fn declared_type_of(&self, expr: &Expr) -> Option<(NeyukiType, String)> {
         match expr {
             Expr::Paren { expr, .. } => self.declared_type_of(expr),
             Expr::Variable { name, .. } => {
@@ -188,6 +189,16 @@ impl<'a> SemanticAnalyzer<'a> {
             return true;
         }
         if name.eq_ignore_ascii_case("function") {
+            return true;
+        }
+        if matches!(
+            name,
+            "File" | "FileInfo" | "Forward" | "Process" | "Request" | "Response" | "Server"
+        ) || crate::lsp::api::api()
+            .type_names()
+            .iter()
+            .any(|t| t == name)
+        {
             return true;
         }
         !matches!(
@@ -382,6 +393,29 @@ mod tests {
     fn unknown_names_inside_a_type_declaration_are_errors() {
         let diags = run("type A = { b: Missing }\nlocal a: A = nil\nreturn a", true);
         assert_eq!(with_code(&diags, ErrorCode::E0007).len(), 1, "{diags:?}");
+    }
+
+    #[test]
+    fn strict_mode_checks_optional_chaining_and_allows_stdlib_types() {
+        let code = "\
+type R = { name: string }
+local r: R? = nil
+local bad = r?.nmae
+local ok = r?.name
+local l: Logger? = nil
+local c: Connection? = nil
+local s: SingleInstance? = nil
+local u: UdpSocket? = nil
+local w: WebSocketServer? = nil
+local f: File? = nil
+local res: Response? = nil
+local rt: Router? = nil
+local p: Process? = nil
+return bad, ok, l, c, s, u, w, f, res, rt, p
+";
+        let diags = run(code, true);
+        assert_eq!(with_code(&diags, ErrorCode::E0006).len(), 1, "{diags:?}");
+        assert!(with_code(&diags, ErrorCode::E0007).is_empty(), "{diags:?}");
     }
 
     #[test]

@@ -68,20 +68,41 @@ impl<'a> SemanticAnalyzer<'a> {
         Some(decl)
     }
 
-    /// The type of `Enum.Variant` (a variant without fields), or of
-    /// `Enum.Variant(...)`, when `expr` is one. `call` says which is asked
-    /// for: a variant with fields is a constructor, so naming it alone is not
-    /// a value of the enum.
+    /// The type of `Enum.Variant` (a variant without fields), of
+    /// `Enum.Variant(...)`, or their module-qualified `mod.Enum.Variant`
+    /// forms, when `expr` is one. `call` says which is asked for: a variant
+    /// with fields is a constructor, so naming it alone is not a value of the
+    /// enum.
     pub(super) fn enum_value_type(&self, expr: &Expr, call: bool) -> Option<NeyukiType> {
         let Expr::Member { object, field, .. } = expr else {
             return None;
         };
-        let Expr::Variable { name, .. } = object.as_ref() else {
-            return None;
+        let (canonical, decl) = match object.as_ref() {
+            Expr::Variable { name, .. } => (name.clone(), self.enum_with_type(name)?),
+            Expr::Member {
+                object: mod_obj,
+                field: enum_name,
+                ..
+            } => {
+                let Expr::Variable { name: mod_name, .. } = mod_obj.as_ref() else {
+                    return None;
+                };
+                self.resolve_module_enum(&format!("{mod_name}.{enum_name}"))?
+            }
+            _ => return None,
         };
-        let decl = self.enum_with_type(name)?;
         let variant = decl.variant(field)?;
-        (variant.fields.is_empty() != call).then(|| NeyukiType::Custom(name.clone()))
+        (variant.fields.is_empty() != call).then_some(NeyukiType::Custom(canonical))
+    }
+
+    /// Whether `ty` is or contains a nominal type (a struct or an enum).
+    fn contains_nominal(&self, ty: &NeyukiType) -> bool {
+        match ty {
+            NeyukiType::Custom(name) => self.is_nominal(name),
+            NeyukiType::Optional(inner) => self.contains_nominal(inner),
+            NeyukiType::Union(variants) => variants.iter().any(|v| self.contains_nominal(v)),
+            _ => false,
+        }
     }
 
     /// Whether `name` is the name of a struct or an enum, which only values
@@ -135,6 +156,16 @@ impl<'a> SemanticAnalyzer<'a> {
                 }
                 _ => false,
             },
+            NeyukiType::Nil
+            | NeyukiType::Boolean
+            | NeyukiType::Int
+            | NeyukiType::Float
+            | NeyukiType::Number
+            | NeyukiType::String
+            | NeyukiType::Function { .. }
+            | NeyukiType::Buffer
+            | NeyukiType::Thread
+            | NeyukiType::Array(_) => self.contains_nominal(got),
             _ => false,
         }
     }
@@ -296,5 +327,21 @@ return area(a), area(c), d, e, f, g, any_of, area(Shape.Empty)
             errors_of("local export = { n = 1 }\nreturn export.n"),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn nominal_values_cannot_be_assigned_to_primitives() {
+        let src = "\
+struct Point { x: number }
+enum Flag { On, Off }
+local n: number = Point { x = 1 }
+local s: string = Flag.On
+local u: number | string = Point { x = 1 }
+local t: table = Point { x = 1 }
+local ok: number | Point = Point { x = 1 }
+return n, s, u, t, ok
+";
+        let errs = errors_of(src);
+        assert_eq!(errs.len(), 3, "{errs:?}");
     }
 }

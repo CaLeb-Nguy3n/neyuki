@@ -293,10 +293,16 @@ impl NeyukiType {
             return NeyukiType::Number;
         }
         if *self == NeyukiType::Nil {
-            return NeyukiType::Optional(Box::new(other.clone()));
+            return match other {
+                NeyukiType::Optional(_) => other.clone(),
+                _ => NeyukiType::Optional(Box::new(other.clone())),
+            };
         }
         if *other == NeyukiType::Nil {
-            return NeyukiType::Optional(Box::new(self.clone()));
+            return match self {
+                NeyukiType::Optional(_) => self.clone(),
+                _ => NeyukiType::Optional(Box::new(self.clone())),
+            };
         }
         NeyukiType::Union(vec![self.clone(), other.clone()])
     }
