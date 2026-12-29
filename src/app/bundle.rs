@@ -51,6 +51,24 @@ pub const TRAILER_LEN: u64 = 16;
 /// Caps that keep a damaged index from allocating without bound.
 const MAX_STRING: u32 = 64 * 1024;
 const MAX_ENTRIES: u32 = 1 << 20;
+/// Caps on decompressed payload sizes to block deflate bombs.
+pub(crate) const MAX_FILE_SIZE: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_SIZE: u64 = 1024 * 1024 * 1024;
+
+/// Checks that a single entry and running total stay within the bundle size
+/// limits, returning the updated total.
+pub(crate) fn check_entry_size(path: &str, size: u64, total: u64) -> Result<u64, String> {
+    if size > MAX_FILE_SIZE {
+        return Err(format!(
+            "bundle entry '{}' exceeds maximum size of {} bytes",
+            path, MAX_FILE_SIZE
+        ));
+    }
+    total
+        .checked_add(size)
+        .filter(|&next| next <= MAX_TOTAL_SIZE)
+        .ok_or_else(|| "bundle uncompressed size exceeds limit".to_string())
+}
 
 /// Normalizes a path inside a bundle: `\` and `/` both separate, empty and
 /// `.` components are dropped, so `./assets//logo.png` and
@@ -135,13 +153,15 @@ pub fn pack(
     files: &[(String, Vec<u8>)],
 ) -> Result<Vec<u8>, String> {
     let mut seen = BTreeSet::new();
-    for (path, _) in files {
+    let mut total_size = 0u64;
+    for (path, data) in files {
         if normalize(path).as_deref() != Some(path.as_str()) {
             return Err(format!("invalid path in bundle: '{}'", path));
         }
         if !seen.insert(path.as_str()) {
             return Err(format!("'{}' is in the bundle twice", path));
         }
+        total_size = check_entry_size(path, data.len() as u64, total_size)?;
     }
     let mut out = Vec::new();
     out.extend_from_slice(PAYLOAD_MAGIC);
@@ -317,6 +337,7 @@ fn read_index<R: Read>(reader: R, payload_len: u64) -> Result<Index, String> {
     let base = input.consumed;
     let mut files = BTreeMap::new();
     let mut offset = 0u64;
+    let mut total_size = 0u64;
     for (path, method, stored, size) in entries {
         if normalize(&path).as_deref() != Some(path.as_str()) {
             return Err(format!("bundle holds an invalid path: '{}'", path));
@@ -329,6 +350,7 @@ fn read_index<R: Read>(reader: R, payload_len: u64) -> Result<Index, String> {
         if !plausible {
             return Err(format!("bundle index is damaged at '{}'", path));
         }
+        total_size = check_entry_size(&path, size, total_size)?;
         let end = offset
             .checked_add(stored)
             .filter(|end| base.checked_add(*end).is_some_and(|e| e <= payload_len))
@@ -353,13 +375,19 @@ fn decode(entry: FileEntry, stored: Vec<u8>) -> io::Result<Vec<u8>> {
     if entry.method == STORED {
         return Ok(stored);
     }
+    if entry.size > MAX_FILE_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bundled file exceeds maximum size",
+        ));
+    }
     let size = usize::try_from(entry.size).map_err(io::Error::other)?;
     // A damaged index can still claim up to MAX_DEFLATE_RATIO × stored, so
     // the buffer only grows that far if the stream really inflates to it.
     let mut out = Vec::with_capacity(size.min(stored.len().saturating_mul(8)));
     // One byte past the size, so a stream that inflates further is caught.
     DeflateDecoder::new(&stored[..])
-        .take(entry.size + 1)
+        .take(entry.size.saturating_add(1))
         .read_to_end(&mut out)?;
     if out.len() != size {
         return Err(io::Error::new(

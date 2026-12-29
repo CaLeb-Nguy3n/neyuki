@@ -40,10 +40,13 @@ impl TargetSpec {
 }
 
 /// Validates a user-supplied `--target` triple so it cannot break or inject
-/// into LLVM IR headers or be misinterpreted as a clang option.
+/// into LLVM IR headers, traverse directories, or be misinterpreted as a clang
+/// option.
 pub fn validate_triple(triple: &str) -> Result<(), String> {
     if triple.is_empty()
-        || triple.starts_with('-')
+        || !triple.as_bytes()[0].is_ascii_alphanumeric()
+        || triple.ends_with('.')
+        || triple.contains("..")
         || !triple
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
@@ -118,6 +121,20 @@ fn parse_target_lines(ir: &str) -> Option<TargetSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_validate_triple_rejects_traversal_and_bad_chars() {
+        for bad in ["", ".", "..", ".a", "a.", "a..b", "../x", "-foo", "a/b"] {
+            assert!(validate_triple(bad).is_err(), "expected err for {bad:?}");
+        }
+        for ok in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin23.1",
+            "x86_64-pc-windows-msvc",
+        ] {
+            assert!(validate_triple(ok).is_ok(), "expected ok for {ok:?}");
+        }
+    }
 
     #[test]
     fn test_parse_target_lines_reads_clang_output() {
