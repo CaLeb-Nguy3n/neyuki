@@ -175,8 +175,8 @@ function fs.copy(from: string, to: string): number
     return __fs_copy(from, to)
 end
 
--- `{ size, isDir, isFile, readonly, modified, created }` for a path, or nil
--- when nothing is there. Times are seconds since the Unix epoch.
+-- `{ size, isDir, isFile, isSymlink, readonly, modified, created }` for a path,
+-- or nil when nothing is there. Times are seconds since the Unix epoch.
 function fs.info(path: string): FileInfo?
     checkString(path, "path")
     return __fs_info(path)
@@ -189,7 +189,8 @@ function fs.isFile(path: string): boolean
 end
 
 -- Every file under a directory, as paths relative to it joined with "/",
--- in sorted order. Directories themselves are not listed.
+-- in sorted order. Directories themselves are not listed, and symlinked
+-- directories are not entered.
 function fs.walk(path: string): {string}
     checkString(path, "path")
     if (not __fs_isdir(path)) then error("`" .. path .. "` is not a directory") end
@@ -198,8 +199,11 @@ function fs.walk(path: string): {string}
         for _, name in __fs_list(dir) do
             local full = fs.join(dir, name)
             local relative = prefix .. name
-            if (__fs_isdir(full)) then
-                visit(full, relative .. "/")
+            local info = __fs_info(full)
+            if (info != nil and info.isDir) then
+                if (not info.isSymlink) then
+                    visit(full, relative .. "/")
+                end
             else
                 found[#found + 1] = relative
             end
