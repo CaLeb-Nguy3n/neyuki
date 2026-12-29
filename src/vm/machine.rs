@@ -44,6 +44,16 @@ pub struct CoroutineState {
     pub resume_error: Option<String>,
 }
 
+/// Caller execution state put aside on [`VM`] while a resumed coroutine runs,
+/// so GC root marking always sees the caller's stack, frames, and parked
+/// upvalues.
+pub(crate) struct SavedCaller {
+    pub stack: Vec<Value>,
+    pub frames: Vec<CallFrame>,
+    pub open_upvalues: Vec<ParkedUpvalue>,
+    pub co_id: Option<usize>,
+}
+
 /// A `debug.sethook` hook. `None` means no hook is set, in which case event
 /// checks cost a single predictable branch.
 #[derive(Clone)]
@@ -110,6 +120,10 @@ pub struct VM {
     /// while it runs. Each resume nests the Rust stack like a call does, so
     /// they count toward `max_call_depth`.
     pub frames_below: usize,
+    /// Suspended caller stacks, frames, and parked upvalues for active
+    /// `coroutine.resume` invocations, kept on `VM` so GC root tracing sees
+    /// every object reachable from resuming callers.
+    pub(crate) saved_callers: Vec<SavedCaller>,
     /// Active `debug.sethook` hook, if any.
     pub hook: Option<DebugHook>,
     /// True while a hook function itself runs: hooks never trigger hooks.
@@ -339,6 +353,7 @@ impl VM {
             native_calls: 0,
             yield_floor: 0,
             frames_below: 0,
+            saved_callers: Vec::new(),
             hook: None,
             in_hook: false,
             hook_countdown: 0,
@@ -473,6 +488,7 @@ impl VM {
         self.stack.clear();
         self.frames.clear();
         self.open_upvalues.clear();
+        self.saved_callers.clear();
         // A chunk that panicked (the REPL keeps its VM across chunks) can
         // leave these mid-call; a new top-level run starts outside any.
         self.native_calls = 0;
@@ -562,12 +578,49 @@ impl VM {
     /// the globals and what the VM keeps beside them.
     fn gc_mark_roots(&mut self) {
         self.gc.mark_root_values(&self.stack, &self.globals);
-        let (gc, frames, modules) = (&mut self.gc, &self.frames, &self.modules);
+        let (gc, frames, modules, saved_callers, co_states) = (
+            &mut self.gc,
+            &self.frames,
+            &self.modules,
+            &self.saved_callers,
+            &self.co_states,
+        );
         for frame in frames {
             gc.mark_closure_rc(&frame.closure);
             for v in frame.varargs() {
                 gc.mark_value(v);
             }
+        }
+        for caller in saved_callers {
+            for v in &caller.stack {
+                gc.mark_value(v);
+            }
+            for frame in &caller.frames {
+                gc.mark_closure_rc(&frame.closure);
+                for v in frame.varargs() {
+                    gc.mark_value(v);
+                }
+            }
+            for (_, upval) in &caller.open_upvalues {
+                if !upval.is_open() {
+                    let val = upval.get_closed();
+                    gc.mark_value(&val);
+                }
+            }
+            if let Some(co_id) = caller.co_id
+                && let Some(co) = co_states.get(&co_id).and_then(|w| w.upgrade())
+                && let Ok(state) = co.try_borrow()
+                && let Some(handle) = state.handle.upgrade()
+            {
+                gc.mark_value(&Value::table(handle));
+            }
+        }
+        if let Some(co_id) = self.current_co
+            && let Some(co) = co_states.get(&co_id).and_then(|w| w.upgrade())
+            && let Ok(state) = co.try_borrow()
+            && let Some(handle) = state.handle.upgrade()
+        {
+            gc.mark_value(&Value::table(handle));
         }
         for v in modules.values() {
             gc.mark_value(v);
@@ -609,13 +662,18 @@ impl VM {
     fn gc_plan_and_settle(&mut self, budget: usize) -> Result<bool, String> {
         let crate::vm::gc::SweepPlan {
             queue,
-            internal,
+            candidates,
             plain,
             dropped,
         } = self.gc.build_plan();
-        let (settled_cleared, settled_freed, first_err) = self.settle_queue(&queue, &internal);
-        self.gc
-            .sweep_begin(plain, dropped, settled_cleared, settled_freed);
+        let (plain, first_err) = if queue.is_empty() {
+            (plain, None)
+        } else {
+            let err = self.run_finalizer_queue(queue);
+            let plain = self.gc.settle_candidates(candidates);
+            (plain, err)
+        };
+        self.gc.sweep_begin(plain, dropped, Vec::new(), 0);
         let done = self.gc.sweep_slice(budget);
         match first_err {
             Some(e) => Err(e),
@@ -623,33 +681,25 @@ impl VM {
         }
     }
 
-    /// Runs one finalizer queue, settling each table afterwards. Shared by
-    /// the draining and bounded-stepping drivers so both observe identical
-    /// order and resurrection rules.
-    fn settle_queue(
-        &mut self,
-        queue: &[(Rc<RefCell<VmTable>>, Value)],
-        internal: &crate::vm::hash::FxHashMap<*const RefCell<VmTable>, usize>,
-    ) -> (Vec<*const RefCell<VmTable>>, usize, Option<String>) {
-        let mut settled_cleared = Vec::new();
-        let mut settled_freed = 0;
+    /// Runs one finalizer queue newest-first without clearing any table until
+    /// every handler finishes, then lets [`GcTracker::settle_candidates`]
+    /// recompute exact liveness and resurrections.
+    fn run_finalizer_queue(&mut self, queue: Vec<(Rc<RefCell<VmTable>>, Value)>) -> Option<String> {
         let mut first_err: Option<String> = None;
         for (rc, handler) in queue {
-            let arg = Value::table(rc.clone());
-            let res = self.call_function(handler.clone(), std::slice::from_ref(&arg));
-            // Drop `arg` before `settle_table` inspects `Rc::strong_count(rc)`,
-            // otherwise every non-erroring finalizer looks resurrected.
+            let ptr = Rc::as_ptr(&rc);
+            self.gc.mark_finalized(ptr);
+            let arg = Value::table(rc);
+            let res = self.call_function(handler, std::slice::from_ref(&arg));
+            // Drop `arg` before settling so the handler's temporary argument
+            // never looks like an external reference.
             drop(arg);
-            let (cleared, freed) = self.gc.settle_table(rc, res.is_ok(), internal);
-            if let Some(ptr) = cleared {
-                settled_cleared.push(ptr);
-            }
-            settled_freed += freed;
+            self.gc.unpin_table(ptr);
             if let Err(e) = res {
                 first_err.get_or_insert(e);
             }
         }
-        (settled_cleared, settled_freed, first_err)
+        first_err
     }
 
     /// Allocation-triggered collection step: one bounded slice of the cycle
@@ -2200,5 +2250,407 @@ return path .. \" \" .. params.name .. \" \" .. http.encode(\"a b\")";
             return tostring(after_add) .. ":" .. tostring(flips)
         "#;
         assert_eq!(run_code(code).to_string(), "11:3");
+    }
+
+    #[test]
+    fn test_gc_shared_closed_upvalue_cycle_preserves_live_closure() {
+        let code = r#"
+            local probe = setmetatable({}, { __mode = "k" })
+            local function make()
+                local secret = { x = 42 }
+                local inner = function()
+                    return secret.x
+                end
+                local shared = inner
+                local live_fn = function()
+                    return shared()
+                end
+                local dead_tbl = {}
+                local dead_fn = function()
+                    local _ = dead_tbl
+                    return shared
+                end
+                dead_tbl.fn = dead_fn
+                probe[dead_tbl] = true
+                return live_fn
+            end
+            local ok, live_fn = pcall(make)
+            assert(ok)
+            collectgarbage("collect")
+            collectgarbage("collect")
+            assert(live_fn() == 42)
+            local left = 0
+            for _ in pairs(probe) do
+                left = left + 1
+            end
+            assert(left == 0)
+            return live_fn()
+        "#;
+        assert_eq!(run_code(code).as_int(), Some(42));
+    }
+
+    #[test]
+    fn test_gc_finalizer_resurrection_and_mutual_gc_tables() {
+        let code = r#"
+            local saved_a = nil
+            local saved_solo = nil
+            local saved_self = nil
+            local saved_plain = nil
+            local weak_plain = setmetatable({}, { __mode = "v" })
+            local dead_probe = setmetatable({}, { __mode = "k" })
+            local dead_fin = 0
+
+            local function setup()
+                -- 1. Mutual __gc tables: newer B runs first (no resurrect),
+                -- older A runs second and resurrects A (keeping A.b = B intact).
+                local a = { tag = "A" }
+                local b = { tag = "B" }
+                a.b = b
+                b.a = a
+                setmetatable(a, {
+                    __gc = function(self)
+                        assert(self.b.tag == "B")
+                        saved_a = self
+                    end,
+                })
+                setmetatable(b, {
+                    __gc = function(self)
+                        assert(self.a.tag == "A")
+                    end,
+                })
+
+                -- 2. Newer __gc table drops edge to older __gc table before
+                -- older table resurrects itself (would fail with stale internal_refs).
+                local solo_a = { tag = "solo" }
+                local solo_b = { a = solo_a }
+                setmetatable(solo_a, {
+                    __gc = function(self)
+                        saved_solo = self
+                    end,
+                })
+                setmetatable(solo_b, {
+                    __gc = function(self)
+                        self.a = nil
+                    end,
+                })
+
+                -- 3. Self-cyclic __gc table breaks its self-link and resurrects itself.
+                local self_cyc = { val = 77 }
+                self_cyc.me = self_cyc
+                setmetatable(self_cyc, {
+                    __gc = function(self)
+                        self.me = nil
+                        saved_self = self
+                    end,
+                })
+
+                -- 4. Finalizer resurrects a plain white table via a live weak table.
+                local plain = { secret = 999 }
+                weak_plain.p = plain
+                setmetatable({}, {
+                    __gc = function()
+                        saved_plain = weak_plain.p
+                    end,
+                })
+
+                -- 5. Mutual __gc tables where neither resurrects both collect cleanly.
+                local dx = { name = "x" }
+                local dy = { name = "y" }
+                dx.other = dy
+                dy.other = dx
+                dead_probe[dx] = true
+                dead_probe[dy] = true
+                setmetatable(dx, { __gc = function() dead_fin = dead_fin + 1 end })
+                setmetatable(dy, { __gc = function() dead_fin = dead_fin + 1 end })
+            end
+
+            pcall(setup)
+            collectgarbage("collect")
+            collectgarbage("collect")
+
+            assert(saved_a ~= nil and saved_a.tag == "A")
+            assert(saved_a.b ~= nil and saved_a.b.tag == "B")
+            assert(saved_solo ~= nil and saved_solo.tag == "solo")
+            assert(saved_self ~= nil and saved_self.val == 77)
+            assert(saved_plain ~= nil and saved_plain.secret == 999)
+            assert(dead_fin == 2)
+            local dead_left = 0
+            for _ in pairs(dead_probe) do
+                dead_left = dead_left + 1
+            end
+            assert(dead_left == 0)
+            return true
+        "#;
+        assert_eq!(run_code(code), Value::TRUE);
+    }
+
+    #[test]
+    fn test_gc_coroutine_cycle_collected_and_caller_stack_rooted() {
+        // Verify that (1) a dropped suspended coroutine in a reference cycle
+        // is collected and pruned from `vm.co_states`, and (2) while a
+        // coroutine runs, the caller's stack/frames/parked upvalues are traced
+        // as live roots by GC marking.
+        fn check_caller(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+            assert_eq!(vm.saved_callers.len(), 1, "caller state must be on VM");
+            let addr = args.first().and_then(Value::as_int).expect("table ptr");
+            let target_ptr = addr as usize as *const RefCell<VmTable>;
+            vm.gc.abort_cycle();
+            vm.gc.begin_cycle();
+            vm.gc_mark_roots();
+            vm.gc.propagate_all();
+            let (_, header) = vm.gc.tables.get(&target_ptr).expect("tracked table");
+            let shade = header.shade(vm.gc.epoch);
+            vm.gc.abort_cycle();
+            assert_eq!(
+                shade,
+                crate::vm::gc::GcColor::Black,
+                "caller stack table must be marked black while coroutine runs"
+            );
+            Ok(vec![Value::TRUE])
+        }
+
+        fn table_addr(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+            let ptr = args.first().and_then(Value::table_ptr).expect("table");
+            Ok(vec![Value::int(ptr as i64)])
+        }
+
+        let code = r#"
+            local probe = setmetatable({}, { __mode = "k" })
+            local function make_cyclic_co()
+                local holder = {}
+                local co = nil
+                co = coroutine.create(function()
+                    local local_tbl = { back = co, h = holder }
+                    holder.co = co
+                    holder.inner = local_tbl
+                    coroutine.yield(1)
+                    return local_tbl
+                end)
+                local ok, v = coroutine.resume(co)
+                assert(ok and v == 1)
+                probe[co] = true
+                probe[holder] = true
+            end
+            pcall(make_cyclic_co)
+            collectgarbage("collect")
+            collectgarbage("collect")
+            local left = 0
+            for _ in pairs(probe) do
+                left = left + 1
+            end
+            assert(left == 0, "cyclic suspended coroutine must be collected")
+
+            -- Caller stack and parked upvalues remain live roots inside resumed coroutine.
+            local caller_only = { v = 123 }
+            local caller_ptr = _G.table_addr(caller_only)
+            local captured = { k = 55 }
+            local set_captured: any = function(v)
+                captured = v
+            end
+            local weak_caller = setmetatable({}, { __mode = "v" })
+            weak_caller.only = caller_only
+            local co = coroutine.create(function()
+                assert(_G.check_caller(caller_ptr))
+                set_captured({ k = 88 })
+                set_captured = nil
+                local _ = weak_caller
+                collectgarbage("collect")
+                while not collectgarbage("step", 0) do end
+                return "ok"
+            end)
+            local ok, res = coroutine.resume(co)
+            assert(ok and res == "ok")
+            assert(caller_only.v == 123)
+            assert(captured.k == 88)
+            assert(rawget(weak_caller, "only") == caller_only)
+            return true
+        "#;
+        let mut parser = Parser::new(code);
+        let (stmts, _pool) = parser.parse_program().expect("syntax error");
+        let proto = compile_to_proto(&stmts);
+        let mut vm = VM::new();
+        vm.register_native(crate::native_def!("check_caller", check_caller));
+        vm.register_native(crate::native_def!("table_addr", table_addr));
+        let res = vm.execute(proto).expect("execution error");
+        assert_eq!(res, Value::TRUE);
+        assert!(vm.saved_callers.is_empty());
+        let mut parser2 = Parser::new("return 1");
+        let (stmts2, _pool2) = parser2.parse_program().expect("syntax error");
+        let proto2 = compile_to_proto(&stmts2);
+        vm.execute(proto2).expect("execution error");
+        vm.gc_collect().expect("gc");
+        assert!(
+            vm.co_states.is_empty(),
+            "all coroutines should be collected and pruned"
+        );
+    }
+
+    #[test]
+    fn test_tfor_call_self_and_frozen_state_no_panic_no_mutation() {
+        let code = r#"
+            local function pair(a, b, c)
+                return a, b, c
+            end
+            local t = { 10, 20, a = 1, b = 2 }
+            local sum = 0
+            for _, v in pair(t, t) do
+                sum = sum + v
+            end
+            assert(sum == 33)
+            assert(#t == 2 and t.a == 1 and t.b == 2)
+
+            local h = { x = 3, y = 4 }
+            local hsum = 0
+            for _, v in pair(h, h) do
+                hsum = hsum + v
+            end
+            assert(hsum == 7)
+
+            local frozen = table.freeze({ "keep1", "keep2", "keep3" })
+            local fsum = 0
+            for _, v in pair(h, frozen) do
+                fsum = fsum + v
+            end
+            assert(fsum == 7)
+            assert(#frozen == 3 and frozen[1] == "keep1" and frozen[3] == "keep3")
+
+            local fsum2 = 0
+            for _, v in pair(h, frozen, 1) do
+                fsum2 = fsum2 + v
+            end
+            assert(fsum2 == 7)
+            assert(#frozen == 3 and frozen[1] == "keep1" and frozen[3] == "keep3")
+
+            local nsum = 0
+            for _, v in pair(t, -5) do
+                nsum = nsum + v
+            end
+            assert(nsum == 33)
+            return true
+        "#;
+        assert_eq!(run_code(code), Value::TRUE);
+    }
+
+    #[test]
+    fn test_gc_write_barriers_table_key_insert_sort_struct_and_json() {
+        let code = r#"
+            local ballast = {}
+            for i = 1, 8000 do
+                ballast[i] = { i, tag = i }
+            end
+            local holder = { list = {} }
+
+            -- Step until marking is active and `holder` / `holder.list` are black.
+            local steps = 0
+            while not collectgarbage("step", 0) do
+                holder[{ k = steps }] = 1
+                rawset(holder, { rk = steps }, 2)
+                table.insert(holder.list, 1, { v = steps }, 999)
+                assert(_G.gc_verify() == true)
+                steps = steps + 1
+            end
+
+            -- `table.sort` writes elements back into a table that can turn black
+            -- while its array is moved out during the comparator.
+            local sort_t = { { v = 5 }, { v = 3 }, { v = 1 }, { v = 4 }, { v = 2 } }
+            local stepped = false
+            table.sort(sort_t, function(a, b)
+                if not stepped then
+                    stepped = true
+                    collectgarbage("step", 0)
+                end
+                return a.v < b.v
+            end)
+            assert(_G.gc_verify() == true)
+            assert(
+                sort_t[1].v == 1
+                    and sort_t[2].v == 2
+                    and sort_t[3].v == 3
+                    and sort_t[4].v == 4
+                    and sort_t[5].v == 5
+            )
+
+            -- Struct computed default attaching `__gc` mid-construction must pin instance.
+            local struct_fin = 0
+            local target_struct = nil
+            local function attach_gc()
+                if target_struct ~= nil then
+                    target_struct.__gc = function()
+                        struct_fin = struct_fin + 1
+                    end
+                end
+                return 10
+            end
+            struct FinStruct {
+                x: number,
+                y: number = attach_gc(),
+            }
+            target_struct = FinStruct
+            pcall(function()
+                local inst = FinStruct { x = 1 }
+                assert(inst.y == 10)
+            end)
+            collectgarbage("collect")
+            assert(struct_fin == 1)
+
+            -- Decoded JSON table with `__gc` attached must be tracked and finalized.
+            local json_fin = 0
+            pcall(function()
+                local decoded = json.decode('{"a": 1}')
+                setmetatable(decoded, {
+                    __gc = function()
+                        json_fin = json_fin + 1
+                    end,
+                })
+            end)
+            collectgarbage("collect")
+            assert(json_fin == 1)
+            return true
+        "#;
+        let mut parser = Parser::new(code);
+        let (stmts, _pool) = parser.parse_program().expect("syntax error");
+        let proto = compile_to_proto(&stmts);
+        let mut vm = VM::new();
+        vm.register_native(crate::native_def!("gc_verify", gc_verify));
+        let res = vm.execute(proto).expect("execution error");
+        assert_eq!(res, Value::TRUE);
+    }
+
+    #[test]
+    fn test_json_decode_cyclic_loop_triggers_automatic_gc() {
+        let mut payload = String::from("[");
+        for i in 0..2500 {
+            if i > 0 {
+                payload.push(',');
+            }
+            payload.push_str("{\"a\":1,\"b\":2,\"c\":3,\"d\":4}");
+        }
+        payload.push(']');
+
+        let code = r#"
+            for i = 1, 20 do
+                local t = json.decode(_G.PAYLOAD)
+                t.self = t
+            end
+            return true
+        "#;
+        let mut parser = Parser::new(code);
+        let (stmts, _pool) = parser.parse_program().expect("syntax error");
+        let proto = compile_to_proto(&stmts);
+        let mut vm = VM::new();
+        vm.set_global("PAYLOAD", Value::string(payload));
+        let epoch_before = vm.gc.epoch;
+        let res = vm.execute(proto).expect("execution error");
+        assert_eq!(res, Value::TRUE);
+        assert!(
+            vm.gc.epoch > epoch_before,
+            "cyclic json.decode loop must trigger automatic GC (epoch stayed at {})",
+            vm.gc.epoch
+        );
+        let tracked = vm.gc.tables.len() + vm.gc.young.len();
+        assert!(
+            tracked < 20 * 2500,
+            "automatic GC must reclaim cyclic json.decode garbage, still tracking {tracked}"
+        );
     }
 }

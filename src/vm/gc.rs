@@ -89,7 +89,7 @@ use std::rc::{Rc, Weak};
 
 use crate::vm::buffer::VmBuffer;
 use crate::vm::hash::{FxHashMap, FxHashSet};
-use crate::vm::value::{StrRef, Value, ValueView, VmClosure, VmTable};
+use crate::vm::value::{StrRef, Upvalue, Value, ValueView, VmClosure, VmTable};
 
 /// The VM's global table, passed in as a GC root.
 pub type Globals = FxHashMap<StrRef, Value>;
@@ -98,37 +98,6 @@ pub type Globals = FxHashMap<StrRef, Value>;
 /// weak tables only need to skip these.
 fn is_collectible(val: &Value) -> bool {
     val.is_table() || val.is_buffer()
-}
-
-/// Pushes the tables `val` holds on to: the table itself, or for a closure the
-/// tables its closed upvalues lead to (through nested closures as well).
-fn push_tables(
-    val: &Value,
-    out: &mut Vec<Rc<RefCell<VmTable>>>,
-    seen_closures: &mut FxHashSet<*const VmClosure>,
-) {
-    match val.view() {
-        ValueView::Table(t) => out.push(t.to_rc()),
-        ValueView::Closure(c) => {
-            let mut pending = vec![c.to_rc()];
-            while let Some(closure) = pending.pop() {
-                if !seen_closures.insert(Rc::as_ptr(&closure)) {
-                    continue;
-                }
-                for upval in &closure.upvalues {
-                    if upval.is_open() {
-                        continue;
-                    }
-                    upval.with_closed(|val| match val.view() {
-                        ValueView::Closure(inner) => pending.push(inner.to_rc()),
-                        ValueView::Table(t) => out.push(t.to_rc()),
-                        _ => {}
-                    });
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 /// True when the table's metatable declares weak values (`__mode` containing 'v').
@@ -163,8 +132,8 @@ pub fn table_is_weak(t: &Rc<RefCell<VmTable>>) -> bool {
 
 /// The `__gc` handler on a table's metatable, if it is callable.
 fn gc_handler(t: &Rc<RefCell<VmTable>>) -> Option<Value> {
-    let mt = t.borrow().metatable.clone()?;
-    let handler = mt.borrow().fields.get("__gc").cloned()?;
+    let mt = t.try_borrow().ok()?.metatable.clone()?;
+    let handler = mt.try_borrow().ok()?.fields.get("__gc").cloned()?;
     if handler.is_callable() {
         Some(handler)
     } else {
@@ -348,9 +317,10 @@ pub struct GcTracker {
     /// True while a GC collection or finalizer pass is active on this VM,
     /// preventing reentrant `collectgarbage` calls from corrupting cycle state.
     pub in_gc: bool,
-    /// Unreachable non-finalizable closures participating in table/closure
-    /// cycles whose unshared closed upvalues will be cleared at `sweep_begin`.
-    pub pending_doomed_closures: Vec<Rc<VmClosure>>,
+    /// Unreachable closed upvalues participating in dead cycles, paired with
+    /// their counted dead-set strong references so `sweep_begin` clears only
+    /// upvalues with no external live holder.
+    pending_doomed_upvals: Vec<(Rc<Upvalue>, usize)>,
     /// Incremental sweep cursor: remaining work when `sweeping` is true.
     /// Plain tables still to clear, buffers still to remove, and the freed
     /// accumulator shared across slices. Weak tables are pruned eagerly in
@@ -386,14 +356,142 @@ pub struct GcTracker {
 }
 
 /// Sweep work extracted for the driver: plain garbage to clear, the
-/// finalizer queue (newest first), and white-internal reference counts
-/// for resurrection checks. Nothing is cleared or recolored yet.
+/// finalizer queue (newest first), and candidate unmarked tables retained
+/// for post-finalizer resurrection analysis when `queue` is non-empty.
+/// Nothing is cleared or recolored yet.
 pub struct SweepPlan {
     pub plain: Vec<Rc<RefCell<VmTable>>>,
     /// Bytes of the tables refcounting freed since the last cycle.
     pub dropped: usize,
     pub queue: Vec<(Rc<RefCell<VmTable>>, Value)>,
-    pub internal: FxHashMap<*const RefCell<VmTable>, usize>,
+    pub candidates: FxHashMap<*const RefCell<VmTable>, Rc<RefCell<VmTable>>>,
+}
+
+struct WhitePartition {
+    plain: Vec<Rc<RefCell<VmTable>>>,
+    queue: Vec<(Rc<RefCell<VmTable>>, Value)>,
+    doomed_upvals: Vec<(Rc<Upvalue>, usize)>,
+}
+
+#[derive(Default)]
+struct SpareState {
+    tables: FxHashSet<*const RefCell<VmTable>>,
+    closures: FxHashSet<*const VmClosure>,
+    upvals: FxHashSet<*const Upvalue>,
+    table_frontier: Vec<Rc<RefCell<VmTable>>>,
+    closure_frontier: Vec<Rc<VmClosure>>,
+    upval_frontier: Vec<Rc<Upvalue>>,
+}
+
+impl SpareState {
+    fn spare_table(
+        &mut self,
+        rc: &Rc<RefCell<VmTable>>,
+        white_tables: &FxHashMap<*const RefCell<VmTable>, Rc<RefCell<VmTable>>>,
+        queued: &FxHashSet<*const RefCell<VmTable>>,
+    ) {
+        let ptr = Rc::as_ptr(rc);
+        if white_tables.contains_key(&ptr) && !queued.contains(&ptr) && self.tables.insert(ptr) {
+            self.table_frontier.push(Rc::clone(rc));
+        }
+    }
+
+    fn spare_closure(&mut self, rc: Rc<VmClosure>) {
+        if self.closures.insert(Rc::as_ptr(&rc)) {
+            self.closure_frontier.push(rc);
+        }
+    }
+
+    fn spare_upval(&mut self, rc: Rc<Upvalue>) {
+        if self.upvals.insert(Rc::as_ptr(&rc)) {
+            self.upval_frontier.push(rc);
+        }
+    }
+
+    fn spare_val(
+        &mut self,
+        val: &Value,
+        white_tables: &FxHashMap<*const RefCell<VmTable>, Rc<RefCell<VmTable>>>,
+        queued: &FxHashSet<*const RefCell<VmTable>>,
+    ) {
+        match val.view() {
+            ValueView::Table(t) => {
+                let ptr = t.as_ptr();
+                if white_tables.contains_key(&ptr)
+                    && !queued.contains(&ptr)
+                    && self.tables.insert(ptr)
+                {
+                    self.table_frontier.push(t.to_rc());
+                }
+            }
+            ValueView::Closure(c) => {
+                let ptr = c.as_ptr();
+                if self.closures.insert(ptr) {
+                    self.closure_frontier.push(c.to_rc());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn propagate(
+        &mut self,
+        white_tables: &FxHashMap<*const RefCell<VmTable>, Rc<RefCell<VmTable>>>,
+        queued: &FxHashSet<*const RefCell<VmTable>>,
+    ) {
+        while !self.table_frontier.is_empty()
+            || !self.closure_frontier.is_empty()
+            || !self.upval_frontier.is_empty()
+        {
+            while let Some(rc) = self.table_frontier.pop() {
+                let Ok(tbl) = rc.try_borrow() else {
+                    continue;
+                };
+                for val in tbl.array.iter().chain(tbl.fields.values()) {
+                    self.spare_val(val, white_tables, queued);
+                }
+                for (key, val) in tbl.general.iter().flat_map(|g| g.values()) {
+                    self.spare_val(key, white_tables, queued);
+                    self.spare_val(val, white_tables, queued);
+                }
+                if let Some(mt) = &tbl.metatable {
+                    self.spare_table(mt, white_tables, queued);
+                }
+                if let Some(co) = &tbl.co_state
+                    && let Ok(state) = co.try_borrow()
+                {
+                    self.spare_val(&state.func, white_tables, queued);
+                    for val in &state.stack {
+                        self.spare_val(val, white_tables, queued);
+                    }
+                    for val in &state.yield_values {
+                        self.spare_val(val, white_tables, queued);
+                    }
+                    for frame in &state.frames {
+                        self.spare_closure(Rc::clone(&frame.closure));
+                        for val in frame.varargs() {
+                            self.spare_val(val, white_tables, queued);
+                        }
+                    }
+                    for (_, uv) in &state.open_upvalues {
+                        if !uv.is_open() {
+                            self.spare_upval(Rc::clone(uv));
+                        }
+                    }
+                }
+            }
+            while let Some(c) = self.closure_frontier.pop() {
+                for uv in &c.upvalues {
+                    if !uv.is_open() {
+                        self.spare_upval(Rc::clone(uv));
+                    }
+                }
+            }
+            while let Some(uv) = self.upval_frontier.pop() {
+                uv.with_closed(|val| self.spare_val(val, white_tables, queued));
+            }
+        }
+    }
 }
 
 impl Default for GcTracker {
@@ -430,7 +528,7 @@ impl GcTracker {
             next_alloc_id: 0,
             pinned: FxHashMap::default(),
             in_gc: false,
-            pending_doomed_closures: Vec::new(),
+            pending_doomed_upvals: Vec::new(),
             sweep_plain: Vec::new(),
             sweep_buf_remove: Vec::new(),
             sweep_freed: 0,
@@ -449,29 +547,134 @@ impl GcTracker {
 
     /// Pin a table with a finalizer: the tracker itself keeps it alive so
     /// refcounting alone can never destroy it before its `__gc` runs.
-    /// Idempotent.
+    /// Idempotent, and a no-op once the table has already been finalized.
     pub fn pin_table(&mut self, rc: &Rc<RefCell<VmTable>>) {
-        self.pinned.insert(Rc::as_ptr(rc), rc.clone());
+        let ptr = Rc::as_ptr(rc);
+        if self.tables.get(&ptr).is_some_and(|(_, h)| h.finalized) {
+            return;
+        }
+        self.pinned.insert(ptr, rc.clone());
     }
 
     /// Release a pin (metatable lost its callable `__gc`, or the table was
     /// settled). Back to plain refcounting + sweep rules afterwards.
+    #[inline]
     pub fn unpin_table(&mut self, table: *const RefCell<VmTable>) {
-        self.pinned.remove(&table);
+        if !self.pinned.is_empty() {
+            self.pinned.remove(&table);
+        }
+    }
+
+    /// Records that a table's `__gc` finalizer has been dispatched so it never
+    /// runs twice.
+    pub fn mark_finalized(&mut self, table: *const RefCell<VmTable>) {
+        if let Some((_, header)) = self.tables.get_mut(&table) {
+            header.finalized = true;
+        }
+    }
+
+    #[inline]
+    pub fn table_size(tbl: &VmTable) -> usize {
+        64 + (tbl.array.capacity() + tbl.fields.len()) * std::mem::size_of::<Value>()
     }
 
     pub fn register_table(&mut self, rc: &Rc<RefCell<VmTable>>) {
-        let size = 64 + rc.borrow().array.capacity() * std::mem::size_of::<Value>();
+        let size = {
+            let mut tbl = rc.borrow_mut();
+            tbl.gc_tracked = true;
+            Self::table_size(&tbl)
+        };
         self.register_table_sized(rc, size);
     }
 
     pub fn register_table_sized(&mut self, rc: &Rc<RefCell<VmTable>>, size: usize) {
+        debug_assert!(rc.borrow().gc_tracked);
         self.bytes_allocated += size;
         self.alloc_debt += size;
         self.total_allocations += 1;
         let alloc_id = self.next_alloc_id;
         self.next_alloc_id = self.next_alloc_id.wrapping_add(1);
         self.young.push((Rc::downgrade(rc), size, alloc_id));
+    }
+
+    /// Ensures `rc` is tracked by the collector without double-registering
+    /// tables already in `tables` or `young`.
+    #[inline]
+    pub fn ensure_table_registered(&mut self, rc: &Rc<RefCell<VmTable>>) {
+        if rc.borrow().gc_tracked {
+            return;
+        }
+        self.register_table(rc);
+    }
+
+    /// Fast-path variant of [`Self::ensure_table_registered`] for a `Value`
+    /// holding a table, avoiding cloning the `Rc` when already tracked.
+    #[inline]
+    pub fn ensure_table_val_registered(&mut self, table: &Value) {
+        let Some(t) = table.as_table() else {
+            return;
+        };
+        if t.borrow().gc_tracked {
+            return;
+        }
+        self.register_table(&t.to_rc());
+    }
+
+    /// Registers every untracked table and buffer reachable from `root`
+    /// (for freshly constructed native result trees like `toml.decode`,
+    /// `yaml.decode`, `csv.decode`, and `http`).
+    pub fn register_value_tree(&mut self, root: &Value) {
+        if !is_collectible(root) {
+            return;
+        }
+        let mut stack = vec![root.clone()];
+        while let Some(val) = stack.pop() {
+            match val.view() {
+                ValueView::Table(t) => {
+                    if crate::vm::libs::json::is_null(&val) {
+                        continue;
+                    }
+                    let size = {
+                        let Ok(mut tbl) = t.try_borrow_mut() else {
+                            continue;
+                        };
+                        if tbl.gc_tracked {
+                            continue;
+                        }
+                        tbl.gc_tracked = true;
+                        for v in &tbl.array {
+                            if is_collectible(v) {
+                                stack.push(v.clone());
+                            }
+                        }
+                        for v in tbl.fields.values() {
+                            if is_collectible(v) {
+                                stack.push(v.clone());
+                            }
+                        }
+                        if let Some(general) = &tbl.general {
+                            for (k, v) in general.values() {
+                                if is_collectible(k) {
+                                    stack.push(k.clone());
+                                }
+                                if is_collectible(v) {
+                                    stack.push(v.clone());
+                                }
+                            }
+                        }
+                        if let Some(mt) = &tbl.metatable {
+                            stack.push(Value::table(Rc::clone(mt)));
+                        }
+                        Self::table_size(&tbl)
+                    };
+                    self.register_table_sized(&t.to_rc(), size);
+                }
+                ValueView::Buffer(b) if !self.buffers.contains_key(&b.as_ptr()) => {
+                    self.register_buffer(&b.to_rc());
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Drains `young`, dropping entries already freed by refcounting and
@@ -485,8 +688,13 @@ impl GcTracker {
             if weak.strong_count() == 0 {
                 dropped += size;
             } else {
-                let header = GcHeader::new_white(epoch, size, alloc_id, false);
-                self.tables.insert(weak.as_ptr(), (weak, header));
+                let ptr = weak.as_ptr();
+                if self.tables.contains_key(&ptr) {
+                    dropped += size;
+                } else {
+                    let header = GcHeader::new_white(epoch, size, alloc_id, false);
+                    self.tables.insert(ptr, (weak, header));
+                }
             }
         }
         dropped
@@ -541,6 +749,17 @@ impl GcTracker {
         if self.state != GCState::Propagate {
             return;
         }
+        self.write_barrier_marking(table, val);
+    }
+
+    /// Backward barrier for storing `(key, val)` into `table`: either a
+    /// collectible key or a collectible value can require graying a black table.
+    #[inline]
+    pub fn write_barrier_kv(&mut self, table: &Value, key: &Value, val: &Value) {
+        if self.state != GCState::Propagate {
+            return;
+        }
+        self.write_barrier_marking(table, key);
         self.write_barrier_marking(table, val);
     }
 
@@ -681,7 +900,7 @@ impl GcTracker {
         self.retry_gray.clear();
         self.scan_white.clear();
         self.scan_cursor = 0;
-        self.pending_doomed_closures.clear();
+        self.pending_doomed_upvals.clear();
         self.alloc_debt = 0;
         self.state = GCState::Propagate;
     }
@@ -709,6 +928,7 @@ impl GcTracker {
         self.retry_gray.clear();
         self.scan_white.clear();
         self.scan_cursor = 0;
+        self.pending_doomed_upvals.clear();
         self.state = GCState::Pause;
     }
 
@@ -788,7 +1008,7 @@ impl GcTracker {
         if let Some(co) = &tbl.co_state {
             self.co_marked.push(t_ptr);
             if let Ok(state) = co.try_borrow() {
-                cost += state.stack.len() + state.frames.len();
+                cost += state.stack.len() + state.frames.len() + state.open_upvalues.len();
                 self.mark_value(&state.func);
                 for val in &state.stack {
                     self.mark_value(val);
@@ -800,6 +1020,12 @@ impl GcTracker {
                     self.mark_closure(&frame.closure);
                     for val in frame.varargs() {
                         self.mark_value(val);
+                    }
+                }
+                for (_, upval) in &state.open_upvalues {
+                    if !upval.is_open() {
+                        let val = upval.get_closed();
+                        self.mark_value(&val);
                     }
                 }
             }
@@ -936,6 +1162,333 @@ impl GcTracker {
         self.work_for(debt)
     }
 
+    /// Partitions `white_tables` into unreachable garbage, optional finalizer
+    /// targets, and objects spared by external `Rc` holders (directly or
+    /// transitively across tables, closures, and shared closed upvalues).
+    fn partition_white(
+        &self,
+        white_tables: &FxHashMap<*const RefCell<VmTable>, Rc<RefCell<VmTable>>>,
+        queue_finalizers: bool,
+    ) -> WhitePartition {
+        let epoch = self.epoch;
+        let mut table_internal: FxHashMap<*const RefCell<VmTable>, usize> = FxHashMap::default();
+        let mut white_closures: FxHashMap<*const VmClosure, (Rc<VmClosure>, usize)> =
+            FxHashMap::default();
+        let mut white_upvals: FxHashMap<*const Upvalue, (Rc<Upvalue>, usize)> =
+            FxHashMap::default();
+        let mut force_spared_tables: FxHashSet<*const RefCell<VmTable>> = FxHashSet::default();
+        let mut closure_queue: Vec<Rc<VmClosure>> = Vec::new();
+        let mut upval_queue: Vec<Rc<Upvalue>> = Vec::new();
+
+        fn note_closure_rc(
+            rc: Rc<VmClosure>,
+            white_closures: &mut FxHashMap<*const VmClosure, (Rc<VmClosure>, usize)>,
+            closure_queue: &mut Vec<Rc<VmClosure>>,
+        ) {
+            let ptr = Rc::as_ptr(&rc);
+            match white_closures.get_mut(&ptr) {
+                Some((_, count)) => *count += 1,
+                None => {
+                    closure_queue.push(Rc::clone(&rc));
+                    white_closures.insert(ptr, (rc, 1));
+                }
+            }
+        }
+
+        fn note_upval_rc(
+            rc: Rc<Upvalue>,
+            white_upvals: &mut FxHashMap<*const Upvalue, (Rc<Upvalue>, usize)>,
+            upval_queue: &mut Vec<Rc<Upvalue>>,
+        ) {
+            let ptr = Rc::as_ptr(&rc);
+            match white_upvals.get_mut(&ptr) {
+                Some((_, count)) => *count += 1,
+                None => {
+                    upval_queue.push(Rc::clone(&rc));
+                    white_upvals.insert(ptr, (rc, 1));
+                }
+            }
+        }
+
+        fn note_white_val(
+            val: &Value,
+            white_tables: &FxHashMap<*const RefCell<VmTable>, Rc<RefCell<VmTable>>>,
+            table_internal: &mut FxHashMap<*const RefCell<VmTable>, usize>,
+            white_closures: &mut FxHashMap<*const VmClosure, (Rc<VmClosure>, usize)>,
+            closure_queue: &mut Vec<Rc<VmClosure>>,
+        ) {
+            match val.view() {
+                ValueView::Table(t) => {
+                    let target_ptr = t.as_ptr();
+                    if white_tables.contains_key(&target_ptr) {
+                        *table_internal.entry(target_ptr).or_insert(0) += 1;
+                    }
+                }
+                ValueView::Closure(c) => {
+                    let ptr = c.as_ptr();
+                    match white_closures.get_mut(&ptr) {
+                        Some((_, count)) => *count += 1,
+                        None => {
+                            let rc = c.to_rc();
+                            closure_queue.push(rc.clone());
+                            white_closures.insert(ptr, (rc, 1));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (&t_ptr, rc) in white_tables {
+            let Ok(tbl) = rc.try_borrow() else {
+                force_spared_tables.insert(t_ptr);
+                continue;
+            };
+            for val in &tbl.array {
+                note_white_val(
+                    val,
+                    white_tables,
+                    &mut table_internal,
+                    &mut white_closures,
+                    &mut closure_queue,
+                );
+            }
+            for val in tbl.fields.values() {
+                note_white_val(
+                    val,
+                    white_tables,
+                    &mut table_internal,
+                    &mut white_closures,
+                    &mut closure_queue,
+                );
+            }
+            for (key, val) in tbl.general.iter().flat_map(|g| g.values()) {
+                note_white_val(
+                    key,
+                    white_tables,
+                    &mut table_internal,
+                    &mut white_closures,
+                    &mut closure_queue,
+                );
+                note_white_val(
+                    val,
+                    white_tables,
+                    &mut table_internal,
+                    &mut white_closures,
+                    &mut closure_queue,
+                );
+            }
+            if let Some(mt) = &tbl.metatable {
+                let target_ptr = Rc::as_ptr(mt);
+                if white_tables.contains_key(&target_ptr) {
+                    *table_internal.entry(target_ptr).or_insert(0) += 1;
+                }
+            }
+            if let Some(co) = &tbl.co_state {
+                if Rc::strong_count(co) > 1 {
+                    force_spared_tables.insert(t_ptr);
+                } else if let Ok(state) = co.try_borrow() {
+                    note_white_val(
+                        &state.func,
+                        white_tables,
+                        &mut table_internal,
+                        &mut white_closures,
+                        &mut closure_queue,
+                    );
+                    for val in &state.stack {
+                        note_white_val(
+                            val,
+                            white_tables,
+                            &mut table_internal,
+                            &mut white_closures,
+                            &mut closure_queue,
+                        );
+                    }
+                    for val in &state.yield_values {
+                        note_white_val(
+                            val,
+                            white_tables,
+                            &mut table_internal,
+                            &mut white_closures,
+                            &mut closure_queue,
+                        );
+                    }
+                    for frame in &state.frames {
+                        note_closure_rc(
+                            Rc::clone(&frame.closure),
+                            &mut white_closures,
+                            &mut closure_queue,
+                        );
+                        for val in frame.varargs() {
+                            note_white_val(
+                                val,
+                                white_tables,
+                                &mut table_internal,
+                                &mut white_closures,
+                                &mut closure_queue,
+                            );
+                        }
+                    }
+                    for (_, uv) in &state.open_upvalues {
+                        if !uv.is_open() {
+                            note_upval_rc(Rc::clone(uv), &mut white_upvals, &mut upval_queue);
+                        }
+                    }
+                } else {
+                    force_spared_tables.insert(t_ptr);
+                }
+            }
+        }
+
+        // Transitively discover closures and closed upvalues reachable from
+        // `white_tables`, tracking internal reference counts for all three
+        // node kinds (tables, closures, closed upvalues) so shared closed
+        // upvalues with any external/live closure holder are always detected.
+        while !closure_queue.is_empty() || !upval_queue.is_empty() {
+            while let Some(closure) = closure_queue.pop() {
+                for uv in &closure.upvalues {
+                    if !uv.is_open() {
+                        note_upval_rc(Rc::clone(uv), &mut white_upvals, &mut upval_queue);
+                    }
+                }
+            }
+            while let Some(uv) = upval_queue.pop() {
+                uv.with_closed(|val| {
+                    note_white_val(
+                        val,
+                        white_tables,
+                        &mut table_internal,
+                        &mut white_closures,
+                        &mut closure_queue,
+                    );
+                });
+            }
+        }
+
+        // Live-but-weak holders: their weak entries are unmarked by design,
+        // so without this their targets would look externally held.
+        {
+            let mut weak_holders = self.weak_marked.clone();
+            weak_holders.sort_unstable();
+            weak_holders.dedup();
+            for ptr in weak_holders {
+                let Some((weak_rc, header)) = self.tables.get(&ptr) else {
+                    continue;
+                };
+                if header.shade(epoch) != GcColor::Black {
+                    continue;
+                }
+                let Some(rc) = weak_rc.upgrade() else {
+                    continue;
+                };
+                if !rc.try_borrow().is_ok_and(|t| t.metatable.is_some()) {
+                    continue;
+                }
+                let weak_v = table_weak_values(&rc);
+                let weak_k = table_weak_keys(&rc);
+                if !weak_v && !weak_k {
+                    continue;
+                }
+                let Ok(tbl) = rc.try_borrow() else {
+                    continue;
+                };
+                if weak_v {
+                    for val in tbl.array.iter().chain(tbl.fields.values()) {
+                        if let Some(target_ptr) = val.table_ptr()
+                            && white_tables.contains_key(&target_ptr)
+                        {
+                            *table_internal.entry(target_ptr).or_insert(0) += 1;
+                        }
+                    }
+                }
+                if let Some(general) = &tbl.general {
+                    for (key, val) in general.values() {
+                        if weak_k
+                            && let Some(target_ptr) = key.table_ptr()
+                            && white_tables.contains_key(&target_ptr)
+                        {
+                            *table_internal.entry(target_ptr).or_insert(0) += 1;
+                        }
+                        if weak_v
+                            && let Some(target_ptr) = val.table_ptr()
+                            && white_tables.contains_key(&target_ptr)
+                        {
+                            *table_internal.entry(target_ptr).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Seed externally held nodes across tables, closures, and closed
+        // upvalues, then propagate sparing transitively through all three.
+        let mut spared = SpareState::default();
+        for (&ptr, rc) in white_tables {
+            // Subtract the `white_tables` holder itself.
+            let strong = Rc::strong_count(rc) - 1;
+            let pinned = usize::from(self.pinned.contains_key(&ptr));
+            let internal = table_internal.get(&ptr).copied().unwrap_or(0);
+            let must_spare = force_spared_tables.contains(&ptr)
+                || strong > pinned + internal
+                || (!queue_finalizers
+                    && !self.tables.get(&ptr).is_some_and(|(_, h)| h.finalized)
+                    && gc_handler(rc).is_some());
+            if must_spare && spared.tables.insert(ptr) {
+                spared.table_frontier.push(Rc::clone(rc));
+            }
+        }
+        for (&ptr, (rc, internal)) in &white_closures {
+            let strong = Rc::strong_count(rc) - 1;
+            if strong > *internal && spared.closures.insert(ptr) {
+                spared.closure_frontier.push(Rc::clone(rc));
+            }
+        }
+        for (&ptr, (rc, internal)) in &white_upvals {
+            let strong = Rc::strong_count(rc) - 1;
+            if strong > *internal && spared.upvals.insert(ptr) {
+                spared.upval_frontier.push(Rc::clone(rc));
+            }
+        }
+
+        let mut queue: Vec<(Rc<RefCell<VmTable>>, Value)> = Vec::new();
+        let mut queued: FxHashSet<*const RefCell<VmTable>> = FxHashSet::default();
+        spared.propagate(white_tables, &queued);
+        if queue_finalizers {
+            for (&ptr, rc) in white_tables {
+                if spared.tables.contains(&ptr)
+                    || self.tables.get(&ptr).is_some_and(|(_, h)| h.finalized)
+                {
+                    continue;
+                }
+                if let Some(handler) = gc_handler(rc) {
+                    queue.push((rc.clone(), handler));
+                    queued.insert(ptr);
+                    spared.table_frontier.push(rc.clone());
+                }
+            }
+            if !spared.table_frontier.is_empty() {
+                spared.propagate(white_tables, &queued);
+            }
+        }
+
+        let plain: Vec<Rc<RefCell<VmTable>>> = white_tables
+            .iter()
+            .filter(|(ptr, _)| !spared.tables.contains(*ptr) && !queued.contains(*ptr))
+            .map(|(_, rc)| rc.clone())
+            .collect();
+        let doomed_upvals: Vec<(Rc<Upvalue>, usize)> = white_upvals
+            .into_iter()
+            .filter(|(ptr, _)| !spared.upvals.contains(ptr))
+            .map(|(_, entry)| entry)
+            .collect();
+
+        WhitePartition {
+            plain,
+            queue,
+            doomed_upvals,
+        }
+    }
+
     /// Decides, once the scan is done, which of the unmarked tables are
     /// garbage, which must run a finalizer, and which something outside
     /// the heap still holds.
@@ -948,318 +1501,26 @@ impl GcTracker {
                 plain: Vec::new(),
                 dropped,
                 queue: Vec::new(),
-                internal: FxHashMap::default(),
+                candidates: FxHashMap::default(),
             };
         }
 
-        // Count internal references between candidate white tables, references
-        // through purely white-internal closures (breaking Table <-> Closure
-        // cycles), and references held by live weak tables.
-        let mut internal_ref_counts: FxHashMap<*const RefCell<VmTable>, usize> =
-            FxHashMap::default();
-        let mut white_closures: FxHashMap<*const VmClosure, (Rc<VmClosure>, usize)> =
-            FxHashMap::default();
-        let mut spared_closures: FxHashSet<*const VmClosure> = FxHashSet::default();
-        {
-            let mut closure_queue: Vec<Rc<VmClosure>> = Vec::new();
-            fn note_white_val(
-                val: &Value,
-                white_tables: &FxHashMap<*const RefCell<VmTable>, Rc<RefCell<VmTable>>>,
-                internal_ref_counts: &mut FxHashMap<*const RefCell<VmTable>, usize>,
-                white_closures: &mut FxHashMap<*const VmClosure, (Rc<VmClosure>, usize)>,
-                closure_queue: &mut Vec<Rc<VmClosure>>,
-            ) {
-                match val.view() {
-                    ValueView::Table(t) => {
-                        let target_ptr = t.as_ptr();
-                        if white_tables.contains_key(&target_ptr) {
-                            *internal_ref_counts.entry(target_ptr).or_insert(0) += 1;
-                        }
-                    }
-                    ValueView::Closure(c) => {
-                        let ptr = c.as_ptr();
-                        match white_closures.get_mut(&ptr) {
-                            Some((_, count)) => *count += 1,
-                            None => {
-                                let rc = c.to_rc();
-                                closure_queue.push(rc.clone());
-                                white_closures.insert(ptr, (rc, 1));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for rc in white_tables.values() {
-                let tbl = rc.borrow();
-                for val in &tbl.array {
-                    note_white_val(
-                        val,
-                        &white_tables,
-                        &mut internal_ref_counts,
-                        &mut white_closures,
-                        &mut closure_queue,
-                    );
-                }
-                for val in tbl.fields.values() {
-                    note_white_val(
-                        val,
-                        &white_tables,
-                        &mut internal_ref_counts,
-                        &mut white_closures,
-                        &mut closure_queue,
-                    );
-                }
-                for (key, val) in tbl.general.iter().flat_map(|g| g.values()) {
-                    note_white_val(
-                        key,
-                        &white_tables,
-                        &mut internal_ref_counts,
-                        &mut white_closures,
-                        &mut closure_queue,
-                    );
-                    note_white_val(
-                        val,
-                        &white_tables,
-                        &mut internal_ref_counts,
-                        &mut white_closures,
-                        &mut closure_queue,
-                    );
-                }
-                if let Some(mt) = &tbl.metatable {
-                    let target_ptr = Rc::as_ptr(mt);
-                    if white_tables.contains_key(&target_ptr) {
-                        *internal_ref_counts.entry(target_ptr).or_insert(0) += 1;
-                    }
-                }
-            }
-            // Transitively discover closures reached only via closed upvalues
-            // of closures held by white tables, counting intra-white closure edges.
-            let mut visited_upvals: FxHashSet<*const crate::vm::value::Upvalue> =
-                FxHashSet::default();
-            while let Some(closure) = closure_queue.pop() {
-                for upval in &closure.upvalues {
-                    if upval.is_open() {
-                        continue;
-                    }
-                    if !visited_upvals.insert(Rc::as_ptr(upval)) {
-                        continue;
-                    }
-                    upval.with_closed(|val| {
-                        if let ValueView::Closure(inner) = val.view() {
-                            let ptr = inner.as_ptr();
-                            match white_closures.get_mut(&ptr) {
-                                Some((_, count)) => *count += 1,
-                                None => {
-                                    let rc = inner.to_rc();
-                                    closure_queue.push(rc.clone());
-                                    white_closures.insert(ptr, (rc, 1));
-                                }
-                            }
-                        }
-                    });
-                }
-            }
-            // Any closure whose strong_count exceeds its white-internal refs
-            // has an external holder: spare it and everything it reaches.
-            let mut spared_c_frontier: Vec<Rc<VmClosure>> = Vec::new();
-            for (&ptr, (rc, internal)) in &white_closures {
-                let strong = Rc::strong_count(rc) - 1;
-                if strong > *internal && spared_closures.insert(ptr) {
-                    spared_c_frontier.push(rc.clone());
-                }
-            }
-            while let Some(closure) = spared_c_frontier.pop() {
-                for upval in &closure.upvalues {
-                    if upval.is_open() {
-                        continue;
-                    }
-                    upval.with_closed(|val| {
-                        if let ValueView::Closure(inner) = val.view() {
-                            let ptr = inner.as_ptr();
-                            if white_closures.contains_key(&ptr) && spared_closures.insert(ptr) {
-                                spared_c_frontier.push(inner.to_rc());
-                            }
-                        }
-                    });
-                }
-            }
-            // Purely white-internal closures contribute internal table refs
-            // only through closed upvalues not shared with any spared/live
-            // closure (counted once per distinct upvalue).
-            let mut non_spared_upvals: FxHashMap<*const crate::vm::value::Upvalue, usize> =
-                FxHashMap::default();
-            for (&ptr, (closure, _)) in &white_closures {
-                if spared_closures.contains(&ptr) {
-                    continue;
-                }
-                for upval in &closure.upvalues {
-                    if !upval.is_open() {
-                        *non_spared_upvals.entry(Rc::as_ptr(upval)).or_insert(0) += 1;
-                    }
-                }
-            }
-            let mut counted_upvals: FxHashSet<*const crate::vm::value::Upvalue> =
-                FxHashSet::default();
-            for (&ptr, (closure, _)) in &white_closures {
-                if spared_closures.contains(&ptr) {
-                    continue;
-                }
-                for upval in &closure.upvalues {
-                    let uv_ptr = Rc::as_ptr(upval);
-                    if upval.is_open()
-                        || non_spared_upvals.get(&uv_ptr).copied() != Some(Rc::strong_count(upval))
-                        || !counted_upvals.insert(uv_ptr)
-                    {
-                        continue;
-                    }
-                    upval.with_closed(|val| {
-                        if let Some(target_ptr) = val.table_ptr()
-                            && white_tables.contains_key(&target_ptr)
-                        {
-                            *internal_ref_counts.entry(target_ptr).or_insert(0) += 1;
-                        }
-                    });
-                }
-            }
+        let WhitePartition {
+            plain,
+            mut queue,
+            doomed_upvals,
+        } = self.partition_white(&white_tables, true);
 
-            // Live-but-weak holders: their weak entries are unmarked by design,
-            // so without this their targets would look externally held.
-            {
-                let mut weak_holders = self.weak_marked.clone();
-                weak_holders.sort_unstable();
-                weak_holders.dedup();
-                for ptr in weak_holders {
-                    let Some((weak_rc, header)) = self.tables.get(&ptr) else {
-                        continue;
-                    };
-                    if header.shade(epoch) != GcColor::Black {
-                        continue;
-                    }
-                    let Some(rc) = weak_rc.upgrade() else {
-                        continue;
-                    };
-                    if rc.borrow().metatable.is_none() {
-                        continue;
-                    }
-                    let weak_v = table_weak_values(&rc);
-                    let weak_k = table_weak_keys(&rc);
-                    if !weak_v && !weak_k {
-                        continue;
-                    }
-                    let tbl = rc.borrow();
-                    if weak_v {
-                        for val in tbl.array.iter().chain(tbl.fields.values()) {
-                            if let Some(target_ptr) = val.table_ptr()
-                                && white_tables.contains_key(&target_ptr)
-                            {
-                                *internal_ref_counts.entry(target_ptr).or_insert(0) += 1;
-                            }
-                        }
-                    }
-                    if let Some(general) = &tbl.general {
-                        for (key, val) in general.values() {
-                            if weak_k
-                                && let Some(target_ptr) = key.table_ptr()
-                                && white_tables.contains_key(&target_ptr)
-                            {
-                                *internal_ref_counts.entry(target_ptr).or_insert(0) += 1;
-                            }
-                            if weak_v
-                                && let Some(target_ptr) = val.table_ptr()
-                                && white_tables.contains_key(&target_ptr)
-                            {
-                                *internal_ref_counts.entry(target_ptr).or_insert(0) += 1;
-                            }
-                        }
-                    }
-                }
-            }
+        if queue.is_empty() {
+            self.pending_doomed_upvals = doomed_upvals;
+            return SweepPlan {
+                plain,
+                dropped,
+                queue: Vec::new(),
+                candidates: FxHashMap::default(),
+            };
         }
 
-        // Only collect tables with no untracked live reference: holders
-        // are the white_tables entry (1), our own pin if any, and
-        // white-internal refs. Anything beyond that is external: spare it.
-        // (Preserved tables keep their contents; recolored in finish.)
-        let mut spared: FxHashSet<*const RefCell<VmTable>> = FxHashSet::default();
-        let mut frontier: Vec<Rc<RefCell<VmTable>>> = Vec::new();
-        for (&ptr, rc) in &white_tables {
-            // subtract the white_tables holder
-            let strong = Rc::strong_count(rc) - 1;
-            let pinned = usize::from(self.pinned.contains_key(&ptr));
-            let internal = internal_ref_counts.get(&ptr).copied().unwrap_or(0);
-            if strong > pinned + internal {
-                spared.insert(ptr);
-                frontier.push(Rc::clone(rc));
-            }
-        }
-        // A spared table is live, so everything it leads to is live too, even
-        // when its only holder is that table (an "internal" reference). This
-        // matters when the roots were not all marked, e.g. a collection that
-        // runs on a task's stack while the main program's locals hold a
-        // module table: the module table is spared through its refcount, and
-        // its fields must not be cleared under it.
-        //
-        // A second pass does the same for tables queued for finalization:
-        // a finalizer can store its table, its handler or anything they reach
-        // somewhere live, so all of that survives this cycle (as in Lua) and
-        // is collected by the next one if the finalizer did not keep it.
-        let mut seen_closures: FxHashSet<*const VmClosure> = FxHashSet::default();
-        let mut queue: Vec<(Rc<RefCell<VmTable>>, Value)> = Vec::new();
-        let mut queued: FxHashSet<*const RefCell<VmTable>> = FxHashSet::default();
-        for pass in 0..2 {
-            while let Some(rc) = frontier.pop() {
-                let mut found: Vec<Rc<RefCell<VmTable>>> = Vec::new();
-                {
-                    let tbl = rc.borrow();
-                    let weak_values = tbl.metatable.is_some() && table_weak_values(&rc);
-                    if !weak_values {
-                        for val in tbl.array.iter().chain(tbl.fields.values()) {
-                            push_tables(val, &mut found, &mut seen_closures);
-                        }
-                    }
-                    for (key, val) in tbl.general.iter().flat_map(|g| g.values()) {
-                        push_tables(key, &mut found, &mut seen_closures);
-                        if !weak_values {
-                            push_tables(val, &mut found, &mut seen_closures);
-                        }
-                    }
-                    if let Some(mt) = &tbl.metatable {
-                        found.push(Rc::clone(mt));
-                    }
-                }
-                for table in found {
-                    let ptr = Rc::as_ptr(&table);
-                    if white_tables.contains_key(&ptr)
-                        && !queued.contains(&ptr)
-                        && spared.insert(ptr)
-                    {
-                        frontier.push(table);
-                    }
-                }
-            }
-            if pass == 0 {
-                for (&ptr, rc) in &white_tables {
-                    if spared.contains(&ptr)
-                        || self.tables.get(&ptr).is_some_and(|(_, h)| h.finalized)
-                    {
-                        continue;
-                    }
-                    if let Some(handler) = gc_handler(rc) {
-                        queue.push((rc.clone(), handler));
-                        queued.insert(ptr);
-                        frontier.push(rc.clone());
-                    }
-                }
-            }
-        }
-
-        // Neither spared nor queued: collected without a finalizer.
-        let plain: Vec<Rc<RefCell<VmTable>>> = white_tables
-            .iter()
-            .filter(|(ptr, _)| !spared.contains(*ptr) && !queued.contains(*ptr))
-            .map(|(_, rc)| rc.clone())
-            .collect();
         // Newest finalizers first (Lua: reverse chronological order).
         queue.sort_by_key(|(rc, _)| {
             std::cmp::Reverse(
@@ -1277,120 +1538,42 @@ impl GcTracker {
             }
         }
 
-        // Collect purely white-internal closures that are not reachable from
-        // spared or finalizer-queued tables so `sweep_begin` can break any
-        // self-referential closure cycles safely.
-        if !white_closures.is_empty() {
-            let mut keep_closures = spared_closures;
-            let mut keep_frontier: Vec<Rc<VmClosure>> = Vec::new();
-            let mut mark_keep_table = |rc: &Rc<RefCell<VmTable>>| {
-                let tbl = rc.borrow();
-                let general_vals = tbl
-                    .general
-                    .iter()
-                    .flat_map(|g| g.values().flat_map(|(k, v)| [k, v]));
-                for val in tbl
-                    .array
-                    .iter()
-                    .chain(tbl.fields.values())
-                    .chain(general_vals)
-                {
-                    if let ValueView::Closure(c) = val.view() {
-                        let ptr = c.as_ptr();
-                        if white_closures.contains_key(&ptr) && keep_closures.insert(ptr) {
-                            keep_frontier.push(c.to_rc());
-                        }
-                    }
-                }
-            };
-            for &ptr in &spared {
-                if let Some(rc) = white_tables.get(&ptr) {
-                    mark_keep_table(rc);
-                }
-            }
-            for (rc, _) in &queue {
-                mark_keep_table(rc);
-            }
-            while let Some(c) = keep_frontier.pop() {
-                for upval in &c.upvalues {
-                    if upval.is_open() {
-                        continue;
-                    }
-                    upval.with_closed(|val| {
-                        if let ValueView::Closure(inner) = val.view() {
-                            let ptr = inner.as_ptr();
-                            if white_closures.contains_key(&ptr) && keep_closures.insert(ptr) {
-                                keep_frontier.push(inner.to_rc());
-                            }
-                        }
-                    });
-                }
-            }
-            for (ptr, (rc, _)) in white_closures {
-                if !keep_closures.contains(&ptr) {
-                    self.pending_doomed_closures.push(rc);
-                }
-            }
-        }
-
+        // Defer dead-set extraction until every queued finalizer has run so
+        // resurrections and edge mutations are evaluated against fresh counts.
+        self.pending_doomed_upvals.clear();
         SweepPlan {
-            plain,
+            plain: Vec::new(),
             dropped,
             queue,
-            internal: internal_ref_counts,
+            candidates: white_tables,
         }
     }
 
-    /// Settles one queued finalizable after its handler ran. Returns
-    /// `(cleared_ptr, freed_bytes)`: `None, 0` when the table was
-    /// resurrected (kept with contents intact, never finalized again).
-    /// Erroring finalizers still collect their table (Luacollects them).
-    pub fn settle_table(
+    /// Recomputes the truly unreachable subset of `candidates` after every
+    /// queued `__gc` finalizer has finished running and its temporary handle
+    /// has been dropped. Any table resurrected directly, transitively, or via
+    /// a weak table, closure, or upvalue survives completely intact.
+    pub fn settle_candidates(
         &mut self,
-        rc: &Rc<RefCell<VmTable>>,
-        ran_ok: bool,
-        internal: &FxHashMap<*const RefCell<VmTable>, usize>,
-    ) -> (Option<*const RefCell<VmTable>>, usize) {
-        let ptr = Rc::as_ptr(rc);
-        let Some((_, header)) = self.tables.get_mut(&ptr) else {
-            return (None, 0);
-        };
-        header.finalized = true;
-        if ran_ok {
-            // Holders now: our `rc` (1), our pin if still held, plus
-            // white-internal refs (still uncleared — nothing is cleared
-            // before settling). Anything beyond that is a genuine external
-            // reference: resurrected.
-            let strong = Rc::strong_count(rc);
-            let pinned = usize::from(self.pinned.contains_key(&ptr));
-            let internal_refs = internal.get(&ptr).copied().unwrap_or(0);
-            if strong > 1 + pinned + internal_refs {
-                // Spared: back to plain refcounting (unpin), recolor to
-                // the surviving shade with contents intact. Weak pruning
-                // skips non-black tables, so a weak resurrected table
-                // keeps its entries this cycle.
-                self.pinned.remove(&ptr);
-                let epoch = self.epoch;
-                if let Some((_, h)) = self.tables.get_mut(&ptr) {
-                    h.whiten(epoch);
-                }
-                return (None, 0);
+        candidates: FxHashMap<*const RefCell<VmTable>, Rc<RefCell<VmTable>>>,
+    ) -> Vec<Rc<RefCell<VmTable>>> {
+        if candidates.is_empty() {
+            self.pending_doomed_upvals.clear();
+            return Vec::new();
+        }
+        let epoch = self.epoch;
+        for &ptr in candidates.keys() {
+            if let Some((_, header)) = self.tables.get_mut(&ptr) {
+                header.whiten(epoch);
             }
         }
-        let freed = self.tables.get(&ptr).map(|(_, h)| h.size).unwrap_or(0);
-        {
-            let mut tbl = rc.borrow_mut();
-            tbl.array.clear();
-            tbl.fields.clear();
-            tbl.general = None;
-            tbl.metatable = None;
-        }
-        self.tables.remove(&ptr);
-        // Whoever leaves the map loses its pin, or the pinned Rc would
-        // leak (and keep the entry) forever.
-        self.pinned.remove(&ptr);
-        self.bytes_allocated = self.bytes_allocated.saturating_sub(freed);
-        (Some(ptr), freed)
+        let WhitePartition {
+            plain,
+            doomed_upvals,
+            ..
+        } = self.partition_white(&candidates, false);
+        self.pending_doomed_upvals = doomed_upvals;
+        plain
     }
 
     /// Drops dead entries from a surviving weak table. Array slots become nil
@@ -1524,27 +1707,12 @@ impl GcTracker {
             );
         }
 
-        // Break closed-upvalue cycles in doomed closures only for upvalues not
-        // shared with any live closure.
-        let doomed_closures = std::mem::take(&mut self.pending_doomed_closures);
-        if !doomed_closures.is_empty() {
-            let mut upval_counts: FxHashMap<*const crate::vm::value::Upvalue, usize> =
-                FxHashMap::default();
-            for c in &doomed_closures {
-                for uv in &c.upvalues {
-                    if !uv.is_open() {
-                        *upval_counts.entry(Rc::as_ptr(uv)).or_insert(0) += 1;
-                    }
-                }
-            }
-            for c in &doomed_closures {
-                for uv in &c.upvalues {
-                    if !uv.is_open()
-                        && upval_counts.get(&Rc::as_ptr(uv)).copied() == Some(Rc::strong_count(uv))
-                    {
-                        uv.set_closed(Value::NIL);
-                    }
-                }
+        // Break closed-upvalue cycles only for doomed upvalues with no
+        // external live holder.
+        let doomed_upvals = std::mem::take(&mut self.pending_doomed_upvals);
+        for (uv, expected) in doomed_upvals {
+            if !uv.is_open() && Rc::strong_count(&uv).saturating_sub(1) <= expected {
+                uv.set_closed(Value::NIL);
             }
         }
 
@@ -1570,13 +1738,17 @@ impl GcTracker {
                     self.sweep_freed += header.size;
                     self.bytes_allocated = self.bytes_allocated.saturating_sub(header.size);
                 }
-                {
+                let cleared = {
                     let mut tbl = rc.borrow_mut();
-                    tbl.array.clear();
-                    tbl.fields.clear();
-                    tbl.general = None;
-                    tbl.metatable = None;
-                }
+                    (
+                        std::mem::take(&mut tbl.array),
+                        std::mem::take(&mut tbl.fields),
+                        tbl.general.take(),
+                        tbl.metatable.take(),
+                        tbl.co_state.take(),
+                    )
+                };
+                drop(cleared);
                 if !self.pinned.is_empty() {
                     self.pinned.remove(&ptr);
                 }
@@ -2179,5 +2351,86 @@ mod tests {
         let freed = collect_all(&mut gc, &stack_with_live, &globals);
         assert_eq!(freed, 2 * 64);
         assert_eq!(tracked(&gc), 1);
+    }
+
+    #[test]
+    fn test_gc_write_barrier_kv_grays_black_table_for_white_key() {
+        let mut gc = GcTracker::new();
+
+        let parent_rc = Rc::new(RefCell::new(VmTable::new()));
+        let key_rc = Rc::new(RefCell::new(VmTable::new()));
+        gc.register_table(&parent_rc);
+        gc.register_table(&key_rc);
+        gc.begin_cycle();
+
+        let p_ptr = Rc::as_ptr(&parent_rc);
+        let epoch = gc.epoch;
+        if let Some((_, h)) = gc.tables.get_mut(&p_ptr) {
+            h.paint(epoch, GcColor::Black);
+        }
+
+        gc.write_barrier_kv(
+            &Value::table(parent_rc.clone()),
+            &Value::table(key_rc.clone()),
+            &Value::int(1),
+        );
+
+        assert_eq!(color_of(&gc, &parent_rc), GcColor::Gray);
+        assert_eq!(gc.gray_stack.len(), 1);
+    }
+
+    #[test]
+    fn test_gc_ensure_table_registered_is_idempotent() {
+        let mut gc = GcTracker::new();
+
+        let tracked_tbl = Rc::new(RefCell::new(VmTable::new()));
+        gc.register_table(&tracked_tbl);
+        let bytes_after_first = gc.bytes_allocated;
+
+        // Re-ensuring while still in `young` must not double-register.
+        gc.ensure_table_registered(&tracked_tbl);
+        assert_eq!(gc.bytes_allocated, bytes_after_first);
+        assert_eq!(tracked(&gc), 1);
+
+        // Re-ensuring a nursery entry after many later allocations still
+        // recognizes it in O(1) without flushing `young` or inflating bytes.
+        let mut live_filler = Vec::new();
+        for _ in 0..10 {
+            let extra = Rc::new(RefCell::new(VmTable::new()));
+            gc.register_table(&extra);
+            live_filler.push(extra);
+        }
+        let bytes_with_filler = gc.bytes_allocated;
+        gc.ensure_table_registered(&tracked_tbl);
+        assert_eq!(gc.bytes_allocated, bytes_with_filler);
+        assert_eq!(tracked(&gc), 11);
+        assert_eq!(gc.young.len(), 11);
+
+        // Promote into `tables`, paint black, mark finalized, and ensure again:
+        // header stays intact.
+        gc.flush_young();
+        let ptr = Rc::as_ptr(&tracked_tbl);
+        let epoch = gc.epoch;
+        if let Some((_, h)) = gc.tables.get_mut(&ptr) {
+            h.paint(epoch, GcColor::Black);
+            h.finalized = true;
+        }
+        gc.ensure_table_registered(&tracked_tbl);
+        assert_eq!(gc.bytes_allocated, bytes_with_filler);
+        assert_eq!(color_of(&gc, &tracked_tbl), GcColor::Black);
+        assert!(gc.tables.get(&ptr).is_some_and(|(_, h)| h.finalized));
+
+        // An untracked table gets registered once.
+        let untracked = Rc::new(RefCell::new(VmTable::new()));
+        assert!(!untracked.borrow().gc_tracked);
+        gc.ensure_table_registered(&untracked);
+        assert!(untracked.borrow().gc_tracked);
+        assert_eq!(tracked(&gc), 12);
+        let bytes_after_second = gc.bytes_allocated;
+        assert!(bytes_after_second > bytes_with_filler);
+        gc.ensure_table_registered(&untracked);
+        assert_eq!(gc.bytes_allocated, bytes_after_second);
+        assert_eq!(tracked(&gc), 12);
+        drop(live_filler);
     }
 }

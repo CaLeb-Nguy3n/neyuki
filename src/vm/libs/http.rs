@@ -777,7 +777,7 @@ fn builtin_request(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
 }
 
 /// Builds the table `__http_request` returns, parking a streamed body.
-fn finish_request(_vm: &mut VM, raw: RawResponse) -> Result<Vec<Value>, String> {
+fn finish_request(vm: &mut VM, raw: RawResponse) -> Result<Vec<Value>, String> {
     let headers = headers_table(
         raw.headers
             .iter()
@@ -815,7 +815,9 @@ fn finish_request(_vm: &mut VM, raw: RawResponse) -> Result<Vec<Value>, String> 
             fields.push(("stream", integer(id)));
         }
     }
-    Ok(vec![record(fields)])
+    let out = record(fields);
+    vm.gc.register_value_tree(&out);
+    Ok(vec![out])
 }
 
 /// `__http_read(stream, size?)` reads the next chunk of a streamed response
@@ -1005,11 +1007,13 @@ fn builtin_accept(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     crate::vm::libs::background::run(
         vm,
         move || accept_request(&server, max_body, timeout),
-        |_vm, accepted| {
-            Ok(vec![match accepted {
+        |vm, accepted| {
+            let out = match accepted {
                 Some((request, bytes)) => park_request(request, bytes),
                 None => Value::NIL,
-            }])
+            };
+            vm.gc.register_value_tree(&out);
+            Ok(vec![out])
         },
     )
 }
@@ -1649,8 +1653,10 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn forbidden_static() -> Value {
-    record(vec![("status", Value::str("forbidden"))])
+fn forbidden_static(vm: &mut VM) -> Value {
+    let out = record(vec![("status", Value::str("forbidden"))]);
+    vm.gc.register_value_tree(&out);
+    out
 }
 
 /// `__http_resolve_static(root, reqPath, indexFile?, dotfiles?, alreadyDecoded?)`: resolves a
@@ -1685,17 +1691,17 @@ fn builtin_resolve_static(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, Str
         // The router already decoded the path exactly once; decoding again
         // would let `%2561dmin` slip past prefix middleware as `admin`.
         if req_path.contains('\0') {
-            return Ok(vec![forbidden_static()]);
+            return Ok(vec![forbidden_static(vm)]);
         }
         req_path.clone()
     } else {
         match percent_decode_path(&req_path) {
             Ok(p) => p,
-            Err(_) => return Ok(vec![forbidden_static()]),
+            Err(_) => return Ok(vec![forbidden_static(vm)]),
         }
     };
     if decoded.contains('\\') {
-        return Ok(vec![forbidden_static()]);
+        return Ok(vec![forbidden_static(vm)]);
     }
 
     let mut segments: Vec<&str> = Vec::new();
@@ -1704,11 +1710,11 @@ fn builtin_resolve_static(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, Str
             continue;
         }
         if seg == ".." {
-            return Ok(vec![forbidden_static()]);
+            return Ok(vec![forbidden_static(vm)]);
         }
         if seg.starts_with('.') {
             match dotfiles.as_str() {
-                "deny" => return Ok(vec![forbidden_static()]),
+                "deny" => return Ok(vec![forbidden_static(vm)]),
                 "ignore" => return Ok(vec![Value::NIL]),
                 _ => {}
             }
@@ -1745,14 +1751,16 @@ fn builtin_resolve_static(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, Str
         let size = bytes.len() as u64;
         let etag = format!("W/\"{:x}-{:x}\"", size, fnv1a_64(&bytes));
         let mime = mime_for_path(Path::new(&bundled_key));
-        return Ok(vec![record(vec![
+        let out = record(vec![
             ("status", Value::str("ok")),
             ("bundled", Value::TRUE),
             ("path", Value::string(bundled_key)),
             ("size", integer(size)),
             ("etag", Value::string(etag)),
             ("contentType", Value::str(mime)),
-        ])]);
+        ]);
+        vm.gc.register_value_tree(&out);
+        return Ok(vec![out]);
     }
 
     vm.permissions.check_read(&root)?;
@@ -1784,7 +1792,7 @@ fn builtin_resolve_static(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, Str
     };
     // Prevent symlink escapes outside the static root directory.
     if !canon_target.starts_with(&canon_root) {
-        return Ok(vec![forbidden_static()]);
+        return Ok(vec![forbidden_static(vm)]);
     }
     let Ok(meta) = fs::metadata(&canon_target) else {
         return Ok(vec![Value::NIL]);
@@ -1807,14 +1815,16 @@ fn builtin_resolve_static(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, Str
     let etag = format!("W/\"{:x}-{:x}-{:x}\"", size, mtime_secs, mtime_nanos);
     let mime = mime_for_path(&canon_target);
 
-    Ok(vec![record(vec![
+    let out = record(vec![
         ("status", Value::str("ok")),
         ("bundled", Value::FALSE),
         ("path", Value::string(target_str)),
         ("size", integer(size)),
         ("etag", Value::string(etag)),
         ("contentType", Value::str(mime)),
-    ])])
+    ]);
+    vm.gc.register_value_tree(&out);
+    Ok(vec![out])
 }
 
 /// `__http_respond_file(request, status, headers?, path, isBundled, headOnly)`:
@@ -2210,7 +2220,7 @@ fn parse_multipart_bytes_with_limits(
 /// `__http_parse_multipart(source, contentType, maxParts?, maxFieldSize?,
 /// maxFileSize?, maxHeaderBytes?)`: parses a `multipart/form-data` payload
 /// from a parked request id (using lossless raw bytes), a `Buffer`, or a string.
-fn builtin_parse_multipart(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+fn builtin_parse_multipart(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let content_type = string_arg(args, 1, "contentType")?;
     let mut limits = MultipartLimits::default();
     if args.get(2).is_some_and(|v| !v.is_nil()) {
@@ -2254,6 +2264,7 @@ fn builtin_parse_multipart(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, S
             ));
         }
     };
+    vm.gc.register_value_tree(&result);
     Ok(vec![result])
 }
 

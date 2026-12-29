@@ -1251,7 +1251,6 @@ fn bigint_eq_float(b: &BigInt, f: f64) -> bool {
     f.fract() == 0.0 && BigInt::from_f64(f).is_some_and(|v| &v == b)
 }
 
-#[derive(Clone)]
 pub struct VmTable {
     pub array: Vec<Value>,
     pub fields: crate::vm::table::FieldMap,
@@ -1264,12 +1263,28 @@ pub struct VmTable {
     /// removed hash key. Zero when nothing was trimmed.
     pub array_peak: usize,
     pub frozen: bool,
+    pub gc_tracked: bool,
     pub metatable: Option<Rc<RefCell<VmTable>>>,
     /// Strong owner of a coroutine's execution state when this table is a
     /// coroutine handle. The VM's state map keeps only a weak reference, so
     /// dropping the last handle frees a suspended coroutine immediately by
     /// plain refcounting. Cloning a handle shares the state.
     pub co_state: Option<Rc<RefCell<crate::vm::machine::CoroutineState>>>,
+}
+
+impl Clone for VmTable {
+    fn clone(&self) -> Self {
+        Self {
+            array: self.array.clone(),
+            fields: self.fields.clone(),
+            general: self.general.clone(),
+            array_peak: self.array_peak,
+            frozen: self.frozen,
+            gc_tracked: false,
+            metatable: self.metatable.clone(),
+            co_state: self.co_state.clone(),
+        }
+    }
 }
 
 impl Default for VmTable {
@@ -1286,6 +1301,7 @@ impl VmTable {
             general: None,
             array_peak: 0,
             frozen: false,
+            gc_tracked: false,
             metatable: None,
             co_state: None,
         }
@@ -1302,6 +1318,7 @@ impl VmTable {
             general: None,
             array_peak: 0,
             frozen: false,
+            gc_tracked: false,
             metatable: None,
             co_state: None,
         }

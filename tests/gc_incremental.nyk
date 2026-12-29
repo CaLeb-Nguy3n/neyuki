@@ -56,7 +56,10 @@ for k = 1, 3000 do
     last_fixed[idx] = k
     o.list[#o.list + 1] = { k }
     table.insert(o.list, { k + 1 })
+    table.insert(o.list, 1, { k + 2 }, 999)
+    o[{ key_id = k }] = 1
     rawset(o, "raw", { k })
+    rawset(o, { raw_key_id = k }, 1)
     setmetatable(o, { __index = { shared = k } })
     o.cb = make_callback(k)
     last_cb[idx] = k

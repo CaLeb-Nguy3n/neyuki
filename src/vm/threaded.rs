@@ -932,13 +932,15 @@ fn new_table_inner(
     if vm.gc.step_due() {
         vm.gc_auto_step()?;
     }
-    let table = if array_cap == 0 && fields_cap == 0 {
+    let mut table = if array_cap == 0 && fields_cap == 0 {
         VmTable::new()
     } else {
         VmTable::with_capacity(array_cap as usize, fields_cap as usize)
     };
+    table.gc_tracked = true;
     let rc = Rc::new(RefCell::new(table));
-    let size = 64 + (array_cap as usize) * std::mem::size_of::<Value>();
+    let slots = array_cap as usize + fields_cap as usize;
+    let size = 64 + slots * std::mem::size_of::<Value>();
     vm.gc.register_table_sized(&rc, size);
     unsafe {
         let new_regs = vm.stack.as_mut_ptr().add(base);
@@ -1286,8 +1288,11 @@ fn cold_set_table(
         unsafe { std::hint::unreachable_unchecked() }
     };
     unsafe {
-        vm.gc
-            .write_barrier(&*regs.add(table as usize), &*regs.add(val as usize));
+        vm.gc.write_barrier_kv(
+            &*regs.add(table as usize),
+            &*regs.add(key as usize),
+            &*regs.add(val as usize),
+        );
         if try_set_table_fast(regs, table, key, val) {
             dispatch!(vm, regs, pc, consts, dtbl);
         }

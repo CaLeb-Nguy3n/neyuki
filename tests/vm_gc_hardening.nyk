@@ -249,4 +249,115 @@ end
 debug.sethook()
 assert(lt_branch == "else", "__lt false branch taken when enabling trap")
 
+-- 13. Shared closed upvalue cycles preserve live closures while collecting dead cycles.
+local shared_probe = setmetatable({}, { __mode = "k" })
+local function make_shared_uv_cycle()
+    local secret = { x = 42 }
+    local inner = function()
+        return secret.x
+    end
+    local shared = inner
+    local live_fn = function()
+        return shared()
+    end
+    local dead_tbl = {}
+    local dead_fn = function()
+        local _ = dead_tbl
+        return shared
+    end
+    dead_tbl.fn = dead_fn
+    shared_probe[dead_tbl] = true
+    return live_fn
+end
+local ok_suv, live_suv = pcall(make_shared_uv_cycle)
+assert(ok_suv)
+collectgarbage("collect")
+collectgarbage("collect")
+assert(live_suv() == 42, "shared closed upvalue preserved for live closure")
+local suv_left = 0
+for _ in pairs(shared_probe) do
+    suv_left = suv_left + 1
+end
+assert(suv_left == 0, "dead table/closure cycle collected without leaking")
+
+-- 14. Mutual __gc tables and resurrection do not corrupt surviving fields.
+local saved_mut = nil
+local function make_mutual_gc()
+    local a = { tag = "A" }
+    local b = { tag = "B" }
+    a.b = b
+    b.a = a
+    setmetatable(a, {
+        __gc = function(self)
+            assert(self.b.tag == "B", "peer table intact during finalization")
+            saved_mut = self
+        end,
+    })
+    setmetatable(b, {
+        __gc = function(self)
+            assert(self.a.tag == "A")
+        end,
+    })
+end
+pcall(make_mutual_gc)
+collectgarbage("collect")
+collectgarbage("collect")
+assert(saved_mut ~= nil and saved_mut.tag == "A" and saved_mut.b.tag == "B", "mutual __gc resurrection")
+
+-- 15. Cyclic suspended coroutines are collected, and caller stack stays rooted during resume.
+local co_probe = setmetatable({}, { __mode = "k" })
+local function make_co_cycle()
+    local holder = {}
+    local co = nil
+    co = coroutine.create(function()
+        local local_tbl = { back = co, h = holder }
+        holder.co = co
+        holder.inner = local_tbl
+        coroutine.yield(1)
+        return local_tbl
+    end)
+    local ok, v = coroutine.resume(co)
+    assert(ok and v == 1)
+    co_probe[co] = true
+    co_probe[holder] = true
+end
+pcall(make_co_cycle)
+collectgarbage("collect")
+collectgarbage("collect")
+local co_left = 0
+for _ in pairs(co_probe) do
+    co_left = co_left + 1
+end
+assert(co_left == 0, "cyclic suspended coroutine collected")
+
+local caller_val = { n = 321 }
+local caller_weak = setmetatable({}, { __mode = "v" })
+caller_weak.v = caller_val
+local gc_co = coroutine.create(function()
+    local _ = caller_weak
+    collectgarbage("collect")
+    return "ok"
+end)
+local ok_gcco, res_gcco = coroutine.resume(gc_co)
+assert(ok_gcco and res_gcco == "ok")
+assert(caller_val.n == 321 and rawget(caller_weak, "v") == caller_val, "caller stack rooted during resume")
+
+-- 16. TForCall handles self-state (iter == state == table) and frozen state without panic or mutation.
+local function tfor_pair(a, b)
+    return a, b
+end
+local tfor_tbl = { a = 1, b = 2 }
+local tfor_sum = 0
+for _, v in tfor_pair(tfor_tbl, tfor_tbl) do
+    tfor_sum = tfor_sum + v
+end
+assert(tfor_sum == 3 and tfor_tbl.a == 1 and tfor_tbl.b == 2, "tfor with iter == state does not panic")
+
+local frozen_state = table.freeze({ 10, 20, 30 })
+local tfor_sum2 = 0
+for _, v in tfor_pair(tfor_tbl, frozen_state) do
+    tfor_sum2 = tfor_sum2 + v
+end
+assert(tfor_sum2 == 3 and #frozen_state == 3 and frozen_state[1] == 10 and frozen_state[3] == 30, "frozen state untouched")
+
 print("[pass] hardening batch 1a")

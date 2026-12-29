@@ -159,20 +159,27 @@ fn new_table(table: VmTable) -> Value {
 /// `__csv_decode(text, delimiter, header)`: an array of records, each an
 /// array of strings, or with `header` an array of tables keyed by the
 /// names on the first line.
-fn builtin_decode(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+fn builtin_decode(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let text = str_arg(args, 0, "text")?;
     let delimiter = delimiter_arg(args, 1)?;
     let header = bool_arg(args, 2, "header")?;
+    if vm.gc.step_due() {
+        vm.gc_auto_step()?;
+    }
     let records = parse(text, delimiter)?;
     let mut records = records.into_iter();
     if !header {
         let rows = records
             .map(|record| array(record.fields.into_iter().map(Value::string).collect()))
             .collect();
-        return Ok(vec![array(rows)]);
+        let out = array(rows);
+        vm.gc.register_value_tree(&out);
+        return Ok(vec![out]);
     }
     let Some(names) = records.next() else {
-        return Ok(vec![array(Vec::new())]);
+        let out = array(Vec::new());
+        vm.gc.register_value_tree(&out);
+        return Ok(vec![out]);
     };
     let mut seen = HashSet::new();
     for name in &names.fields {
@@ -200,7 +207,9 @@ fn builtin_decode(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
         }
         rows.push(new_table(row));
     }
-    Ok(vec![array(rows)])
+    let out = array(rows);
+    vm.gc.register_value_tree(&out);
+    Ok(vec![out])
 }
 
 /// Whether a row is keyed by column names rather than an array.

@@ -56,16 +56,26 @@ fn builtin_null(_vm: &mut VM, _args: &[Value]) -> Result<Vec<Value>, String> {
     Ok(vec![json::null_sentinel()])
 }
 
-fn builtin_decode(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+fn builtin_decode(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let text = str_arg(args, 0, "text")?;
     let keep_null = bool_arg(args, 1, "keepNull")?;
-    Ok(vec![decode_single(text, keep_null)?])
+    if vm.gc.step_due() {
+        vm.gc_auto_step()?;
+    }
+    let val = decode_single(text, keep_null)?;
+    vm.gc.register_value_tree(&val);
+    Ok(vec![val])
 }
 
-fn builtin_decode_all(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
+fn builtin_decode_all(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let text = str_arg(args, 0, "text")?;
     let keep_null = bool_arg(args, 1, "keepNull")?;
-    Ok(vec![decode_all(text, keep_null)?])
+    if vm.gc.step_due() {
+        vm.gc_auto_step()?;
+    }
+    let val = decode_all(text, keep_null)?;
+    vm.gc.register_value_tree(&val);
+    Ok(vec![val])
 }
 
 fn builtin_encode(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
