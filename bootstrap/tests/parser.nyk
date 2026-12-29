@@ -713,6 +713,20 @@ describe("readline", function()
         expect(engine:feed_line("    default: 0\n").__variant):toBe("Incomplete")
         expect(engine:feed_line("end\n") == ChunkStatus.Complete):toBe(true)
     end)
+
+    it("ignores keywords inside long-bracket strings and block comments", function()
+        local engine = ReadLine.new()
+        expect(engine:feed_line("local s = [[\nif ok > 5\nend\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("]]\n") == ChunkStatus.Complete):toBe(true)
+        engine:take_chunk()
+
+        expect(engine:feed_line("local s = [=[\n]] if a then\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("]=]\n") == ChunkStatus.Complete):toBe(true)
+        engine:take_chunk()
+
+        expect(engine:feed_line("--[[\nif a then\n").__variant):toBe("Incomplete")
+        expect(engine:feed_line("]]\n") == ChunkStatus.Complete):toBe(true)
+    end)
 end)
 
 describe("type expressions", function()
