@@ -1316,6 +1316,8 @@ impl<'a> FunctionEmitter<'a> {
                     let lbl_step_flt = format!("for_sflt_{}", id);
                     let lbl_over = format!("for_over_{}", id);
                     let lbl_cmp = format!("for_cmp_{}", id);
+                    let lbl_pos = format!("for_pos_{}", id);
+                    let lbl_neg = format!("for_neg_{}", id);
 
                     let b = self.eval_place(&Place::local(*base));
                     let lim = self.eval_place(&Place::local(limit_local));
@@ -1463,35 +1465,50 @@ impl<'a> FunctionEmitter<'a> {
                         is_neg, is_neg_v
                     );
 
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {}, label %{}, label %{}",
+                        is_neg, lbl_neg, lbl_pos
+                    );
+
+                    let _ = writeln!(self.out, "{}:", lbl_pos);
                     let pos_cmp_v = self.tmp();
                     let _ = writeln!(
                         self.out,
                         "  {} = call %NykVal @__nyk_le(%NykVal {}, %NykVal {})",
                         pos_cmp_v, next, lim
                     );
+                    let pos_cond = self.tmp();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = call i1 @__nyk_truthy(%NykVal {})",
+                        pos_cond, pos_cmp_v
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {}, label %{}, label %{}",
+                        pos_cond,
+                        Self::bb_name(*body_bb),
+                        Self::bb_name(*exit_bb)
+                    );
+
+                    let _ = writeln!(self.out, "{}:", lbl_neg);
                     let neg_cmp_v = self.tmp();
                     let _ = writeln!(
                         self.out,
                         "  {} = call %NykVal @__nyk_ge(%NykVal {}, %NykVal {})",
                         neg_cmp_v, next, lim
                     );
-
-                    let cond_v = self.tmp();
-                    let _ = writeln!(
-                        self.out,
-                        "  {} = select i1 {}, %NykVal {}, %NykVal {}",
-                        cond_v, is_neg, neg_cmp_v, pos_cmp_v
-                    );
-                    let cond = self.tmp();
+                    let neg_cond = self.tmp();
                     let _ = writeln!(
                         self.out,
                         "  {} = call i1 @__nyk_truthy(%NykVal {})",
-                        cond, cond_v
+                        neg_cond, neg_cmp_v
                     );
                     let _ = writeln!(
                         self.out,
                         "  br i1 {}, label %{}, label %{}",
-                        cond,
+                        neg_cond,
                         Self::bb_name(*body_bb),
                         Self::bb_name(*exit_bb)
                     );

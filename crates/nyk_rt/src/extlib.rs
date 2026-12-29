@@ -12,10 +12,10 @@
 //! Values cross as in the VM: scalars and strings are copied, tables,
 //! functions and buffers are handles, local to the extension call that got
 //! them unless retained. A stale handle is an error, not undefined
-//! behaviour. The differences come from the runtime: there is no sandbox,
-//! so `check_permission` allows everything, and no background work ever
-//! calls the waker `set_waker` installs. `task_park`, `next_due` and
-//! `run_tasks` drive the scheduler of `tasklib.rs` as they drive the VM's.
+//! behaviour. The main difference comes from the runtime: there is no
+//! sandbox, so `check_permission` allows everything. `task_park`,
+//! `set_waker`, `next_due` and `run_tasks` drive the scheduler of
+//! `tasklib.rs` as they drive the VM's.
 //! An error in a script function that an extension calls comes back to it
 //! as an error result, as on the VM.
 
@@ -174,7 +174,6 @@ struct Registry {
     closed: Vec<bool>,
     /// Service name -> `(owning lib_id, vtable ptr)`.
     services: HashMap<Vec<u8>, (usize, usize)>,
-    waker: Option<(WakeFn, *mut c_void)>,
 }
 
 thread_local! {
@@ -523,6 +522,7 @@ unsafe extern "C-unwind" fn ext_trampoline(
     args: *const NykVal,
     argc: u32,
 ) -> u32 {
+    crate::gc::safepoint();
     // SAFETY: made by `function`, called like a generated function.
     let (id, args) = unsafe { (closure_id(env), call_args(args, argc)) };
     let results = call_ext(id, args).unwrap_or_else(|msg| fail(&msg));
@@ -556,9 +556,12 @@ pub(crate) fn call_ext(id: usize, args: &[NykVal]) -> Result<Vec<NykVal>, String
     // SAFETY: the extension registered `func` with `user_data`; the
     // arguments and everything they point to live until `frame` drops.
     let ret = unsafe { (bound.func)(ext_args.len(), ext_args.as_ptr(), bound.user_data) };
-    let (serial, parked) = STATE.with_borrow_mut(|s| (s.serial(), s.parked.take()));
+    let parked = STATE.with_borrow_mut(|s| {
+        let serial = s.serial();
+        s.parked.take_if(|p| p.0 == serial)
+    });
     if ret.tag == EXT_YIELD {
-        let Some((_, wait, pump, data)) = parked.filter(|p| p.0 == serial) else {
+        let Some((_, wait, pump, data)) = parked else {
             return Err("extension returned YIELD without parking the task".to_string());
         };
         // The frame goes first: the task is suspended past this return.
@@ -1133,17 +1136,32 @@ fn ext_pump(pump: PumpFn, user_data: *mut c_void) -> tasklib::PumpHook {
     })
 }
 
-/// Kept, though no background work of this runtime ever calls it.
+/// A wake callback and its data, handed to worker threads.
+struct ExtWaker(WakeFn, *mut c_void);
+// SAFETY: `NeyukiExtWakeFn` is documented as thread-safe and callable from
+// worker threads.
+unsafe impl Send for ExtWaker {}
+// SAFETY: as above.
+unsafe impl Sync for ExtWaker {}
+
+/// Installs `wake` as the scheduler's waker: background work that completes
+/// calls it so a blocked event loop returns and lets the scheduler run.
+/// Replaces any waker installed before.
 unsafe extern "C" fn api_set_waker(wake: WakeFn, user_data: *mut c_void) -> bool {
     if in_frame(|_| Ok(())).is_err() {
         return false;
     }
-    REGISTRY.with_borrow_mut(|r| r.waker = Some((wake, user_data)));
+    let waker = ExtWaker(wake, user_data);
+    tasklib::set_waker(std::sync::Arc::new(move || {
+        let ExtWaker(wake, data) = &waker;
+        // SAFETY: registered by the extension as a thread-safe waker.
+        unsafe { wake(*data) }
+    }));
     true
 }
 
 unsafe extern "C" fn api_has_waker() -> bool {
-    in_frame(|_| Ok(())).is_ok() && REGISTRY.with_borrow(|r| r.waker.is_some())
+    in_frame(|_| Ok(())).is_ok() && tasklib::has_waker()
 }
 
 /// Seconds until the next task is due (0 when one is ready) in
@@ -1352,6 +1370,72 @@ mod tests {
     }
 
     unsafe extern "C" fn wake(_: *mut c_void) {}
+
+    unsafe extern "C" fn count_wake(ud: *mut c_void) {
+        // SAFETY: points to the test's `AtomicUsize` for the duration of the join.
+        let counter = unsafe { &*ud.cast::<std::sync::atomic::AtomicUsize>() };
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn noop_pump(_: f64, _: *mut c_void) -> ExtValue {
+        ExtValue::NIL
+    }
+
+    #[test]
+    fn set_waker_fires_from_background_completion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        tasklib::clear_waker();
+        let count = AtomicUsize::new(0);
+        let ud = std::ptr::from_ref(&count).cast_mut().cast::<c_void>();
+        {
+            let _frame = Frame::push();
+            // SAFETY: inside an active extension frame with a valid counter pointer.
+            unsafe {
+                assert!(!api_has_waker());
+                assert!(api_set_waker(count_wake, ud));
+                assert!(api_has_waker());
+            }
+        }
+        let (id, inbox) = tasklib::expect_completion(NykVal::NIL);
+        std::thread::spawn(move || {
+            inbox.push(crate::background::Completion {
+                id,
+                finish: Box::new(|| Ok(Vec::new())),
+            });
+        })
+        .join()
+        .expect("worker thread");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        tasklib::cancel_waiting(id);
+        tasklib::clear_waker();
+    }
+
+    #[test]
+    fn nested_call_does_not_clobber_outer_parked_state() {
+        let fn_id = REGISTRY.with_borrow_mut(|r| {
+            let lib = r.closed.len();
+            r.closed.push(false);
+            r.fns.push(BoundFn {
+                func: add,
+                user_data: std::ptr::null_mut(),
+                lib,
+            });
+            r.fns.len() - 1
+        });
+        let _outer = Frame::push();
+        let wait = Duration::from_secs(1);
+        let outer_serial = STATE.with_borrow_mut(|s| {
+            let serial = s.serial();
+            s.parked = Some((serial, wait, noop_pump, std::ptr::null_mut()));
+            serial
+        });
+        let args = [NykVal::int(3), NykVal::int(4)];
+        let out = call_ext(fn_id, &args).expect("nested call");
+        assert_eq!(out, [NykVal::int(7)]);
+        let remaining = STATE.with_borrow_mut(|s| s.parked.take());
+        assert_eq!(remaining.map(|p| p.0), Some(outer_serial));
+    }
 
     #[test]
     fn libraries_are_extracted_once_by_content() {

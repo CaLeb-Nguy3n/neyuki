@@ -114,18 +114,37 @@ pub(crate) fn construct(structure: NykVal, given: NykVal, owned: bool) -> Option
             ..Table::default()
         })
     };
-    // `instance` and, through the description, the defaults stay on the
-    // stack or in a table, where the collector finds them.
-    for (name, default, computed) in missing {
-        let value = if computed {
-            gc::with_roots(&[instance, structure], || first(call_value(default, &[])))
-        } else {
-            default
-        };
+    let set_field = |name: NykVal, value: NykVal| {
         // SAFETY: the reference is gone before any other one is made.
-        let set = unsafe { &mut *(instance.raw as usize as *mut Table) }.set(name, value);
-        if let Err(msg) = set {
+        let table = unsafe { &mut *(instance.raw as usize as *mut Table) };
+        if let Err(msg) = table.set(name, value) {
             crate::fail(msg);
+        }
+    };
+    if missing.iter().any(|&(_, _, computed)| computed) {
+        // Keep `instance`, `structure`, and every queued field name and default
+        // alive across computed default callbacks, even if a callback clears
+        // `S.new`, detaches the metatable, or mutates `__struct` and collects.
+        let mut roots = Vec::with_capacity(2 + missing.len() * 2);
+        roots.push(instance);
+        roots.push(structure);
+        for &(name, default, _) in &missing {
+            roots.push(name);
+            roots.push(default);
+        }
+        gc::with_roots(&roots, || {
+            for (name, default, computed) in missing {
+                let value = if computed {
+                    first(call_value(default, &[]))
+                } else {
+                    default
+                };
+                set_field(name, value);
+            }
+        });
+    } else {
+        for (name, default, _) in missing {
+            set_field(name, default);
         }
     }
     // SAFETY: as above.

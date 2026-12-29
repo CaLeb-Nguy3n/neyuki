@@ -4457,3 +4457,152 @@ print(again[1], pcall(ext.greet, "late"))
     assert_eq!(vm.stdout, native.stdout);
     assert_eq!(vm.stdout, stressed.stdout);
 }
+
+#[test]
+fn struct_computed_default_roots_remaining_defaults_across_gc() {
+    check_extern_case(
+        "struct_default_gc_roots",
+        "\
+local S
+local base = 20
+local suffix = \"!\"
+local function wipe()
+    S.new = nil
+    setmetatable(S, nil)
+    collectgarbage()
+    return 10
+end
+struct Box {
+    a: number = wipe(),
+    b: number = base + 2,
+    c: string = \"ok\" .. suffix,
+}
+S = Box
+local inst = S {}
+print(inst.a, inst.b, inst.c, getmetatable(inst) == S)
+",
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
+fn table_sort_restores_array_on_comparator_error() {
+    check_extern_case(
+        "table_sort_error_recovery",
+        "\
+local t = { 3, 1, 4, 1, 5 }
+local ok, err = pcall(table.sort, t, function(a, b)
+    if a == 4 or b == 4 then
+        error(\"boom\")
+    end
+    return a < b
+end)
+print(ok, string.find(tostring(err), \"boom\") ~= nil, #t)
+local sum = 0
+for i = 1, #t do
+    sum += t[i]
+end
+print(sum)
+
+local f = { 2, 1 }
+local ok2, err2 = pcall(table.sort, f, function(a, b)
+    table.freeze(f)
+    return a < b
+end)
+print(ok2, string.find(tostring(err2), \"frozen\") ~= nil)
+",
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
+fn failed_require_is_not_cached_as_empty_table() {
+    check_files(
+        "require_error_cleanup",
+        &[
+            (
+                "main.nyk",
+                "\
+local state = require(\"state\")
+local ok1, err1 = pcall(function() return require(\"flaky\") end)
+print(ok1, string.find(tostring(err1), \"not ready\") ~= nil)
+local ok2, err2 = pcall(function() return require(\"flaky\") end)
+print(ok2, string.find(tostring(err2), \"not ready\") ~= nil)
+state.allow = true
+local m1 = require(\"flaky\")
+local m2 = require(\"flaky\")
+print(m1.ok, m1 == m2)
+",
+            ),
+            ("state.nyk", "return { allow = false }\n"),
+            (
+                "flaky.nyk",
+                "\
+local state = require(\"state\")
+if not state.allow then
+    error(\"not ready\")
+end
+return { ok = 42 }
+",
+            ),
+        ],
+        &Expect::SameAsVm,
+        &[Mode::Extern],
+    );
+}
+
+#[test]
+fn buffer_readu64_bigint_and_rawlen_match_the_vm() {
+    check_extern_case(
+        "buffer_u64_and_rawlen",
+        "\
+local b = buffer.create(8)
+buffer.fill(b, 0, 0xff, 8)
+local u = buffer.readu64(b, 0)
+print(u, typeof(u), u == 18446744073709551615)
+buffer.writeu64(b, 0, 9223372036854775808, true)
+local u2 = buffer.readu64(b, 0, true)
+print(u2, typeof(u2), u2 == 9223372036854775808)
+buffer.writeu64(b, 0, 9223372036854775807)
+print(buffer.readu64(b, 0))
+print(rawlen(buffer.create(7)), rawlen(buffer.fromstring(\"hello\")))
+print(rawlen({ 1, 2, 3 }), rawlen(\"abcd\"))
+",
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
+fn numeric_for_loop_branches_on_step_sign() {
+    check_extern_case(
+        "numeric_for_step_sign",
+        "\
+local out = {}
+for i = 1, 5, 2 do
+    out[#out + 1] = i
+end
+for i = 5, 1, -2 do
+    out[#out + 1] = i
+end
+local function run_step(a, b, s)
+    local sum = 0
+    for i = a, b, s do
+        sum += i
+    end
+    return sum
+end
+print(table.concat(out, \",\"))
+print(run_step(1, 5, 1), run_step(5, 1, -1), run_step(5, 1, 1), run_step(1, 5, -1))
+local big = 9223372036854775808
+local big_out = {}
+for i = big, big + 2, 1 do
+    big_out[#big_out + 1] = tostring(i)
+end
+for i = big + 2, big, -1 do
+    big_out[#big_out + 1] = tostring(i)
+end
+print(table.concat(big_out, \",\"))
+",
+        Expect::SameAsVm,
+    );
+}
