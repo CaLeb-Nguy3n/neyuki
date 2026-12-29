@@ -1056,6 +1056,7 @@ fn test_install_script() {
             .env_remove("NEYUKI_HOME")
             .env_remove("NEYUKI_VERSION")
             .env_remove("NEYUKI_NO_MODIFY_PATH")
+            .env_remove("NEYUKI_SKIP_CHECKSUM")
             .output()
             .unwrap()
     };
@@ -1109,9 +1110,15 @@ fn test_install_script() {
     assert!(stderr.contains("checksum mismatch"), "{}", stderr);
     assert!(!bin.join("neyuki").exists());
 
-    // Releases from before SHA256SUMS still install.
+    // Missing SHA256SUMS fails closed unless --skip-checksum is passed.
     std::fs::remove_file(release.join("SHA256SUMS")).unwrap();
-    let unchecked = run(&["--version", "v9.9.9", "--no-modify-path"]);
+    let missing = run(&["--version", "v9.9.9", "--no-modify-path"]);
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("SHA256SUMS"), "{}", stderr);
+    assert!(!bin.join("neyuki").exists());
+
+    let unchecked = run(&["--version", "v9.9.9", "--no-modify-path", "--skip-checksum"]);
     assert!(unchecked.status.success());
     assert!(bin.join("neyuki").exists());
     let _ = std::fs::remove_dir_all(&dir);

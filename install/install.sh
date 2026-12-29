@@ -7,10 +7,12 @@
 # to PATH in your shell's startup file. Arguments, after `sh -s --` when
 # piped:
 #
-#   --version <tag>   install that release (v0.12.0) instead of the latest
+#   --version <tag>   install that release (v0.16.0) instead of the latest
 #   --no-modify-path  leave the shell startup files alone
+#   --skip-checksum   skip SHA256SUMS verification (legacy releases only)
 #
-# NEYUKI_VERSION and NEYUKI_NO_MODIFY_PATH=1 do the same.
+# NEYUKI_VERSION, NEYUKI_NO_MODIFY_PATH=1 and NEYUKI_SKIP_CHECKSUM=1 do the
+# same.
 
 set -eu
 
@@ -25,6 +27,8 @@ err() {
 version="${NEYUKI_VERSION:-}"
 modify_path=1
 [ "${NEYUKI_NO_MODIFY_PATH:-}" = 1 ] && modify_path=0
+skip_checksum=0
+[ "${NEYUKI_SKIP_CHECKSUM:-}" = 1 ] && skip_checksum=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --version)
@@ -40,8 +44,12 @@ while [ $# -gt 0 ]; do
             modify_path=0
             shift
             ;;
+        --skip-checksum)
+            skip_checksum=1
+            shift
+            ;;
         -h | --help)
-            say "usage: install.sh [--version <tag>] [--no-modify-path]"
+            say "usage: install.sh [--version <tag>] [--no-modify-path] [--skip-checksum]"
             exit 0
             ;;
         *) err "unknown argument: $1" ;;
@@ -102,15 +110,19 @@ say "Downloading Neyuki $version for $target"
 download "$base/$name.tar.gz" "$tmp/$name.tar.gz" ||
     err "cannot download $base/$name.tar.gz"
 
-# Releases publish SHA256SUMS since this script exists; older ones are
-# installed without the check.
-if download "$base/SHA256SUMS" "$tmp/SHA256SUMS" 2>/dev/null; then
-    expected=$(grep " \*\{0,1\}$name.tar.gz\$" "$tmp/SHA256SUMS" | cut -d ' ' -f 1)
+if [ "$skip_checksum" = 1 ]; then
+    say "Warning: skipping SHA256SUMS verification"
+else
+    download "$base/SHA256SUMS" "$tmp/SHA256SUMS" ||
+        err "cannot download $base/SHA256SUMS (cannot verify checksum; pass --skip-checksum only for legacy releases)"
+    expected=$(awk -v f="$name.tar.gz" '{n=$2; sub(/^\*/, "", n); if (n == f) { print tolower($1); exit }}' "$tmp/SHA256SUMS")
     [ -n "$expected" ] || err "SHA256SUMS does not list $name.tar.gz"
+    printf '%s' "$expected" | grep -Eq '^[0-9a-f]{64}$' ||
+        err "invalid checksum entry for $name.tar.gz in SHA256SUMS"
     if command -v sha256sum >/dev/null 2>&1; then
-        actual=$(sha256sum "$tmp/$name.tar.gz" | cut -d ' ' -f 1)
+        actual=$(sha256sum "$tmp/$name.tar.gz" | cut -d ' ' -f 1 | tr 'A-F' 'a-f')
     elif command -v shasum >/dev/null 2>&1; then
-        actual=$(shasum -a 256 "$tmp/$name.tar.gz" | cut -d ' ' -f 1)
+        actual=$(shasum -a 256 "$tmp/$name.tar.gz" | cut -d ' ' -f 1 | tr 'A-F' 'a-f')
     else
         err "needs sha256sum or shasum to check the download"
     fi
