@@ -55,6 +55,20 @@ describe("equals", function()
         local a, b = {}, {}
         a.next, b.next = a, b
         expect(test.equals(a, b)):toBe(true)
+
+        -- Differing cycle lengths: 1-cycle vs 2-cycle.
+        local c1 = { v = 1 }
+        c1.next = c1
+        local c2a = { v = 1 }
+        local c2b = { v = 1 }
+        c2a.next = c2b
+        c2b.next = c2a
+        expect(test.equals(c1, c2a)):toBe(true)
+
+        local d2b = { v = 1, extra = true }
+        local d2a = { v = 1, next = d2b }
+        d2b.next = d2a
+        expect(test.equals(c1, d2a)):toBe(false)
     end)
 end)
 
@@ -290,6 +304,10 @@ describe("snapshots", function()
         expect(updated.passed):toBe(1)
         expect(updated.snapshots.updated):toBe(1)
         expect(fs.read(file)):toContain("  { 1, 3 }")
+
+        -- CRLF line endings in snapshots still match.
+        fs.write(file, "-- neyuki snapshot v1\r\n\r\n== value 1\r\n  { 1, 3 }\r\n")
+        expect(run(false).passed):toBe(1)
         fs.remove(dir, true)
     end)
 end)
