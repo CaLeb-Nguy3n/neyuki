@@ -114,6 +114,9 @@ do
     app:get("/users/me", function()
         return http.json({ who = "self" })
     end)
+    app:get("/users/a/b", function()
+        return "static-ab"
+    end)
     app:get("/users/:id", function(req)
         return http.json({ id = req.params.id, q = req.query.q })
     end)
@@ -153,6 +156,18 @@ do
     local r2 = exchange(server, app, function() return http.get(url .. "/users/c++%20dev?q=hello+world") end)
     local d2 = json.decode(r2.body)
     assert(r2.status == 200 and d2.id == "c++ dev" and d2.q == "hello world")
+
+    -- `%2F` stays inside a single route segment instead of splitting the path.
+    local r2b = exchange(server, app, function() return http.get(url .. "/users/a%2Fb") end)
+    local d2b = json.decode(r2b.body)
+    assert(r2b.status == 200 and d2b.id == "a/b")
+
+    assert(http.query({ b = "2", a = "1", c = "3" }) == "a=1&b=2&c=3")
+    local ok6, srv6 = try(http.listen, { host = "::1", port = 0 })
+    if ok6 then
+        assert(string.startswith(srv6.url, "http://[::1]:"), srv6.url)
+        srv6:close()
+    end
 
     local r3 = exchange(server, app, function() return http.get(url .. "/files/docs/v1/readme.md") end)
     assert(json.decode(r3.body).filepath == "docs/v1/readme.md")
@@ -378,6 +393,10 @@ do
     -- decoded exactly once, so `%2561dmin` is the literal segment `%61dmin`.
     local dblEnc = exchange(server, app, function() return http.get(url .. "/assets/%2561dmin/secret.html") end)
     assert(dblEnc.status != 200 and dblEnc.body != "TOP-SECRET", "double-encoded path bypassed auth")
+
+    -- An encoded slash must not bypass prefix middleware to reach a static file.
+    local slashEnc = exchange(server, app, function() return http.get(url .. "/assets/admin%2Fsecret.html") end)
+    assert(slashEnc.status != 200 and slashEnc.body != "TOP-SECRET", "encoded slash bypassed auth")
 
     -- A literal `%` in a file name is served (decoded once, not twice).
     local pct = exchange(server, app, function() return http.get(url .. "/assets/100%25.txt") end)
