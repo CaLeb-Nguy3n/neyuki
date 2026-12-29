@@ -137,6 +137,61 @@ return #collected * 100 + total(table.unpack(collected))";
         assert_eq!(run_via_ir(&code), "44850");
     }
 
+    /// A function body that keeps `count` locals alive until after `middle`.
+    fn with_live_locals(count: usize, middle: &str) -> String {
+        let locals: String = (0..count)
+            .map(|i| format!("local v{i} = os.clock()\n"))
+            .collect();
+        let names: Vec<String> = (0..count).map(|i| format!("v{i}")).collect();
+        format!("{locals}{middle}\nreturn #{{{}}}", names.join(","))
+    }
+
+    #[test]
+    fn test_ir_register_limit_is_an_error_at_every_boundary() {
+        // Laying out a loop or a return next to the last registers must end in
+        // the register limit error, not an arithmetic overflow.
+        let loops = [
+            "for i = os.time(), 3 do print(i) end",
+            "for k, v in {} do print(k, v) end",
+        ];
+        for middle in loops {
+            let mut failed = 0;
+            for count in 236..256 {
+                let code = with_live_locals(count, middle);
+                let stmts = compile_source(&code).expect("syntax error");
+                match crate::compiler::try_compile_to_proto(&stmts) {
+                    Ok(proto) => {
+                        assert_eq!(failed, 0, "{count} locals fit, but fewer did not");
+                        let result = VM::new().execute(proto).expect("execution failed");
+                        assert_eq!(result.to_string(), count.to_string());
+                    }
+                    Err(err) => {
+                        assert!(err.contains("register allocation failure"), "{err}");
+                        failed += 1;
+                    }
+                }
+            }
+            assert!(failed > 0, "{middle}: the limit was never reached");
+        }
+    }
+
+    #[test]
+    fn test_ir_return_count_limit() {
+        let returning = |count: usize| {
+            format!(
+                "local function f(a) return {} end\nreturn select(\"#\", f(1))",
+                vec!["a"; count].join(", ")
+            )
+        };
+        assert_eq!(run_via_ir(&returning(254)), "254");
+        // 255 is `MULTRET` in bytecode, and larger counts do not fit in it.
+        for count in [255, 256, 257, 300] {
+            let stmts = compile_source(&returning(count)).expect("syntax error");
+            let err = crate::compiler::try_compile_to_proto(&stmts).unwrap_err();
+            assert!(err.contains("needs more than 255 registers"), "{err}");
+        }
+    }
+
     #[test]
     fn test_ir_basic() {
         let stmts = vec![];

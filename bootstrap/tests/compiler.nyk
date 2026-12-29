@@ -116,6 +116,19 @@ describe("errors", function()
         expect(proto):toBe(nil)
         expect(err:sub(1, 10)):toBe("bad.nyk:1:")
     end)
+
+    it("reports a return of more values than fit in a frame", function()
+        local function returning(count: int)
+            local source = "local function f(a) return a" .. string.rep(", a", count - 1) .. " end\nprint(f(1))"
+            return CompilerM.compile_program(source, "big.nyk", "O1")
+        end
+        expect(returning(254) != nil):toBe(true)
+        for _, count in { 255, 256, 300 } do
+            local proto, err = returning(count)
+            expect(proto):toBe(nil)
+            expect(err):toContain("needs more than 255 registers")
+        end
+    end)
 end)
 
 describe("--!importall", function()

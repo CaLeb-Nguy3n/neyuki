@@ -64,16 +64,19 @@ impl RegAlloc {
     /// Claims `size` consecutive registers that no variable will ever be given.
     /// Calls and `for` loops need their operands laid out side by side, and the
     /// registers next to an arbitrary variable's are not free to overwrite.
-    fn reserve(&mut self, size: u8, proto: &mut Proto) -> u8 {
+    /// `None` when the run does not fit in the 255 registers of a frame, so
+    /// every offset into a run that is returned is a valid register.
+    fn reserve(&mut self, size: usize, proto: &mut Proto) -> Option<u8> {
         let base = self.next_reg;
-        if self.next_reg.checked_add(size).is_none() {
+        let Ok(next) = u8::try_from(base as usize + size) else {
             self.exhausted = true;
-        }
-        self.next_reg = self.next_reg.saturating_add(size);
+            return None;
+        };
+        self.next_reg = next;
         if self.next_reg > proto.max_registers {
             proto.max_registers = self.next_reg;
         }
-        base
+        Some(base)
     }
 
     /// The register of a variable that has one, without allocating.
@@ -509,6 +512,12 @@ fn ir_function_to_proto(func: &IrFunction, depth: usize) -> Result<Proto, String
         });
     }
 
+    let too_many_registers = || {
+        format!(
+            "register allocation failure: {} needs more than 255 registers",
+            func.name.as_deref().unwrap_or("<anonymous>")
+        )
+    };
     let mut pinned_vars: FxHashSet<IrVar> = new_set();
     for inst in &func.instructions {
         match inst {
@@ -519,7 +528,7 @@ fn ir_function_to_proto(func: &IrFunction, depth: usize) -> Result<Proto, String
                 loop_var,
                 ..
             } => {
-                let rb = regs.reserve(4, &mut proto);
+                let rb = regs.reserve(4, &mut proto).ok_or_else(too_many_registers)?;
                 regs.bind(*base, rb, &mut proto);
                 regs.bind(*limit, rb + 1, &mut proto);
                 regs.bind(*step, rb + 2, &mut proto);
@@ -535,7 +544,9 @@ fn ir_function_to_proto(func: &IrFunction, depth: usize) -> Result<Proto, String
                 ctrl,
                 vars,
             } => {
-                let rb = regs.reserve(3u8.saturating_add(vars.len() as u8), &mut proto);
+                let rb = regs
+                    .reserve(3 + vars.len(), &mut proto)
+                    .ok_or_else(too_many_registers)?;
                 regs.bind(*base, rb, &mut proto);
                 regs.bind(*state, rb + 1, &mut proto);
                 regs.bind(*ctrl, rb + 2, &mut proto);
@@ -568,9 +579,7 @@ fn ir_function_to_proto(func: &IrFunction, depth: usize) -> Result<Proto, String
         .instructions
         .iter()
         .filter_map(|inst| match inst {
-            IrInst::Call { args, retc, .. } => {
-                Some(1u8.saturating_add((args.len() as u8).max(*retc)))
-            }
+            IrInst::Call { args, retc, .. } => Some(1 + args.len().max(*retc as usize)),
             // A spread lays out the consuming call, then its fixed arguments,
             // then the producing call, all in the one window.
             IrInst::Spread { source, sink } => {
@@ -578,27 +587,22 @@ fn ir_function_to_proto(func: &IrFunction, depth: usize) -> Result<Proto, String
                 let consumed = match sink {
                     SpreadSink::Call {
                         fixed_args, retc, ..
-                    } => 1u8
-                        .saturating_add(fixed_args.len() as u8)
-                        .max(1u8.saturating_add(*retc)),
-                    SpreadSink::Return { values } => values.len() as u8,
+                    } => 1 + fixed_args.len().max(*retc as usize),
+                    SpreadSink::Return { values } => values.len(),
                     SpreadSink::List { .. } => 0,
                     // The values land where the producer starts.
                     SpreadSink::Values { dsts } => {
-                        return Some(produced.max(dsts.len() as u8));
+                        return Some(produced.max(dsts.len()));
                     }
                 };
-                Some(consumed.saturating_add(produced))
+                Some(consumed + produced)
             }
             _ => None,
         })
         .max();
-    let call_window = call_slots.map(|slots| regs.reserve(slots, &mut proto));
+    let call_window = call_slots.and_then(|slots| regs.reserve(slots, &mut proto));
     if regs.exhausted {
-        return Err(format!(
-            "register allocation failure: {} needs more than 255 registers",
-            func.name.as_deref().unwrap_or("<anonymous>")
-        ));
+        return Err(too_many_registers());
     }
 
     let mut capture_regs: FxHashMap<u16, Vec<Option<u8>>> = new_map();
@@ -1615,16 +1619,18 @@ fn ir_function_to_proto(func: &IrFunction, depth: usize) -> Result<Proto, String
                     proto.emit(Instruction::Return { base: r, count: 1 }, 1);
                 } else {
                     let base = regs.get(vars[0], &mut proto);
+                    // A count of 255 would read as `MULTRET`.
+                    let needed = u8::try_from(base as usize + vars.len())
+                        .ok()
+                        .filter(|_| vars.len() < MULTRET as usize)
+                        .ok_or_else(too_many_registers)?;
                     let moves: Vec<(u8, u8)> = vars[1..]
                         .iter()
                         .enumerate()
                         .map(|(i, v)| (base + 1 + i as u8, regs.get(*v, &mut proto)))
                         .collect();
                     emit_parallel_moves(&mut proto, moves)?;
-                    let needed = base as usize + vars.len();
-                    if needed > proto.max_registers as usize {
-                        proto.max_registers = needed as u8;
-                    }
+                    proto.max_registers = proto.max_registers.max(needed);
                     proto.emit(
                         Instruction::Return {
                             base,

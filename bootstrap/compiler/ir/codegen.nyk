@@ -62,6 +62,10 @@ end
 
 -- Helpers ----------------------------------------------------------------------
 
+local function too_many_registers(func): string
+    return "register allocation failure: " .. (func.name ?? "<anonymous>") .. " needs more than 255 registers"
+end
+
 local function emit(proto, inst): int
     return ProtoM.emit(proto, inst)
 end
@@ -477,15 +481,17 @@ local function emit_return(G, inst): string?
         emit(proto, { op = "Return", base = regs:get(vars[1], proto), count = 1 })
     else
         local base = regs:get(vars[1], proto)
+        local needed = base + #vars
+        -- A count of 255 would read as MULTRET.
+        if needed > U8_MAX or #vars >= MULTRET then return too_many_registers(G.func) end
         local moves = {}
         for i = 2, #vars do
-            table.insert(moves, { (base + i - 1) & 0xFF, regs:get(vars[i], proto) })
+            table.insert(moves, { base + i - 1, regs:get(vars[i], proto) })
         end
         local err = emit_parallel_moves(proto, moves)
         if err != nil then return err end
-        local needed = base + #vars
-        if needed > proto.max_registers then proto.max_registers = needed & 0xFF end
-        emit(proto, { op = "Return", base = base, count = #vars & 0xFF })
+        if needed > proto.max_registers then proto.max_registers = needed end
+        emit(proto, { op = "Return", base = base, count = #vars })
     end
     return nil
 end
@@ -808,7 +814,7 @@ local function function_to_proto(func, depth: int)
     local cw = nil
     if call_slots != nil then cw = regs:reserve(call_slots, proto) end
     if regs.exhausted then
-        return nil, "register allocation failure: " .. (func.name ?? "<anonymous>") .. " needs more than 255 registers"
+        return nil, too_many_registers(func)
     end
 
     local capture_regs = {}
@@ -947,6 +953,7 @@ local function function_to_proto(func, depth: int)
     end
 
     local G = {
+        func = func,
         proto = proto,
         regs = regs,
         insts = insts,

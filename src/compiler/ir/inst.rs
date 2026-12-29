@@ -56,11 +56,11 @@ impl SpreadSource {
     }
 
     /// How many consecutive registers laying this producer out needs.
-    pub fn slots(&self) -> u8 {
+    pub fn slots(&self) -> usize {
         match self {
             Self::Call { args, trailing, .. } => {
                 let nested = trailing.as_ref().map(|t| t.slots()).unwrap_or(0);
-                1u8.saturating_add(args.len() as u8).saturating_add(nested)
+                1 + args.len() + nested
             }
             Self::Vararg => 1,
         }
