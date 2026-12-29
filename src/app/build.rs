@@ -742,6 +742,14 @@ fn walk(
         // Skip symlinks so cycles cannot loop and links cannot pull files
         // from outside the project root.
         if kind.is_symlink() {
+            // `top_level_filter` is off when walking an asset directory, where
+            // a missing file would otherwise only show when the app runs.
+            if !top_level_filter {
+                eprintln!(
+                    "warning: {} is a symlink and was not bundled",
+                    path.display()
+                );
+            }
             continue;
         }
         if kind.is_dir() {
