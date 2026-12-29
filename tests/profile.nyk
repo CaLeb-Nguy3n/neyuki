@@ -22,3 +22,61 @@ assert(profile.isRunning() == false)
 assert(string.find(report, "workload: calls=1") ~= nil)
 assert(string.find(report, "stop") == nil)
 assert(string.find(report, "tracer") == nil)
+
+-- Tail calls and pcall error unwinding keep the stack balanced.
+local function countdown(n)
+    if n <= 0 then
+        return 0
+    end
+    return countdown(n - 1)
+end
+
+local function boom()
+    error("boom")
+end
+
+local function outer()
+    boom()
+end
+
+profile.start()
+assert(countdown(5) == 0)
+local ok = pcall(outer)
+assert(not ok)
+assert(workload(10) == 55)
+local report2 = profile.stop()
+assert(string.find(report2, "countdown: calls=6") ~= nil, report2)
+assert(string.find(report2, "workload: calls=1") ~= nil, report2)
+
+-- Deep recursion keeps call counts accurate and unwinds cleanly without
+-- scaling per-event cost with stack depth.
+local function deepSum(n)
+    if n <= 0 then
+        return 0
+    end
+    return n + deepSum(n - 1)
+end
+
+local function deepFail(n)
+    if n <= 0 then
+        local missing: any = nil
+        return missing.boom
+    end
+    return deepFail(n - 1) + 1
+end
+
+local baseDepth = debug.getinfo(1).depth
+local function nestedDepth()
+    return debug.getinfo(1).depth
+end
+assert(baseDepth >= 1 and nestedDepth() == baseDepth + 1)
+
+profile.start()
+assert(deepSum(120) == 7260)
+local okDeep = pcall(deepFail, 120)
+assert(not okDeep)
+assert(workload(10) == 55)
+local report3 = profile.stop()
+assert(string.find(report3, "deepSum: calls=121") ~= nil, report3)
+assert(string.find(report3, "deepFail: calls=121") ~= nil, report3)
+assert(string.find(report3, "workload: calls=1") ~= nil, report3)

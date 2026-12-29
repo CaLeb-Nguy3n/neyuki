@@ -144,7 +144,8 @@ fn native_info(table: &mut VmTable, name: &str) {
 
 /// `debug.getinfo(level | function)`: a table describing a running frame or
 /// a function: name, what, source, short_src, linedefined, lastlinedefined,
-/// currentline (frames only), numparams, isvararg, nups and func.
+/// currentline (frames only), depth (frames only), numparams, isvararg, nups
+/// and func.
 fn debug_getinfo(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let mut table = VmTable::new();
     match args.first().map(crate::vm::value::Value::view) {
@@ -161,8 +162,10 @@ fn debug_getinfo(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
                 let Some(frame) = frame_at(vm, level) else {
                     return Ok(vec![Value::NIL]);
                 };
+                let depth = vm.frames.len() - level as usize + 1;
                 proto_info(&mut table, &frame.closure.proto);
                 table.set_str("currentline", Value::int(current_line(frame)));
+                table.set_str("depth", Value::int(depth as i64));
                 table.set_str("func", Value::closure(frame.closure.clone()));
             }
         }

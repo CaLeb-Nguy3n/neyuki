@@ -9,15 +9,33 @@ local stats = {}
 local stack = {}
 local running = false
 
+local function popFrame(now: number)
+    local top = table.remove(stack)
+    local entry = stats[top.name]
+    entry.time = entry.time + (now - top.started)
+end
+
 local function tracer(event: string)
     local info = debug.getinfo(2)
     if info == nil then
         return
     end
+    local depth = info.depth
+    if depth == nil then
+        return
+    end
     if info.func == profile.start or info.func == profile.stop or info.func == profile.isRunning then
         return
     end
+    local now = os.clock()
+    -- Unwind frames abandoned by pcall/try errors before recording the event.
+    while #stack > 0 and stack[#stack].depth > depth do
+        popFrame(now)
+    end
     if event == "call" or event == "tail call" then
+        if event == "tail call" and #stack > 0 and stack[#stack].depth == depth then
+            popFrame(now)
+        end
         local name = info.name ?? "main chunk"
         local entry = stats[name]
         if entry == nil then
@@ -25,11 +43,9 @@ local function tracer(event: string)
             stats[name] = entry
         end
         entry.calls = entry.calls + 1
-        stack[#stack + 1] = { name = name, started = os.clock() }
-    elseif event == "return" and #stack > 0 then
-        local top = table.remove(stack)
-        local entry = stats[top.name]
-        entry.time = entry.time + (os.clock() - top.started)
+        stack[#stack + 1] = { name = name, started = now, depth = depth }
+    elseif event == "return" and #stack > 0 and stack[#stack].depth == depth then
+        popFrame(now)
     end
 end
 

@@ -12,7 +12,7 @@ local ok, err = xpcall(risky, debug.traceback)
 
 ## debug.getinfo(target: number | function): table?
 
-A table describing the frame at a level or a function: `name`, `what` (`"Neyuki"`, `"main"` or `"native"`), `source`, `short_src`, `linedefined`, `lastlinedefined`, `currentline` (frames only), `numparams`, `isvararg`, `nups` and `func`. Returns `nil` for a level past the stack.
+A table describing the frame at a level or a function: `name`, `what` (`"Neyuki"`, `"main"` or `"native"`), `source`, `short_src`, `linedefined`, `lastlinedefined`, `currentline` (frames only), `depth` (1-based stack depth from the bottom, frames only), `numparams`, `isvararg`, `nups` and `func`. Returns `nil` for a level past the stack.
 
 ## debug.getlocal(level: number | function, n: number): (string?, any)
 
