@@ -1810,7 +1810,7 @@ pub fn lower_thir_to_mir(thir: &ThirModule, keep_locals: bool) -> MirProgram {
         )]));
     }
 
-    MirProgram {
+    let mut program = MirProgram {
         main: MirBody {
             name: Some("main".to_string()),
             params: Vec::new(),
@@ -1823,5 +1823,7 @@ pub fn lower_thir_to_mir(thir: &ThirModule, keep_locals: bool) -> MirProgram {
             functions: builder.functions,
         },
         structs: Vec::new(),
-    }
+    };
+    crate::compiler::mir::typeck::infer_mir_types(&mut program);
+    program
 }
