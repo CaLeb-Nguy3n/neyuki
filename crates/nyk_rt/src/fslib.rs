@@ -349,15 +349,18 @@ pub(crate) fn info(args: &[NykVal]) -> Res {
         set_field(&mut table, c"size", NykVal::int(size));
         set_field(&mut table, c"isDir", NykVal::bool(is_dir));
         set_field(&mut table, c"isFile", NykVal::bool(!is_dir));
+        set_field(&mut table, c"isSymlink", NykVal::bool(false));
         set_field(&mut table, c"readonly", NykVal::bool(true));
         set_field(&mut table, c"bundled", NykVal::bool(true));
     } else {
         let Ok(m) = fs::metadata(&path) else {
             return Ok(vec![NykVal::NIL]);
         };
+        let is_symlink = fs::symlink_metadata(&path).is_ok_and(|sm| sm.file_type().is_symlink());
         set_field(&mut table, c"size", NykVal::int(m.len() as i64));
         set_field(&mut table, c"isDir", NykVal::bool(m.is_dir()));
         set_field(&mut table, c"isFile", NykVal::bool(m.is_file()));
+        set_field(&mut table, c"isSymlink", NykVal::bool(is_symlink));
         set_field(
             &mut table,
             c"readonly",

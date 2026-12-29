@@ -358,6 +358,7 @@ fn builtin_info(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
         table.set_str("size", Value::int(size));
         table.set_str("isDir", Value::bool(entry == Entry::Dir));
         table.set_str("isFile", Value::bool(entry != Entry::Dir));
+        table.set_str("isSymlink", Value::FALSE);
         table.set_str("readonly", Value::TRUE);
         table.set_str("bundled", Value::TRUE);
         return Ok(vec![frozen(table)]);
@@ -366,10 +367,12 @@ fn builtin_info(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let Ok(metadata) = fs::metadata(path) else {
         return Ok(vec![Value::NIL]);
     };
+    let is_symlink = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
     let mut table = VmTable::new();
     table.set_str("size", Value::from_u64(metadata.len()));
     table.set_str("isDir", Value::bool(metadata.is_dir()));
     table.set_str("isFile", Value::bool(metadata.is_file()));
+    table.set_str("isSymlink", Value::bool(is_symlink));
     table.set_str("readonly", Value::bool(metadata.permissions().readonly()));
     table.set_str("modified", epoch_seconds(metadata.modified()));
     table.set_str("created", epoch_seconds(metadata.created()));
@@ -390,4 +393,67 @@ fn builtin_absolute(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     vm.permissions.check_read(path)?;
     let absolute = std::path::absolute(path).map_err(|err| io_error("resolve", path, err))?;
     Ok(vec![Value::string(absolute.to_string_lossy().into_owned())])
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn test_fs_walk_does_not_loop_on_symlink_cycles() {
+        let dir = std::env::temp_dir().join(format!("neyuki_fs_walk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.join("root.txt"), "ok").unwrap();
+        std::fs::write(sub.join("nested.txt"), "ok").unwrap();
+        symlink(&dir, sub.join("loop")).unwrap();
+
+        let script = format!(
+            "local fs = require(\"@neyuki/fs\")\n\
+             local files = fs.walk({:?})\n\
+             assert(#files == 2, table.concat(files, \",\"))\n\
+             assert(files[1] == \"root.txt\" and files[2] == \"sub/nested.txt\")\n\
+             assert(fs.info({:?}).isSymlink == true)\n\
+             assert(fs.info({:?}).isSymlink == false)\n",
+            dir.to_string_lossy(),
+            sub.join("loop").to_string_lossy(),
+            dir.join("root.txt").to_string_lossy(),
+        );
+        let proto =
+            crate::compiler::compile_program(&script, "test", crate::compiler::Options::RUN)
+                .unwrap();
+        let mut vm = crate::vm::machine::VM::new();
+        vm.execute(proto).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fs_walk_handles_deep_directories() {
+        let dir = std::env::temp_dir().join(format!("neyuki_fs_deep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let depth = 270;
+        let mut deep = dir.clone();
+        for _ in 0..depth {
+            deep.push("a");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("leaf.txt"), "ok").unwrap();
+        let expected = format!("{}leaf.txt", "a/".repeat(depth));
+
+        let script = format!(
+            "local fs = require(\"@neyuki/fs\")\n\
+             local files = fs.walk({:?})\n\
+             assert(#files == 1, table.concat(files, \",\"))\n\
+             assert(files[1] == {:?}, files[1])\n",
+            dir.to_string_lossy(),
+            expected,
+        );
+        let proto =
+            crate::compiler::compile_program(&script, "test", crate::compiler::Options::RUN)
+                .unwrap();
+        let mut vm = crate::vm::machine::VM::new();
+        vm.execute(proto).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

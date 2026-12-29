@@ -73,7 +73,7 @@ Whether `path` is a directory.
 
 ## fs.info(path: string): table?
 
-`{ size, isDir, isFile, readonly, modified, created }` for a path, or `nil` when nothing is there. `size` is in bytes and the times are seconds since the Unix epoch, ready for `os.date`.
+`{ size, isDir, isFile, isSymlink, readonly, modified, created }` for a path, or `nil` when nothing is there. `size` is in bytes and the times are seconds since the Unix epoch, ready for `os.date`.
 
 ```lua
 local info = fs.info("notes.txt")
@@ -102,7 +102,7 @@ The names of the entries in a directory, sorted.
 
 ## fs.walk(path: string): {string}
 
-Every file under a directory, at any depth, as paths relative to it joined with `/`, sorted. Directories themselves are not listed.
+Every file under a directory, at any depth, as paths relative to it joined with `/`, sorted. Directories themselves are not listed, and symlinked directories are not entered.
 
 ## fs.join(...: string): string
 
