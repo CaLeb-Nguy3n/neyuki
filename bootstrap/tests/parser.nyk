@@ -241,6 +241,58 @@ end
         parse_err("for i in do end")
     end)
 
+    it("rejects reserved words as names", function()
+        for _, src in ipairs({
+            "local end = 1",
+            "local a, while = 1, 2",
+            "print(end)",
+            "local x = and",
+            "function f(do) end",
+            "for in = 1, 2 do end",
+            "for k, then in pairs({}) do end",
+            "local { end } = t",
+            "local { a as for } = t",
+            "local nil = 1",
+        }) do
+            expect(parse_err(src):find("is a reserved word", 1, true) != nil):toBe(true)
+        end
+        parse("local t = { end = 1 }\nprint(t.end, t[\"end\"])")
+        parse("local { end as finish } = { [\"end\"] = 1 }")
+        parse("local t = {}\nfunction t.end() end\nt.end()")
+        parse("print(type(1))\nlocal type = 2\nprint(type)")
+    end)
+
+    it("reserves words for future use", function()
+        for _, word in ipairs({ "async", "await", "defer", "export", "impl", "import", "interface", "trait", "yield" }) do
+            for _, src in ipairs({
+                `local {word} = 1`,
+                `print({word})`,
+                `{word} = 1`,
+                `function f({word}) end`,
+                `for {word} = 1, 2 do end`,
+                `local function {word}() end`,
+                `function {word}.x() end`,
+                `local \{ {word} } = t`,
+                `enum {word} \{ A }`,
+                `struct {word} \{ x: number }`,
+                `match v \{ case {word}: print(1) }`,
+                `match v \{ case Some({word}): print(1) }`,
+            }) do
+                expect(parse_err(src):find(`'{word}' is reserved for future use`, 1, true) != nil):toBe(true)
+            end
+            parse(`local t = \{ {word} = 1 }\nprint(t.{word}, t?.{word})`)
+            parse(`local t = \{}\nfunction t.{word}() end\nfunction t:{word}() end\nt:{word}()\nprint(t?:{word}())`)
+            parse(`local \{ {word} as w } = t`)
+        end
+        parse("print(coroutine.yield, task.defer)")
+    end)
+
+    it("names methods with keywords", function()
+        parse("local t = {}\nfunction t:end() return 1 end\nprint(t:end())")
+        parse("local t = {}\nt:for()\nprint(t?:while())")
+        parse("match 1 {\ncase x: if (x) then print(x) end\n}")
+    end)
+
     it("produces real spans", function()
         local program, pool = parse("local x = 42")
         local span = pool:get_or_dummy(program[1].id)
@@ -457,7 +509,7 @@ match v {
     end)
 
     it("keeps match, enum and type as ordinary names", function()
-        local program = parse("local match = 1\nmatch = 2\nenum.x = 1\ntype(x)\nexport = 1")
+        local program = parse("local match = 1\nmatch = 2\nenum.x = 1\ntype(x)\ntype = 1")
         expect(program[2].__variant):toBe("Assign")
         expect(program[3].__variant):toBe("Assign")
         expect(program[4].__variant):toBe("Expr")

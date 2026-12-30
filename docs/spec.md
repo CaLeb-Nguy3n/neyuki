@@ -11,14 +11,30 @@ This document defines the formal grammar, lexical structure, type system, and ev
 
 ### 1.2 Identifiers and Keywords
 - Identifiers match the regular expression `[a-zA-Z_][a-zA-Z0-9_]*`.
-- Reserved keywords:
+- Keywords. The tokenizer reads these as keywords; none of them can name a variable:
   ```text
-  and       break     case      const     continue  default
-  defer     do        else      elseif    end       enum
-  false     for       function  global    if        in
-  local     match     nil       not       or        repeat
-  return    then      true      type      until     while
+  and       break     const     continue  defer     do
+  else      elseif    end       false     for       function
+  global    if        in        local     nil       not
+  or        repeat    return    then      true      until
+  while
   ```
+  `defer` has no meaning yet; it is reserved for a statement to come.
+- Words reserved for future use. They are names to the tokenizer, but cannot name a variable:
+  ```text
+  async     await     defer     export    impl
+  import    interface trait     yield
+  ```
+- Contextual words are ordinary names except in one position, so they can name variables too:
+  - `type`: at the start of `type Name =` or `type Name<` (a type alias). `type(x)` is the builtin function, and `local type = 1` declares a local.
+  - `struct`: at the start of `struct Name {`.
+  - `enum`: at the start of `enum Name` followed by a variant list.
+  - `match`: at the start of a `match` statement or expression; `case` and `default` only inside one.
+  - `as`: after a field name in a destructuring pattern.
+  - `export`: before `type`, `struct` or `enum` at the top level of a file. It is also reserved for future use, so it cannot name a variable.
+- "Cannot name a variable" covers every place a name is declared or read as a variable: `local`, `const` and `global` declarations, assignment targets, parameters, loop variables, `function name`, `local function name`, the name of an `enum` or `struct`, a destructured field without `as`, and a name bound by a `match` pattern. Using one there is a syntax error that names the word (`'end' is a reserved word and cannot be used as a name`, `'yield' is reserved for future use and cannot be used as a name`).
+- Keywords and reserved words stay valid wherever a name is not a variable: as field names after `.` and `?.` (`t.end`, `coroutine.yield`), as method names after `:` and `?:` (`obj:end()`, `function obj:end()`), as table constructor keys (`{ end = 1, yield = 2 }`), as struct field names, and as a destructured field renamed with `as` (`local { end as finish } = t`).
+- Any keyword added to the language after 1.0 must be contextual, like `type`, `struct` and `as`: an ordinary name everywhere except the position that introduces it, so no program that ran before stops parsing. The words reserved for future use above are the only exceptions, and they are reserved now for that reason.
 
 ### 1.3 Literals
 - **Nil**: `nil`

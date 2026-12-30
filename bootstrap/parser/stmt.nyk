@@ -8,6 +8,9 @@
 
 local ActionHelper = require("parser/action_helper")
 local CasePattern = require("parser/case_pattern")
+local Words = require("parser/tokenizer/words")
+local reserved_word_error = require("parser/error").reserved_word_error
+local is_reserved_name = require("parser/error").is_reserved_name
 local ExprP = require("parser/expr")
 local Types = require("parser/types")
 local NodeId = require("ast/node_id")
@@ -181,7 +184,7 @@ local function is_enum_statement(parser): boolean
     return true
 end
 
--- `export enum Name`: `export` stays an ordinary name unless `enum Name`
+-- `export enum Name`: `export` is no declaration unless `enum Name`
 -- follows it.
 local function is_export_enum(parser): boolean
     if not parser:check_word("export") then return false end
@@ -227,7 +230,8 @@ end
 -- Where a `type Name =` or `export type Name =` declaration starts:
 -- whether it is exported and how many tokens come before `type`, or nil.
 -- `type` and `export` stay ordinary names everywhere else (`type(x)`,
--- `export = 1`).
+-- `local type = 1`); `export` is reserved for future use as a variable name,
+-- though.
 local function type_decl_start(parser): (boolean?, int?)
     local function tok(i: int)
         return parser.tokens[parser.pos + i]
@@ -273,7 +277,7 @@ end
 
 -- Where a `struct Name {` or `export struct Name {` declaration starts:
 -- whether it is exported and how many tokens come before `struct`, or nil.
--- Like `type`, `struct` and `export` stay ordinary names everywhere else
+-- Like `type`, `struct` stays an ordinary name everywhere else
 -- (`local struct = 1`).
 local function struct_decl_start(parser): (boolean?, int?)
     local function tok(i: int)
@@ -449,6 +453,9 @@ local function parse_struct(parser, exported: boolean, at: int)
     end
     parser.pos += at
     parser:expect_word("struct")
+    if is_reserved_name(parser:peek().kind, parser:peek().value) then
+        parser:fail(reserved_word_error(parser:peek().line, parser:peek().value))
+    end
     local name_tok = parser:advance_token()
     parser:expect_symbol("{")
 
@@ -626,19 +633,20 @@ local function parse_function(parser, is_const: boolean, is_global: boolean)
 
     local name = nil
     if parser:peek().kind == "name" then
-        name = parser:expect_name()
+        name = parser:expect_binding_name()
         while parser:match_symbol(".") do
             name ..= "." .. parser:expect_name()
         end
     end
 
     -- `function T:m(...)` is `function T.m(self, ...)`. A `:` here is a
-    -- method only when a name and `(` follow; otherwise it starts the
-    -- return type of a function written without parentheses.
+    -- method only when a name (a keyword too: `function T:end()`) and `(`
+    -- follow; otherwise it starts the return type of a function written
+    -- without parentheses.
     local t1 = parser.tokens[parser.pos + 1]
     local is_method = name != nil
         and parser:check_symbol(":")
-        and t1 != nil and t1.kind == "name"
+        and t1 != nil and (t1.kind == "name" or t1.kind == "keyword")
         and is_symbol_token(parser.tokens[parser.pos + 2], "(")
     if is_method then
         parser:expect_symbol(":")
@@ -692,7 +700,11 @@ local function parse_pattern(parser)
         if renamed then
             parser.pos += 1
             at = parser:current_loc()
-            name = parser:expect_name()
+            name = parser:expect_binding_name()
+        elseif is_reserved_name(Words.is_keyword(field) and "keyword" or "name", field) then
+            -- The field's name becomes the local's: a reserved word needs
+            -- `as` (`{ end as finish }`).
+            parser:fail(reserved_word_error(parser:peek().line, field))
         end
         for _, seen in ipairs(names) do
             if seen.name == name then
@@ -791,7 +803,7 @@ local function parse_binding(parser)
         return parse_destructure(parser, is_const, is_global, start)
     end
 
-    local name = parser:expect_name()
+    local name = parser:expect_binding_name()
     local fields = {}
     while parser:match_symbol(".") do
         table.insert(fields, parser:expect_name())
@@ -809,7 +821,7 @@ local function parse_binding(parser)
     if parser:check_symbol(",") then
         local names = { name }
         while parser:match_symbol(",") do
-            table.insert(names, parser:expect_name())
+            table.insert(names, parser:expect_binding_name())
         end
         local initializers = {}
         if parser:match_symbol("=") then
@@ -925,7 +937,7 @@ local function parse_generic_for(parser, first_name: string?)
                     table.insert(prologue, stmt)
                 end
             else
-                var = parser:expect_name()
+                var = parser:expect_binding_name()
             end
         end
         table.insert(vars, var)
@@ -947,7 +959,7 @@ local function parse_for(parser)
     if parser:check_symbol("{") then
         return parse_generic_for(parser, nil)
     end
-    local first_name = parser:expect_name()
+    local first_name = parser:expect_binding_name()
     if parser:match_symbol("=") then
         local start = parse_expr(parser)
         return parse_numeric_for(parser, first_name, start)
@@ -1032,7 +1044,7 @@ function StmtP.parse_params(parser, prologue: {any}): {any}
             end
             continue
         end
-        local name = parser:expect_name()
+        local name = parser:expect_binding_name()
         local type_name = nil
         if parser:match_symbol(":") then
             type_name = read_type_annotation(parser)
@@ -1060,7 +1072,7 @@ end
 -- with each field by name and by position.
 local function parse_enum(parser)
     parser:expect_word("enum")
-    local enum_name = parser:expect_name()
+    local enum_name = parser:expect_binding_name()
     local table_entries = {}
 
     -- `enum E { A, B }` closes with `}`, `enum E A B end` with `end`.

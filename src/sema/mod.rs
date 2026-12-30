@@ -294,13 +294,12 @@ mod tests {
     }
 
     #[test]
-    fn test_type_and_export_stay_ordinary_names() {
+    fn test_type_stays_an_ordinary_name() {
         for code in [
             "return type(1)",
             "local type = 1\nreturn type",
             "local type = 0\ntype = 1\nreturn type",
-            "local export = 1\nexport = 2\nreturn export",
-            "local export = { foo = function() return 1 end }\nreturn export.foo()",
+            "local m = { export = { foo = function() return 1 end } }\nreturn m.export.foo()",
             "local t = type\nreturn t(1)",
         ] {
             let stmts = compile_source(code).unwrap_or_else(|e| panic!("{}: {}", code, e));

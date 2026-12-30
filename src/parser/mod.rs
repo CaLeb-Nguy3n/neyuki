@@ -124,6 +124,38 @@ pub struct Parser {
     pub(crate) no_table_call: bool,
 }
 
+/// Words reserved for features to come. The tokenizer reads them as names,
+/// so they stay usable as field, method and key names (`coroutine.yield`,
+/// `{ import = i }`), but they cannot name a variable. `defer` is also a
+/// keyword already.
+pub(crate) const FUTURE_KEYWORDS: &[&str] = &[
+    "async",
+    "await",
+    "defer",
+    "export",
+    "impl",
+    "import",
+    "interface",
+    "trait",
+    "yield",
+];
+
+/// Whether `word`, read as a token of `kind`, cannot name a variable: a
+/// keyword other than `type`, which stays usable for the built-in `type`
+/// function, or a word reserved for future use.
+pub(crate) fn is_reserved_name(kind: &str, word: &str) -> bool {
+    (kind == "keyword" && word != "type") || FUTURE_KEYWORDS.contains(&word)
+}
+
+/// The error for a reserved word written where a variable name belongs.
+pub(crate) fn reserved_word_error(line: usize, word: &str) -> String {
+    if FUTURE_KEYWORDS.contains(&word) {
+        format!("[line {line}] '{word}' is reserved for future use and cannot be used as a name")
+    } else {
+        format!("[line {line}] '{word}' is a reserved word and cannot be used as a name")
+    }
+}
+
 /// Parses `source` and returns its tokens with the position of every block's
 /// delimiters, for `neyuki fmt`.
 pub fn block_marks(source: &str) -> Result<(Vec<Token>, Vec<BlockMark>), String> {
@@ -604,6 +636,17 @@ impl Parser {
         }
     }
 
+    /// A name that declares or reads a variable: any identifier, but no
+    /// reserved word (see `is_reserved_name`). Field, method and key names
+    /// take `expect_name`, so `t.end` and `{ end = 1 }` keep working.
+    pub fn expect_binding_name(&mut self) -> Result<String, String> {
+        let token = self.peek();
+        if is_reserved_name(token.kind, &token.value) {
+            return Err(reserved_word_error(token.line, &token.value));
+        }
+        self.expect_name()
+    }
+
     pub fn expect_name(&mut self) -> Result<String, String> {
         let token = self.peek().clone();
         if token.kind == "name" || token.kind == "keyword" {
@@ -980,6 +1023,96 @@ mod tests {
 
         let mut p3 = Parser::new("for i in do end");
         assert!(p3.parse_program().is_err());
+    }
+
+    #[test]
+    fn test_reserved_words_are_not_names() {
+        for src in [
+            "local end = 1",
+            "local a, while = 1, 2",
+            "print(end)",
+            "local x = and",
+            "function f(do) end",
+            "for in = 1, 2 do end",
+            "for k, then in pairs({}) do end",
+            "local { end } = t",
+            "local { a as for } = t",
+            "local nil = 1",
+        ] {
+            let err = Parser::new(src).parse_program().unwrap_err();
+            assert!(err.contains("is a reserved word"), "{src}: {err}");
+        }
+        // Fields, methods, keys and renamed destructuring may use them, and
+        // `type` stays a name for the built-in function.
+        for src in [
+            "local t = { end = 1 }\nprint(t.end, t[\"end\"])",
+            "local { end as finish } = { [\"end\"] = 1 }",
+            "local t = {}\nfunction t.end() end\nt.end()",
+            "print(type(1))\nlocal type = 2\nprint(type)",
+        ] {
+            assert!(Parser::new(src).parse_program().is_ok(), "{src}");
+        }
+    }
+
+    #[test]
+    fn test_future_keywords_are_not_names() {
+        for word in FUTURE_KEYWORDS {
+            for src in [
+                format!("local {word} = 1"),
+                format!("local a, {word} = 1, 2"),
+                format!("print({word})"),
+                format!("{word} = 1"),
+                format!("function f({word}) end"),
+                format!("local f = function(a, {word}) end"),
+                format!("for {word} = 1, 2 do end"),
+                format!("for k, {word} in pairs({{}}) do end"),
+                format!("local function {word}() end"),
+                format!("function {word}() end"),
+                format!("function {word}.x() end"),
+                format!("local {{ {word} }} = t"),
+                format!("local {{ a as {word} }} = t"),
+                format!("enum {word} {{ A }}"),
+                format!("struct {word} {{ x: number }}"),
+                format!("match v {{ case {word}: print(1) }}"),
+                format!("match v {{ case Some({word}): print(1) }}"),
+            ] {
+                let err = Parser::new(&src).parse_program().unwrap_err();
+                assert!(
+                    err.contains(&format!("'{word}' is reserved for future use")),
+                    "{src}: {err}"
+                );
+            }
+            // Fields, keys, methods and renamed destructuring may use them.
+            for src in [
+                format!("local t = {{ {word} = 1 }}\nprint(t.{word}, t[\"{word}\"])"),
+                format!("local t = {{}}\nt.{word} = 1\nt.{word} += 1"),
+                format!("local t = {{}}\nfunction t.{word}() end\nfunction t:{word}() end"),
+                format!("local t = {{}}\nt:{word}()\nprint(t?.{word}, t?:{word}())"),
+                format!("local {{ {word} as w }} = {{ {word} = 1 }}"),
+                format!("struct P {{ {word}: number }}"),
+            ] {
+                let res = Parser::new(&src).parse_program();
+                assert!(res.is_ok(), "{src}: {res:?}");
+            }
+        }
+        assert!(
+            Parser::new("print(coroutine.yield, task.defer)")
+                .parse_program()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_keywords_name_methods() {
+        for src in [
+            "local t = {}\nfunction t:end() return 1 end\nprint(t:end())",
+            "local t = {}\nfunction t:for() end\nt:for()\nprint(t?:while())",
+            "match 1 {\ncase x: if (x) then print(x) end\n}",
+            "local t = {}\nlocal f = function(): nil end",
+        ] {
+            let res = Parser::new(src).parse_program();
+            assert!(res.is_ok(), "{src}: {res:?}");
+        }
     }
 
     #[test]

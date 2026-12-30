@@ -176,4 +176,35 @@ function ErrorM.from_parser_message(raw: string, tok: _Lexer.Token): ParseError
     return err
 end
 
+-- Words reserved for features to come. The tokenizer reads them as names,
+-- so they stay usable as field, method and key names (`coroutine.yield`,
+-- `{ import = i }`), but they cannot name a variable. `defer` is also a
+-- keyword already.
+local FUTURE_KEYWORDS = {
+    async = true,
+    await = true,
+    defer = true,
+    export = true,
+    impl = true,
+    import = true,
+    interface = true,
+    trait = true,
+    yield = true,
+}
+
+-- Whether `word`, read as a token of `kind`, cannot name a variable: a
+-- keyword other than `type`, which stays usable for the built-in `type`
+-- function, or a word reserved for future use.
+function ErrorM.is_reserved_name(kind: string, word: string): boolean
+    return (kind == "keyword" and word != "type") or FUTURE_KEYWORDS[word] == true
+end
+
+-- The error for a reserved word written where a variable name belongs.
+function ErrorM.reserved_word_error(line: number, word: string): string
+    if FUTURE_KEYWORDS[word] then
+        return `[line {line}] '{word}' is reserved for future use and cannot be used as a name`
+    end
+    return `[line {line}] '{word}' is a reserved word and cannot be used as a name`
+end
+
 return ErrorM

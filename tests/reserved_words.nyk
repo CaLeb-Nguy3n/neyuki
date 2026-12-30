@@ -1,0 +1,54 @@
+-- Tests where reserved words may appear. They cannot name a variable,
+-- parameter or loop variable (the parser rejects `local end = 1`), but they
+-- stay usable as field, and key names.
+
+-- 1. Fields and keys
+local t = { ["end"] = 1, ["while"] = 2 }
+t.do = 3
+assert(t.end == 1 and t["end"] == 1, "a keyword field reads like any other")
+assert(t.while == 2, "a keyword field")
+assert(t.do == 3, "assigning a keyword field")
+local u = { then = "x", nil = "y" }
+assert(u.then == "x" and u["nil"] == "y", "keyword keys in a constructor")
+
+-- 2. Destructuring renames a keyword field with `as`
+local { end as finish, do as body = 0 } = { ["end"] = 5 }
+assert(finish == 5 and body == 0, "as binds a keyword field to a name")
+
+-- 3. Methods named by keywords, after `:` and `?:`
+local obj = { n = 1 }
+obj["end"] = function(self)
+    return self.n
+end
+assert(obj:end() == 1, "a keyword method")
+assert(obj?:end() == 1, "an optional keyword method call")
+local none = nil
+assert(none?:end() == nil, "an optional call on nil")
+
+-- 4. Words reserved for future use are field, key and method names
+assert(type(coroutine.yield) == "function", "coroutine.yield")
+assert(type(task.defer) == "function", "task.defer")
+local r = { impl = "c", import = 1, async = true }
+r.yield = 2
+assert(r.impl == "c" and r.import == 1 and r.async, "reserved words as keys")
+assert(r?.yield == 2, "a reserved word after ?.")
+function r:await()
+    return self.yield
+end
+assert(r:await() == 2 and r?:await() == 2, "a reserved word as a method")
+local { impl as kind, yield as y } = r
+assert(kind == "c" and y == 2, "as binds a reserved field to a name")
+
+-- 5. `type` stays a name for the builtin
+assert(type(1) == "number", "type is the builtin")
+do
+    local type = "shadowed"
+    assert(type == "shadowed", "type can be declared")
+end
+
+print("[pass] reserved_words")
+
+-- `class` is an ordinary name; a later declaration can be told apart by what
+-- follows it, as `struct` is
+local class, struct = "a", "b"
+assert(class .. struct == "ab", "class and struct are not reserved")

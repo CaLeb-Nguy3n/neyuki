@@ -156,7 +156,9 @@ A file overrides the project with a header directive, `--!strict` or `--!nonstri
 
 The directives are `importall`, `strict` and `nonstrict`. An unknown directive is an error, and so is `--!strict` together with `--!nonstrict`. After the first line of code `--!` is an ordinary comment.
 
-`type` and `export` are only keywords at the start of a declaration, `type <Name> =` or `export type <Name> =`. Everywhere else they are ordinary names: `type(x)` is still the builtin, and `local type = 1`, `export = 1` and `export.foo()` mean what they always did.
+`type` is only a keyword at the start of a declaration, `type <Name> =` or `export type <Name> =`. Everywhere else it is an ordinary name: `type(x)` is still the builtin, and `local type = 1` means what it always did. `struct`, `enum`, `match`, `case`, `default` and `as` are contextual in the same way.
+
+The other keywords (`and`, `break`, `const`, `continue`, `defer`, `do`, `else`, `elseif`, `end`, `false`, `for`, `function`, `global`, `if`, `in`, `local`, `nil`, `not`, `or`, `repeat`, `return`, `then`, `true`, `until`, `while`) are reserved: they cannot name a variable, parameter or loop variable, and `local end = 1` or `print(end)` is a syntax error saying so. `async`, `await`, `defer`, `export`, `impl`, `import`, `interface`, `trait` and `yield` are reserved for future use the same way (`local async = 1` is an error), though `export` still starts `export type`, `export struct` and `export enum`. All of them may still be field, method and key names: `t.end`, `coroutine.yield`, `obj:end()`, `function t:await() ... end`, `{ end = 1, yield = 2 }`, and `local { end as finish } = t` in a destructuring pattern, which needs the `as` because the field's name would otherwise become the local's. Keywords added after 1.0 will be contextual, so they never break a working program (see [the specification](spec.md#12-identifiers-and-keywords)).
 
 ## Values
 

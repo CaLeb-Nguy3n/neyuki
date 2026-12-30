@@ -11,6 +11,8 @@
 -- literal  = number | string | "true" | "false" | "nil"
 
 local ExprP = require("parser/expr")
+local ErrorM = require("parser/error")
+local Words = require("parser/tokenizer/words")
 local NodeId = require("ast/node_id")
 local LiteralM = require("ast/literal")
 local ExprM = require("ast/expr")
@@ -111,10 +113,14 @@ local function parse_struct_fields(parser, callee: {string})
             parser:expect_symbol("}")
             break
         end
+        local line = parser:peek().line
         local name = parser:expect_name()
         local sub
         if parser:match_symbol("=") then
             sub = parse_pattern(parser)
+        elseif ErrorM.is_reserved_name(Words.is_keyword(name) and "keyword" or "name", name) then
+            -- The field's name would become the binding's.
+            parser:fail(ErrorM.reserved_word_error(line, name))
         else
             sub = { k = "Bind", name = name }
         end
@@ -150,6 +156,10 @@ local function parse_primary_inner(parser)
     end
 
     local line = tok.line
+    -- `defer` is a keyword already, so test the word and not its kind.
+    if ErrorM.is_reserved_name("name", tok.value) then
+        parser:fail(ErrorM.reserved_word_error(line, tok.value))
+    end
     if tok.kind != "name" then
         parser:fail(`[line {line}] expected a pattern, got {debug_str(tok.value)}`)
     end

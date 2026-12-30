@@ -6,6 +6,8 @@
 -- requiring `parser/stmt`.
 
 local ActionHelper = require("parser/action_helper")
+local reserved_word_error = require("parser/error").reserved_word_error
+local is_reserved_name = require("parser/error").is_reserved_name
 local NodeId = require("ast/node_id")
 local LiteralM = require("ast/literal")
 local ExprM = require("ast/expr")
@@ -213,6 +215,8 @@ local function parse_prefix_inner(parser)
             expr = Expr.Literal(Literal.Bool(false), NodeId.next())
         elseif token.value == "nil" then
             expr = Expr.Literal(Literal.Nil, NodeId.next())
+        elseif is_reserved_name(kind, token.value) then
+            parser:fail(reserved_word_error(token.line, token.value))
         else
             expr = Expr.Variable(token.value, NodeId.next())
         end
@@ -253,6 +257,8 @@ end
 
 ExprP.parse_prefix = parse_prefix
 
+-- Whether a method call `:m(` starts here. The method may be named by a
+-- keyword (`obj:end()`), as a field may.
 local function check_method_call(parser): boolean
     if parser.case_colon_pos == parser.pos then
         return false
@@ -260,7 +266,7 @@ local function check_method_call(parser): boolean
     local t1 = parser.tokens[parser.pos + 1]
     local t2 = parser.tokens[parser.pos + 2]
     return parser:check_symbol(":")
-        and t1 != nil and t1.kind == "name"
+        and t1 != nil and (t1.kind == "name" or t1.kind == "keyword")
         and t2 != nil and t2.kind == "symbol" and t2.value == "("
 end
 
@@ -273,7 +279,7 @@ local function check_optional_method_call(parser): boolean
     local t3 = parser.tokens[parser.pos + 3]
     return parser:check_symbol("?")
         and t1 != nil and t1.kind == "symbol" and t1.value == ":"
-        and t2 != nil and t2.kind == "name"
+        and t2 != nil and (t2.kind == "name" or t2.kind == "keyword")
         and t3 != nil and t3.kind == "symbol" and t3.value == "("
 end
 

@@ -322,9 +322,9 @@ return area(a), area(c), d, e, f, g, any_of, area(Shape.Empty)
         let multi = "export enum Color\n    Red,\n    Green,\nend\nreturn Color.Red";
         assert_eq!(errors_of(multi), Vec::<String>::new());
         assert!(crate::compiler::compile_source("do\n  export enum C { A }\nend").is_err());
-        // `export` stays a name everywhere else.
+        // `export` stays a field name; it is reserved as a variable name.
         assert_eq!(
-            errors_of("local export = { n = 1 }\nreturn export.n"),
+            errors_of("local m = { export = { n = 1 } }\nreturn m.export.n"),
             Vec::<String>::new()
         );
     }

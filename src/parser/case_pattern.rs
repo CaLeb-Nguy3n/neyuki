@@ -18,9 +18,9 @@
 //! operators, so `1 + 1` is still a computed value while `1..3` is a range
 //! and `1 | 2` is an or-pattern.
 
-use super::Parser;
 use super::expr::parse_precedence;
 use super::stmt::{call_on_the_spot, name_span, return_one};
+use super::{Parser, is_reserved_name, reserved_word_error};
 use crate::ast::*;
 
 /// The binding power just above `..`, which the operand of a literal or range
@@ -152,6 +152,10 @@ fn parse_primary_inner(parser: &mut Parser) -> Result<Pat, String> {
 
     let name_start = parser.current_loc();
     let line = parser.peek().line;
+    // `defer` is a keyword already, so test the word and not its kind.
+    if is_reserved_name("name", &parser.peek().value) {
+        return Err(reserved_word_error(line, &parser.peek().value));
+    }
     if parser.peek().kind != "name" {
         return Err(format!(
             "[line {}] expected a pattern, got {:?}",
@@ -170,6 +174,7 @@ fn parse_primary_inner(parser: &mut Parser) -> Result<Pat, String> {
     }
     match names.len() {
         1 if parser.match_symbol("(") => parse_variant_args(parser, None, first),
+        1 if is_reserved_name("name", &first) => Err(reserved_word_error(line, &first)),
         1 => Ok(Pat::Bind(first.clone(), name_span(name_start, &first))),
         2 if parser.match_symbol("(") => {
             let variant = names.pop().unwrap_or_default();
@@ -278,9 +283,13 @@ fn parse_struct_fields(parser: &mut Parser, callee: Vec<String>) -> Result<Pat, 
             break;
         }
         let start = parser.current_loc();
+        let line = parser.peek().line;
         let name = parser.expect_name()?;
         let sub = if parser.match_symbol("=") {
             parse_pattern(parser)?
+        } else if is_reserved_name(super::tokenizer::WordEngine::classify_word(&name), &name) {
+            // The field's name would become the binding's.
+            return Err(reserved_word_error(line, &name));
         } else {
             Pat::Bind(name.clone(), name_span(start, &name))
         };

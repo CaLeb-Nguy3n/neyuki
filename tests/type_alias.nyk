@@ -59,7 +59,7 @@ assert(again.y == 4, "outer alias is back after the block")
 local unknown: SomethingElse = 5
 assert(unknown == 5, "undeclared bare names are permissive")
 
--- 5. `type` and `export` are only contextual keywords
+-- 5. `type` is only a contextual keyword
 do
     assert(type(1) == "number", "type() still calls the builtin")
     assert(type("s") == "string", "type() on a string")
@@ -71,15 +71,11 @@ do
     type = 1
     assert(type == 1, "type can be assigned")
 end
+-- `export` is reserved for future use as a variable name (see
+-- reserved_words.nyk), but stays a field name.
 do
-    local export = 1
-    assert(export == 1, "export is a valid local name")
-    export = 2
-    assert(export == 2, "export can be assigned")
-end
-do
-    local export = { foo = function() return "foo" end }
-    assert(export.foo() == "foo", "export.foo() is a call")
+    local m = { export = { foo = function() return "foo" end } }
+    assert(m.export.foo() == "foo", "export is a field name")
 end
 
 -- 6. Qualified names in annotations, and exported types of a module

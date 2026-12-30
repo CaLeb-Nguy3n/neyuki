@@ -527,6 +527,17 @@ function ParserMethods:expect_word(value: string)
     end
 end
 
+-- A name that declares or reads a variable: any identifier, but no reserved
+-- word (see `is_reserved_name`). Field, method and key names take
+-- `expect_name`.
+function ParserMethods:expect_binding_name(): string
+    local token = self:peek()
+    if ParseErrorM.is_reserved_name(token.kind, token.value) then
+        self:fail(ParseErrorM.reserved_word_error(token.line, token.value))
+    end
+    return self:expect_name()
+end
+
 function ParserMethods:expect_name(): string
     local token = self:peek()
     if token.kind == "name" or token.kind == "keyword" then

@@ -9,7 +9,7 @@
 local Mir = require("compiler/mir/mod")
 
 local NIL = Mir.NIL
-local copy, const = Mir.copy, Mir.const
+local copy, constant = Mir.copy, Mir.const
 local place_of = Mir.place
 
 local LowerM = {}
@@ -239,7 +239,7 @@ end
 function Builder:method_callee(object, method: string): (int, int)
     local tbl = self:lower_expr(object, nil)
     local key = self:alloc_temp()
-    self:emit_use(key, const(Mir.str(method)))
+    self:emit_use(key, constant(Mir.str(method)))
     local callee = self:alloc_temp()
     self:emit_use(callee, copy(tbl, copy(key)))
     return tbl, callee
@@ -413,7 +413,7 @@ function Builder:lower_short_circuit(k, dst: int)
     local cond = dst
     if op == "Coalesce" then
         cond = self:alloc_temp()
-        self:emit_assign(cond, { k = "BinaryOp", op = "Eq", lhs = copy(dst), rhs = const(NIL) })
+        self:emit_assign(cond, { k = "BinaryOp", op = "Eq", lhs = copy(dst), rhs = constant(NIL) })
     end
     local rhs_bb = self:alloc_bb()
     local join_bb = self:alloc_bb()
@@ -501,13 +501,13 @@ function Builder:lower_table(entries: {any}, dst: int)
             self:push_stmt({ k = "Assign", place = place_of(dst, copy(key_local)), rv = { k = "Use", op = copy(val_local) } })
         elseif entry.key != nil then
             local key_local = self:alloc_temp()
-            self:emit_use(key_local, const(Mir.str(entry.key)))
+            self:emit_use(key_local, constant(Mir.str(entry.key)))
             local val_local = self:lower_expr(entry.value, nil)
             self:push_stmt({ k = "Assign", place = place_of(dst, copy(key_local)), rv = { k = "Use", op = copy(val_local) } })
         elseif has_computed then
             position += 1
             local key_local = self:alloc_temp()
-            self:emit_use(key_local, const(Mir.int(position)))
+            self:emit_use(key_local, constant(Mir.int(position)))
             local val_local = self:lower_expr(entry.value, nil)
             self:push_stmt({ k = "Assign", place = place_of(dst, copy(key_local)), rv = { k = "Use", op = copy(val_local) } })
         else
@@ -548,7 +548,7 @@ function Builder:lower_value_block(k, dst: int)
     table.remove(self.value_targets)
     self:exit_scope()
     -- Reached only when `error` returns, which it does not.
-    self:emit_use(dst, const(NIL))
+    self:emit_use(dst, constant(NIL))
     self:finish_and_switch({ k = "Goto", target = join_bb }, join_bb)
     self.current_line = line
 end
@@ -566,7 +566,7 @@ function Builder:lower_expr(expr, target: int?): int
         return dst
     end
     if t == "Literal" then
-        self:emit_use(dst, const(Mir.from_literal(k.lit)))
+        self:emit_use(dst, constant(Mir.from_literal(k.lit)))
     elseif t == "Vararg" then
         self:emit_assign(dst, Mir.RV_VARARG)
     elseif t == "Variable" then
@@ -609,7 +609,7 @@ function Builder:lower_expr(expr, target: int?): int
         end
         local tbl = self:lower_expr(k.object, nil)
         local key = self:alloc_temp()
-        self:emit_use(key, const(Mir.str(k.field)))
+        self:emit_use(key, constant(Mir.str(k.field)))
         self:emit_use(dst, copy(tbl, copy(key)))
     else
         -- Function
@@ -660,7 +660,7 @@ function Builder:lower_sub_function(name: string?, params: {any}, body: {any}): 
     end
 
     if sub:is_open() then
-        sub:set_term({ k = "Return", ops = { const(NIL) } })
+        sub:set_term({ k = "Return", ops = { constant(NIL) } })
     end
 
     local fn_idx = #self.functions
@@ -691,7 +691,7 @@ function Builder:lower_assign(target, val: int)
     elseif t == "Member" then
         local tbl = self:lower_expr(target.object, nil)
         local key = self:alloc_temp()
-        self:emit_use(key, const(Mir.str(target.field)))
+        self:emit_use(key, constant(Mir.str(target.field)))
         self:push_stmt({ k = "Assign", place = place_of(tbl, copy(key)), rv = { k = "Use", op = copy(val) } })
     else
         local tbl = self:lower_expr(target.object, nil)
@@ -709,7 +709,7 @@ function Builder:declare(name: string, l: int, is_global: boolean)
 end
 
 function Builder:lower_increment(target, amount: int)
-    local delta = const(Mir.int(amount))
+    local delta = constant(Mir.int(amount))
     local t = target.tag
     if t == "Variable" then
         local l, up = self:resolve_var(target.name)
@@ -730,7 +730,7 @@ function Builder:lower_increment(target, amount: int)
     local key
     if t == "Member" then
         key = self:alloc_temp()
-        self:emit_use(key, const(Mir.str(target.field)))
+        self:emit_use(key, constant(Mir.str(target.field)))
     else
         key = self:lower_expr(target.index, nil)
     end
@@ -771,7 +771,7 @@ function Builder:lower_stmt(stmt)
         if k.initializer != nil then
             self:lower_expr(k.initializer, l)
         else
-            self:emit_use(l, const(NIL))
+            self:emit_use(l, constant(NIL))
         end
         self:declare(k.name, l, k.is_global)
     elseif t == "LocalMany" then
@@ -792,7 +792,7 @@ function Builder:lower_stmt(stmt)
             if init != nil then
                 self:lower_expr(init, l)
             else
-                self:emit_use(l, const(NIL))
+                self:emit_use(l, constant(NIL))
             end
             self:declare(name, l, k.is_global)
         end
@@ -813,7 +813,7 @@ function Builder:lower_stmt(stmt)
         end
         while #vals < #k.targets do
             local nil_local = self:alloc_temp()
-            self:emit_use(nil_local, const(NIL))
+            self:emit_use(nil_local, constant(NIL))
             table.insert(vals, nil_local)
         end
         for i, target in ipairs(k.targets) do
@@ -954,8 +954,8 @@ function Builder:lower_stmt(stmt)
             }, next_bb)
         else
             self:lower_expr(k.source, base)
-            self:emit_use(state, const(NIL))
-            self:emit_use(ctrl, const(NIL))
+            self:emit_use(state, constant(NIL))
+            self:emit_use(ctrl, constant(NIL))
         end
         local iter_vars = {}
         for i, name in ipairs(k.vars) do
@@ -1040,7 +1040,7 @@ function LowerM.lower_thir_to_mir(module, keep_locals: boolean)
         if #locals > 0 then
             b:push_stmt({ k = "DebugScopeEnd", locals = locals, keep_alive = keep_locals })
         end
-        b:set_term({ k = "Return", ops = { const(NIL) } })
+        b:set_term({ k = "Return", ops = { constant(NIL) } })
     end
     return {
         main = {

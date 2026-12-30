@@ -212,6 +212,9 @@ pub fn parse_prefix_inner(parser: &mut Parser) -> Result<Expr, String> {
                     id: NodeId::next(),
                     value: Literal::Nil,
                 },
+                word if super::is_reserved_name(token.kind, word) => {
+                    return Err(super::reserved_word_error(token.line, word));
+                }
                 _ => Expr::Variable {
                     id: NodeId::next(),
                     name: token.value,
@@ -405,7 +408,7 @@ fn check_optional_method_call(parser: &Parser) -> bool {
     let tok = |i: usize| parser.tokens.get(parser.pos + i);
     parser.check_symbol("?")
         && tok(1).is_some_and(|t| t.kind == "symbol" && t.value == ":")
-        && tok(2).is_some_and(|t| t.kind == "name")
+        && tok(2).is_some_and(|t| t.kind == "name" || t.kind == "keyword")
         && tok(3).is_some_and(|t| t.kind == "symbol" && t.value == "(")
 }
 
@@ -589,6 +592,8 @@ pub fn peek_binary_op(parser: &Parser) -> Option<(String, (u8, u8))> {
     Some((value, bp))
 }
 
+/// Whether a method call `:m(` starts here. The method may be named by a
+/// keyword (`obj:end()`), as a field may.
 pub fn check_method_call(parser: &Parser) -> bool {
     if parser.case_colon_pos == Some(parser.pos) {
         return false;
@@ -597,7 +602,7 @@ pub fn check_method_call(parser: &Parser) -> bool {
         && parser
             .tokens
             .get(parser.pos + 1)
-            .is_some_and(|t| t.kind == "name")
+            .is_some_and(|t| t.kind == "name" || t.kind == "keyword")
         && parser
             .tokens
             .get(parser.pos + 2)
