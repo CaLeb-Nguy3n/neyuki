@@ -10,7 +10,7 @@ use crate::vm::value::{Value, ValueView, VmClosure};
 
 /// How many callable tables a call follows through `__call` before giving
 /// up, like the `__index` chain limit.
-const MAX_CALL_CHAIN: usize = 100;
+pub(crate) const MAX_CALL_CHAIN: usize = 100;
 
 impl VM {
     /// Runs a module's top-level code and returns its value, leaving the

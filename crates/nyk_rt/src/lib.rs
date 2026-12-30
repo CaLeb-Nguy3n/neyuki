@@ -2050,7 +2050,7 @@ fn native_pcall(args: &[NykVal]) -> Cow<'_, [NykVal]> {
     let Some((&func, rest)) = args.split_first() else {
         fail("pcall expects at least 1 argument");
     };
-    Cow::Owned(match protect(|| call_value(func, rest)) {
+    Cow::Owned(match protect(|| call_direct(func, rest)) {
         Ok(mut results) => {
             results.insert(0, NykVal::bool(true));
             results
@@ -2066,7 +2066,7 @@ fn native_xpcall(args: &[NykVal]) -> Cow<'_, [NykVal]> {
         fail("xpcall expects at least 2 arguments");
     }
     let (func, handler) = (args[0], args[1]);
-    Cow::Owned(match protect(|| call_value(func, &args[2..])) {
+    Cow::Owned(match protect(|| call_direct(func, &args[2..])) {
         Ok(mut results) => {
             results.insert(0, NykVal::bool(true));
             results
@@ -2393,8 +2393,8 @@ unsafe fn call_dyn(tag: u8, raw: i64, argc: u32, argv: *const NykVal, owned: boo
 
 /// Calls any callable value with `args` and returns its results: how the
 /// library functions call back into the program (`table.sort`'s
-/// comparator, `string.gsub`'s replacement function, a metamethod, a
-/// `pcall` body). The callee cannot yield (see `corolib.rs`).
+/// comparator, `string.gsub`'s replacement function, a metamethod). The
+/// callee cannot yield (see `corolib.rs`).
 fn call_value(f: NykVal, call_args: &[NykVal]) -> Vec<NykVal> {
     /// Leaves the callback count as it was, however the call ends.
     struct Callback;
@@ -2409,7 +2409,8 @@ fn call_value(f: NykVal, call_args: &[NykVal]) -> Vec<NykVal> {
 }
 
 /// Calls `f` like [`call_value`], but as part of the program rather than a
-/// native callback: a coroutine's function, which may yield.
+/// native callback: a coroutine's function or the body of a `pcall`, which
+/// may yield.
 fn call_direct(f: NykVal, call_args: &[NykVal]) -> Vec<NykVal> {
     let n = gc::with_roots(call_args, || {
         // SAFETY: `call_args` holds `call_args.len()` values.

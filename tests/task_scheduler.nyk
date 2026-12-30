@@ -138,12 +138,26 @@ assert(survived, "a task nobody references still wakes up")
 -- under a native call a task cannot yield, so wait blocks instead
 local blocked = false
 task.spawn(function()
-    try(function()
+    table.sort({ 2, 1 }, function(a, b)
         task.wait(0.01)
+        return a < b
     end)
     blocked = true
 end)
-assert(blocked, "wait inside try blocks the task")
+assert(blocked, "wait inside a comparator blocks the task")
+
+-- the body of a try can yield, so wait suspends only that task
+local resumed = false
+task.spawn(function()
+    try(function()
+        task.wait(0.01)
+    end)
+    resumed = true
+end)
+assert(not resumed, "wait inside try suspends the task")
+waitFor(function()
+    return resumed
+end)
 
 -- bad arguments
 assert(not try(function()

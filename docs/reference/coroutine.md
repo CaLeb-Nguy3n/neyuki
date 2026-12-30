@@ -9,7 +9,7 @@ end)
 print(counter(), counter(), counter()) --> 1	2	3
 ```
 
-A coroutine can only yield from its own Neyuki frames: yielding from inside a function that a native called back (a `try` body, a `table.sort` comparator, a metamethod) raises an error.
+A coroutine can only yield from its own Neyuki frames: yielding from inside a function that a native called back (a `table.sort` comparator, a metamethod, an `xpcall` handler) raises an error. The body of a `try`, `pcall` or `xpcall` is not such a function: it can yield, and errors raised after it resumes are still caught.
 
 ## coroutine.create(f: function): thread
 

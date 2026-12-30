@@ -1,0 +1,14 @@
+-- Endless recursion through pcall in a coroutine ends in the depth error.
+local depth = 0
+local co = coroutine.create(function()
+    local function down()
+        depth += 1
+        local ok, err = pcall(down)
+        if not ok then error(err) end
+    end
+    down()
+end)
+local ok, err = coroutine.resume(co)
+assert(ok == false and string.find(err, "call stack overflow") != nil, tostring(err))
+assert(depth > 100, "it went deep first")
+print("yield in pcall depth test passed")

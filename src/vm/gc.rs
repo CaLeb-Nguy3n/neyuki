@@ -460,20 +460,16 @@ impl SpareState {
                 if let Some(co) = &tbl.co_state
                     && let Ok(state) = co.try_borrow()
                 {
-                    self.spare_val(&state.func, white_tables, queued);
-                    for val in &state.stack {
+                    for val in state.loose_values().chain(state.stacks()) {
                         self.spare_val(val, white_tables, queued);
                     }
-                    for val in &state.yield_values {
-                        self.spare_val(val, white_tables, queued);
-                    }
-                    for frame in &state.frames {
+                    for frame in state.all_frames() {
                         self.spare_closure(Rc::clone(&frame.closure));
                         for val in frame.varargs() {
                             self.spare_val(val, white_tables, queued);
                         }
                     }
-                    for (_, uv) in &state.open_upvalues {
+                    for (_, uv) in state.all_open_upvalues() {
                         if !uv.is_open() {
                             self.spare_upval(Rc::clone(uv));
                         }
@@ -1008,21 +1004,19 @@ impl GcTracker {
         if let Some(co) = &tbl.co_state {
             self.co_marked.push(t_ptr);
             if let Ok(state) = co.try_borrow() {
-                cost += state.stack.len() + state.frames.len() + state.open_upvalues.len();
-                self.mark_value(&state.func);
-                for val in &state.stack {
+                for val in state.loose_values().chain(state.stacks()) {
+                    cost += 1;
                     self.mark_value(val);
                 }
-                for val in &state.yield_values {
-                    self.mark_value(val);
-                }
-                for frame in &state.frames {
+                for frame in state.all_frames() {
+                    cost += 1;
                     self.mark_closure(&frame.closure);
                     for val in frame.varargs() {
                         self.mark_value(val);
                     }
                 }
-                for (_, upval) in &state.open_upvalues {
+                for (_, upval) in state.all_open_upvalues() {
+                    cost += 1;
                     if !upval.is_open() {
                         let val = upval.get_closed();
                         self.mark_value(&val);
@@ -1288,14 +1282,7 @@ impl GcTracker {
                 if Rc::strong_count(co) > 1 {
                     force_spared_tables.insert(t_ptr);
                 } else if let Ok(state) = co.try_borrow() {
-                    note_white_val(
-                        &state.func,
-                        white_tables,
-                        &mut table_internal,
-                        &mut white_closures,
-                        &mut closure_queue,
-                    );
-                    for val in &state.stack {
+                    for val in state.loose_values().chain(state.stacks()) {
                         note_white_val(
                             val,
                             white_tables,
@@ -1304,16 +1291,7 @@ impl GcTracker {
                             &mut closure_queue,
                         );
                     }
-                    for val in &state.yield_values {
-                        note_white_val(
-                            val,
-                            white_tables,
-                            &mut table_internal,
-                            &mut white_closures,
-                            &mut closure_queue,
-                        );
-                    }
-                    for frame in &state.frames {
+                    for frame in state.all_frames() {
                         note_closure_rc(
                             Rc::clone(&frame.closure),
                             &mut white_closures,
@@ -1329,7 +1307,7 @@ impl GcTracker {
                             );
                         }
                     }
-                    for (_, uv) in &state.open_upvalues {
+                    for (_, uv) in state.all_open_upvalues() {
                         if !uv.is_open() {
                             note_upval_rc(Rc::clone(uv), &mut white_upvals, &mut upval_queue);
                         }

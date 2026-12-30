@@ -9,6 +9,7 @@ use std::str::FromStr;
 
 use crate::bytecode::Proto;
 use crate::vm::hash::FxHashMap;
+use crate::vm::libs::coroutine;
 use crate::vm::machine::VM;
 use crate::vm::value::{StrRef, Value, ValueView};
 
@@ -286,80 +287,69 @@ pub fn builtin_error(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String>
 }
 
 pub fn builtin_pcall(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
-    let func = args
-        .first()
+    let (func, rest) = args
+        .split_first()
         .ok_or_else(|| "pcall expects at least 1 argument".to_string())?;
-    match vm.call_function(func.clone(), &args[1..]) {
-        Ok(mut res) => {
-            res.insert(0, Value::TRUE);
-            Ok(res)
-        }
-        Err(err) => {
-            if vm.must_unwind() {
-                return Err(err);
-            }
-            vm.error_trace = None;
-            Ok(vec![Value::FALSE, Value::string(err)])
-        }
-    }
+    protected_call(vm, func, rest, None)
 }
 
 /// `try(f, ...)` is `pcall` under the name the bundled libraries use: it
 /// returns `true` followed by the results, or `false` and the error message.
 pub fn builtin_try(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
-    let func = args
-        .first()
+    let (func, rest) = args
+        .split_first()
         .ok_or_else(|| "try expects a function".to_string())?;
-    match vm.call_function(func.clone(), &args[1..]) {
-        Ok(mut res) => {
-            res.insert(0, Value::TRUE);
-            Ok(res)
-        }
-        Err(err) => {
-            if vm.must_unwind() {
-                return Err(err);
-            }
-            vm.error_trace = None;
-            Ok(vec![Value::FALSE, Value::string(err)])
-        }
-    }
+    protected_call(vm, func, rest, None)
 }
 
 pub fn builtin_xpcall(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
-    let func = args
-        .first()
-        .ok_or_else(|| "xpcall expects at least 2 arguments".to_string())?;
-    let err_handler = args
-        .get(1)
-        .ok_or_else(|| "xpcall expects at least 2 arguments".to_string())?;
-    let call_args = if args.len() > 2 { &args[2..] } else { &[] };
-    match vm.call_function(func.clone(), call_args) {
+    let [func, handler, rest @ ..] = args else {
+        return Err("xpcall expects at least 2 arguments".to_string());
+    };
+    protected_call(vm, func, rest, Some(handler))
+}
+
+fn protected_call(
+    vm: &mut VM,
+    func: &Value,
+    args: &[Value],
+    handler: Option<&Value>,
+) -> Result<Vec<Value>, String> {
+    // Where a coroutine could yield, `resume` runs the body, so that a yield
+    // inside it does not have to cross this function.
+    if coroutine::can_yield(vm) {
+        return coroutine::request_protected(vm, func, args, handler);
+    }
+    let outcome = vm.call_function(func.clone(), args);
+    finish_protected(vm, outcome, handler)
+}
+
+/// Turns what the body of a protected call did into the call's results. An
+/// error that nothing may catch, such as a limit that was reached, stays one.
+pub(crate) fn finish_protected(
+    vm: &mut VM,
+    outcome: Result<Vec<Value>, String>,
+    handler: Option<&Value>,
+) -> Result<Vec<Value>, String> {
+    let err = match outcome {
         Ok(mut res) => {
             res.insert(0, Value::TRUE);
-            Ok(res)
+            return Ok(res);
         }
-        Err(err) => {
-            if vm.must_unwind() {
-                return Err(err);
-            }
-            vm.error_trace = None;
-            let err_val = Value::string(err);
-            match vm.call_function(err_handler.clone(), std::slice::from_ref(&err_val)) {
-                Ok(h_res) => {
-                    let ret = h_res.into_iter().next().unwrap_or(err_val);
-                    Ok(vec![Value::FALSE, ret])
-                }
-                Err(h_err) => {
-                    if vm.must_unwind() {
-                        return Err(h_err);
-                    }
-                    Ok(vec![
-                        Value::FALSE,
-                        Value::string(format!("error in error handling: {}", h_err)),
-                    ])
-                }
-            }
-        }
+        Err(err) if vm.must_unwind() => return Err(err),
+        Err(err) => Value::string(err),
+    };
+    vm.error_trace = None;
+    let Some(handler) = handler else {
+        return Ok(vec![Value::FALSE, err]);
+    };
+    match vm.call_function(handler.clone(), std::slice::from_ref(&err)) {
+        Ok(res) => Ok(vec![Value::FALSE, res.into_iter().next().unwrap_or(err)]),
+        Err(h_err) if vm.must_unwind() => Err(h_err),
+        Err(h_err) => Ok(vec![
+            Value::FALSE,
+            Value::string(format!("error in error handling: {}", h_err)),
+        ]),
     }
 }
 

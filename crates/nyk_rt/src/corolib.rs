@@ -6,7 +6,7 @@
 //! switches back to the stack that resumed it. That would allow yielding
 //! from anywhere, but this runtime keeps the VM's rule that a coroutine may
 //! only yield from its own frames, not from inside a function that a native
-//! called back (a `pcall` body, a `table.sort` comparator, a metamethod, a
+//! called back (a `table.sort` comparator, a metamethod, a
 //! callback of a native extension): such a native may hold state that a
 //! second entry while it is suspended would break (see [`crate::call_value`],
 //! which counts those calls).

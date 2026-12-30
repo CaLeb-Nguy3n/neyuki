@@ -3304,6 +3304,15 @@ print(loop.anything)
 }
 
 #[test]
+fn protected_calls_yield_like_on_the_vm() {
+    check_extern_case(
+        "yield_in_pcall",
+        include_str!("yield_in_pcall.nyk"),
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
 fn coroutines_match_the_vm() {
     check_extern_case(
         "coroutines",
@@ -3497,8 +3506,8 @@ local poller = task.spawn(function()
     local events = demo.poll(5)
     print(\"events\", #events, events[1], events[2])
     print(\"timed out\", #demo.poll(0.01))
-    local ok, inline = pcall(demo.poll, 5)
-    print(\"in pcall\", ok, #inline)
+    local ok, caught = pcall(demo.poll, 5)
+    print(\"in pcall\", ok, #caught, caught[1])
     local got = demo.poll(5)
     print(\"main wait\", #got, got[1])
     got = demo.poll(5)
@@ -3510,6 +3519,8 @@ print(\"spawned\", coroutine.status(poller), demo.due())
 print(\"inline\", #demo.poll(1))
 demo.emit(\"a\"); demo.emit(\"b\")
 task.wait(0.05)
+demo.emit(\"p\")
+task.wait(0.02)
 demo.emit(\"c\")
 task.wait(0.02)
 demo.emit(\"d\")
@@ -3548,6 +3559,7 @@ print(\"main end\")
         "vm: {}\nnative: {}",
         vm.stderr, native.stderr
     );
+    assert!(vm.stdout.contains("in pcall\ttrue\t1\tp"), "{}", vm.stdout);
     assert!(vm.stdout.contains("run_tasks\t1\td"), "{}", vm.stdout);
     assert!(!vm.success && !native.success);
     for stderr in [&vm.stderr, &native.stderr] {

@@ -3,10 +3,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::bytecode::instruction::MULTRET;
+use crate::vm::builtins::global::finish_protected;
+use crate::vm::call::MAX_CALL_CHAIN;
 use crate::vm::frame::CallFrame;
-use crate::vm::machine::{CoroutineState, SavedCaller, VM};
-use crate::vm::value::{Value, ValueView, VmTable};
+use crate::vm::machine::{
+    CoroutineState, HookEvent, ProtectRequest, ProtectedCall, SavedCaller, VM,
+};
+use crate::vm::value::{Value, ValueView, VmClosure, VmTable};
 
 pub fn create_coroutine_lib() -> Value {
     let t = Rc::new(RefCell::new(VmTable::new()));
@@ -73,6 +76,7 @@ pub(crate) fn new_coroutine(vm: &mut VM, func: Value) -> Value {
         yield_values: Vec::new(),
         open_upvalues: Vec::new(),
         resume_error: None,
+        protected: Vec::new(),
     };
     let state_rc = Rc::new(RefCell::new(state));
     // The map holds only a WEAK reference: the handle owns the state
@@ -121,7 +125,7 @@ pub(crate) fn is_suspended(vm: &VM, val: &Value) -> bool {
 /// The handle of the running coroutine, if `coroutine.yield` would succeed
 /// here.
 pub(crate) fn yieldable_handle(vm: &VM) -> Option<Rc<RefCell<VmTable>>> {
-    if vm.native_calls > vm.yield_floor {
+    if !can_yield(vm) {
         return None;
     }
     vm.current_co
@@ -141,11 +145,13 @@ pub(crate) fn coroutine_resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>
         ));
     }
     let saved_floor = std::mem::replace(&mut vm.yield_floor, vm.native_calls);
+    let saved_protected = std::mem::replace(&mut vm.protected_floor, vm.protected.len());
     let saved_below = vm.frames_below;
     vm.frames_below += vm.frames.len();
     let res = resume(vm, args);
     vm.frames_below = saved_below;
     vm.yield_floor = saved_floor;
+    vm.protected_floor = saved_protected;
     res
 }
 
@@ -161,7 +167,7 @@ pub(crate) fn resume_with_error(
     let id = live_coroutine(vm, Some(thread), "coroutine.resume")?;
     if let Some(co) = id.and_then(|id| vm.co_state(id)) {
         // Only a coroutine that has started is suspended at a call.
-        let started = !co.borrow().frames.is_empty();
+        let started = co.borrow().has_started();
         if started {
             co.borrow_mut().resume_error = Some(message);
         }
@@ -216,13 +222,17 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
         }
     };
 
-    let is_initial = co_rc.borrow().frames.is_empty();
+    let is_initial = !co_rc.borrow().has_started();
     {
         let mut co_state = co_rc.borrow_mut();
         vm.stack = std::mem::take(&mut co_state.stack);
         vm.frames = std::mem::take(&mut co_state.frames);
         let parked = std::mem::take(&mut co_state.open_upvalues);
         vm.current_co = Some(co_id);
+        for call in std::mem::take(&mut co_state.protected) {
+            vm.frames_below += call.frames.len();
+            vm.protected.push(call);
+        }
         drop(co_state);
         vm.unpark_upvalues(parked);
         let mut co_state = co_rc.borrow_mut();
@@ -235,29 +245,18 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     } else {
         co_rc.borrow_mut().resume_error.take()
     };
+    let mut step = Step::Run;
 
-    if pending_error.is_some() {
+    if let Some(err) = pending_error {
         // Raised at the call the coroutine is suspended in, so the traceback
         // points there.
         vm.error_trace = Some(vm.capture_trace());
+        step = Step::Done(Err(err));
     } else if is_initial {
         let func = co_rc.borrow().func.clone();
         match func.view() {
             ValueView::Closure(c) => {
-                let c = c.to_rc();
-                let base = 0;
-                let needed = base + c.proto.max_registers as usize + resume_args.len() + 1;
-                vm.stack.resize(needed, Value::NIL);
-                for (i, arg) in resume_args.iter().enumerate() {
-                    vm.stack[base + i] = arg.clone();
-                }
-                let num_params = c.proto.num_params as usize;
-                let varargs = if resume_args.len() > num_params {
-                    resume_args[num_params..].to_vec()
-                } else {
-                    Vec::new()
-                };
-                vm.frames.push(CallFrame::with_varargs(c, base, varargs));
+                push_first_frame(vm, c.to_rc(), resume_args);
             }
             ValueView::Native(def) => {
                 let res = (def.func)(vm, resume_args);
@@ -293,31 +292,10 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
             let cs = co_rc.borrow();
             (cs.yield_callee, cs.yield_retc)
         };
-        // Same result layout as any other native call; see
-        // `store_call_results`.
-        let count = match retc {
-            MULTRET => resume_args.len(),
-            0 => 1,
-            n => n as usize,
-        };
-        let base = vm.frames.last().map(|f| f.base).unwrap_or(0);
-        for i in 0..count {
-            let val = resume_args.get(i).cloned().unwrap_or(Value::NIL);
-            let slot = base + callee as usize + i;
-            if slot >= vm.stack.len() {
-                vm.stack.resize(slot + 1, Value::NIL);
-            }
-            vm.stack[slot] = val;
-        }
-        if retc == MULTRET {
-            vm.top = base + callee as usize + count;
-        }
+        step = deliver(vm, callee, retc, resume_args.to_vec());
     }
 
-    let run_res = match pending_error {
-        Some(err) => Err(err),
-        None => vm.run_to_depth(0),
-    };
+    let run_res = run_coroutine(vm, &co_rc, step);
 
     match run_res {
         Err(ref _err) if vm.is_yielding => {
@@ -327,6 +305,7 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
             cs.stack = std::mem::take(&mut vm.stack);
             cs.frames = std::mem::take(&mut vm.frames);
             cs.open_upvalues = parked;
+            cs.protected = vm.protected.split_off(vm.protected_floor);
             cs.status = "suspended".to_string();
             let yielded = std::mem::take(&mut cs.yield_values);
             drop(cs);
@@ -337,11 +316,7 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
             out.extend(yielded);
             Ok(out)
         }
-        Ok(first) => {
-            let mut returned = vm.take_returned();
-            if returned.is_empty() {
-                returned.push(first);
-            }
+        Ok(returned) => {
             vm.close_upvalues(0);
             let mut cs = co_rc.borrow_mut();
             cs.status = "dead".to_string();
@@ -372,12 +347,181 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     }
 }
 
+/// What to do next in a coroutine: run its frames, or go on with the outcome
+/// of a function that has none left.
+enum Step {
+    Run,
+    Done(Result<Vec<Value>, String>),
+}
+
+/// Runs the current coroutine until it yields (an error with `is_yielding`
+/// set), returns or fails.
+///
+/// The bodies of its protected calls run here rather than under `pcall`: that
+/// would leave a native function on the Rust stack, which a yield cannot
+/// save. `pcall` unwinds to this loop like a yield does, the loop puts the
+/// caller's frames aside in `VM::protected`, runs the body on a stack of its
+/// own and hands the caller the outcome.
+fn run_coroutine(
+    vm: &mut VM,
+    co_rc: &Rc<RefCell<CoroutineState>>,
+    mut step: Step,
+) -> Result<Vec<Value>, String> {
+    loop {
+        let outcome = match std::mem::replace(&mut step, Step::Run) {
+            Step::Done(outcome) => outcome,
+            Step::Run => {
+                vm.returned.clear();
+                vm.run_to_depth(0).map(|first| {
+                    let mut returned = vm.take_returned();
+                    if returned.is_empty() {
+                        returned.push(first);
+                    }
+                    returned
+                })
+            }
+        };
+        if vm.is_yielding {
+            let Some(request) = vm.protect_request.take() else {
+                return outcome;
+            };
+            vm.is_yielding = false;
+            let (callee, retc) = {
+                let cs = co_rc.borrow();
+                (cs.yield_callee, cs.yield_retc)
+            };
+            let open_upvalues = vm.park_upvalues();
+            vm.frames_below += vm.frames.len();
+            let call = ProtectedCall {
+                stack: std::mem::take(&mut vm.stack),
+                frames: std::mem::take(&mut vm.frames),
+                open_upvalues,
+                callee,
+                retc,
+                handler: request.handler,
+            };
+            vm.protected.push(call);
+            step = start_protected(vm, request.func, request.args);
+            continue;
+        }
+        if vm.protected.len() <= vm.protected_floor {
+            return outcome;
+        }
+        let call = vm.protected.pop().expect("a protected call");
+        vm.close_upvalues(0);
+        vm.frames_below -= call.frames.len();
+        vm.stack = call.stack;
+        vm.frames = call.frames;
+        vm.unpark_upvalues(call.open_upvalues);
+        step = match finish_protected(vm, outcome, call.handler.as_ref()) {
+            Ok(results) => deliver(vm, call.callee, call.retc, results),
+            Err(err) => Step::Done(Err(err)),
+        };
+    }
+}
+
+/// Starts the body of a protected call on the empty stack.
+fn start_protected(vm: &mut VM, mut func: Value, mut args: Vec<Value>) -> Step {
+    if vm.call_depth() >= vm.max_call_depth() || vm.protected.len() > vm.max_call_depth() {
+        return Step::Done(Err(format!(
+            "call stack overflow: exceeded maximum call depth of {}",
+            vm.max_call_depth()
+        )));
+    }
+    // The same `__call` chain that `VM::call_function` follows.
+    for _ in 0..MAX_CALL_CHAIN {
+        let Some(handler) = func
+            .as_table()
+            .and_then(|t| t.borrow().metamethod("__call"))
+        else {
+            break;
+        };
+        args.insert(0, std::mem::replace(&mut func, handler));
+    }
+    match func.view() {
+        ValueView::Closure(c) => {
+            push_first_frame(vm, c.to_rc(), &args);
+            let entered = vm.fire_hook(HookEvent::Call).and_then(|()| {
+                let name = vm.frames.last().and_then(|f| f.closure.proto.name.clone());
+                crate::dap::check_break(vm, name.as_deref().unwrap_or("<anonymous>"))
+            });
+            match entered {
+                Ok(()) => Step::Run,
+                Err(err) => {
+                    vm.frames.clear();
+                    Step::Done(Err(err))
+                }
+            }
+        }
+        ValueView::Native(def) => Step::Done((|| {
+            vm.fire_hook(HookEvent::Call)?;
+            let results = (def.func)(vm, &args)?;
+            vm.fire_hook(HookEvent::Return)?;
+            Ok(results)
+        })()),
+        // `call_function` has the error for whatever else this is.
+        _ => Step::Done(vm.call_function(func, &args)),
+    }
+}
+
+/// Pushes the first frame of the empty stack, a call of `c`.
+fn push_first_frame(vm: &mut VM, c: Rc<VmClosure>, args: &[Value]) {
+    let needed = c.proto.max_registers as usize + args.len() + 1;
+    vm.stack.resize(needed, Value::NIL);
+    vm.stack[..args.len()].clone_from_slice(args);
+    let varargs = args
+        .get(c.proto.num_params as usize..)
+        .unwrap_or_default()
+        .to_vec();
+    vm.frames.push(CallFrame::with_varargs(c, 0, varargs));
+}
+
+/// Gives `values` to the call the top frame is waiting in, laid out like the
+/// results of any native call. Without a frame, a native that is run directly
+/// as the body of a protected call was waiting, and they are its results.
+fn deliver(vm: &mut VM, callee: u8, retc: u8, values: Vec<Value>) -> Step {
+    if vm.frames.is_empty() {
+        return Step::Done(Ok(values));
+    }
+    vm.store_call_results(callee, retc, values);
+    Step::Run
+}
+
+/// Whether the running coroutine can be suspended here: a native function
+/// that called back into Neyuki would be lost, as its Rust stack cannot be
+/// saved.
+pub(crate) fn can_yield(vm: &VM) -> bool {
+    vm.current_co.is_some()
+        && vm.native_calls <= vm.yield_floor
+        && (!vm.frames.is_empty() || vm.protected.len() > vm.protected_floor)
+}
+
+/// Asks `resume` to run a protected call; see [`run_coroutine`].
+pub(crate) fn request_protected(
+    vm: &mut VM,
+    func: &Value,
+    args: &[Value],
+    handler: Option<&Value>,
+) -> Result<Vec<Value>, String> {
+    vm.protect_request = Some(ProtectRequest {
+        func: func.clone(),
+        args: args.to_vec(),
+        handler: handler.cloned(),
+    });
+    vm.is_yielding = true;
+    Err(YIELD_SIGNAL.to_string())
+}
+
+/// The error a yield unwinds to `resume` with. It is told from a real error
+/// by `is_yielding`, never by this text.
+const YIELD_SIGNAL: &str = "__NEYUKI_COROUTINE_YIELD__";
+
 pub(crate) fn coroutine_yield(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let Some(co_id) = vm.current_co else {
         return Err("attempt to yield from outside a coroutine".to_string());
     };
     if vm.native_calls > vm.yield_floor {
-        // A native function (`try`, `table.sort`, a metamethod, ...) is
+        // A native function (`table.sort`, a metamethod, ...) is
         // between this call and the coroutine's own frames. Its Rust stack
         // cannot be saved, so unwinding through it would lose its state.
         return Err("attempt to yield across a native function call".to_string());
@@ -386,7 +530,7 @@ pub(crate) fn coroutine_yield(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>,
         co_rc.borrow_mut().yield_values = args.to_vec();
     }
     vm.is_yielding = true;
-    Err("__NEYUKI_COROUTINE_YIELD__".to_string())
+    Err(YIELD_SIGNAL.to_string())
 }
 
 fn coroutine_status(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
@@ -486,6 +630,7 @@ pub(crate) fn coroutine_close(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>,
     state.stack = Vec::new();
     state.frames = Vec::new();
     state.open_upvalues = Vec::new();
+    state.protected = Vec::new();
     drop(state);
     vm.co_states.remove(&co_id);
     Ok(vec![Value::TRUE])

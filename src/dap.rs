@@ -571,7 +571,7 @@ fn run_program(vm: &mut VM, path: &str) -> Result<(), String> {
 
 /// Called by the VM on every new line while `wants_lines` holds.
 pub fn check_line(vm: &mut VM, line: u32) -> Result<(), String> {
-    let depth = vm.frames.len();
+    let depth = vm.call_depth();
     let source = vm
         .frames
         .last()
@@ -678,7 +678,7 @@ fn pause(vm: &mut VM, reason: &str) -> Result<(), String> {
                 continue;
             }
         };
-        let depth = vm.frames.len();
+        let depth = vm.call_depth();
         let s = session(vm);
         s.step = step.map(|kind| Step { kind, depth });
         let body = if step.is_none() {

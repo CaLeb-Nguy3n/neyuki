@@ -1069,7 +1069,8 @@ mod tests {
     }
 
     /// A caller that cannot yield keeps polling in place: the main chunk,
-    /// a plain coroutine and a function under `try`.
+    /// a plain coroutine and a function that a native calls. Under `try` a
+    /// task can yield, so there it parks.
     #[test]
     fn test_polls_that_cannot_yield_run_inline() {
         let mut vm = poll_vm();
@@ -1080,11 +1081,18 @@ mod tests {
              local gen = coroutine.wrap(function() coroutine.yield(#fake_poll(0.01)) end)\n\
              _G.plain = gen()\n\
              task.spawn(function()\n\
-             \u{20} local ok, v = try(function() return #fake_poll(0.01) end)\n\
-             \u{20} _G.guarded = v\n\
+             \u{20} table.sort({ 2, 1 }, function(a, b)\n\
+             \u{20}  _G.sorting = #fake_poll(0.01)\n\
+             \u{20}  return a < b\n\
+             \u{20} end)\n\
              \u{20} _G.zero = #fake_poll(0)\n\
              end)\n\
-             _G.after_spawn = _G.guarded",
+             _G.after_spawn = _G.sorting\n\
+             task.spawn(function()\n\
+             \u{20} local ok, v = try(function() return #fake_poll(0.01) end)\n\
+             \u{20} _G.guarded = v\n\
+             end)\n\
+             _G.parked = _G.guarded == nil",
         )
         .expect("program runs");
         assert_eq!(global(&vm, "main").to_string(), "inline");
@@ -1092,6 +1100,8 @@ mod tests {
         // The task polled inline, so `spawn` only returned once it was done.
         assert_eq!(global(&vm, "after_spawn").to_string(), "0");
         assert_eq!(global(&vm, "zero").to_string(), "0");
+        assert_eq!(global(&vm, "parked").as_bool(), Some(true));
+        assert_eq!(global(&vm, "guarded").to_string(), "0");
     }
 
     /// Plain coroutines are not tasks: blocking natives inside them block

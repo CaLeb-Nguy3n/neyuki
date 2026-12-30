@@ -42,6 +42,68 @@ pub struct CoroutineState {
     /// error where the coroutine is suspended instead of returning values
     /// there.
     pub resume_error: Option<String>,
+    /// The protected calls the coroutine is suspended inside, outermost
+    /// first, moved here from `VM::protected`.
+    pub(crate) protected: Vec<ProtectedCall>,
+}
+
+impl CoroutineState {
+    /// Whether the coroutine is suspended inside its function, not before it.
+    pub(crate) fn has_started(&self) -> bool {
+        !self.frames.is_empty() || !self.protected.is_empty()
+    }
+
+    /// The values the coroutine holds outside of its frames and registers.
+    pub(crate) fn loose_values(&self) -> impl Iterator<Item = &Value> {
+        std::iter::once(&self.func)
+            .chain(&self.yield_values)
+            .chain(self.protected.iter().filter_map(|p| p.handler.as_ref()))
+    }
+
+    /// The register stack of the coroutine and of each protected call in it.
+    pub(crate) fn stacks(&self) -> impl Iterator<Item = &Value> {
+        self.stack
+            .iter()
+            .chain(self.protected.iter().flat_map(|p| &p.stack))
+    }
+
+    /// Every frame of the coroutine, those outside of a protected call
+    /// included.
+    pub(crate) fn all_frames(&self) -> impl Iterator<Item = &CallFrame> {
+        self.frames
+            .iter()
+            .chain(self.protected.iter().flat_map(|p| &p.frames))
+    }
+
+    /// Every upvalue that is open in one of the coroutine's stacks.
+    pub(crate) fn all_open_upvalues(&self) -> impl Iterator<Item = &ParkedUpvalue> {
+        self.open_upvalues
+            .iter()
+            .chain(self.protected.iter().flat_map(|p| &p.open_upvalues))
+    }
+}
+
+/// What a coroutine put aside to run the body of a `pcall`, `try` or `xpcall`
+/// on a stack of its own, so that a yield inside the body leaves no native
+/// function behind (see `coroutine::run_coroutine`). Without frames, the call
+/// was made by a native that another protected call runs directly, as in
+/// `pcall(pcall, f)`.
+pub(crate) struct ProtectedCall {
+    pub stack: Vec<Value>,
+    pub frames: Vec<CallFrame>,
+    pub open_upvalues: Vec<ParkedUpvalue>,
+    /// Where in the caller's frame the results go.
+    pub callee: u8,
+    pub retc: u8,
+    /// The message handler of an `xpcall`.
+    pub handler: Option<Value>,
+}
+
+/// A protected call that `resume` is asked to start.
+pub(crate) struct ProtectRequest {
+    pub func: Value,
+    pub args: Vec<Value>,
+    pub handler: Option<Value>,
 }
 
 /// Caller execution state put aside on [`VM`] while a resumed coroutine runs,
@@ -124,6 +186,13 @@ pub struct VM {
     /// `coroutine.resume` invocations, kept on `VM` so GC root tracing sees
     /// every object reachable from resuming callers.
     pub(crate) saved_callers: Vec<SavedCaller>,
+    /// The protected calls that running coroutines are inside, outermost
+    /// first. Those of the current coroutine start at `protected_floor`.
+    pub(crate) protected: Vec<ProtectedCall>,
+    pub(crate) protected_floor: usize,
+    /// Set along with `is_yielding` by a `pcall` that wants `resume` to run
+    /// its body.
+    pub(crate) protect_request: Option<ProtectRequest>,
     /// Active `debug.sethook` hook, if any.
     pub hook: Option<DebugHook>,
     /// True while a hook function itself runs: hooks never trigger hooks.
@@ -354,6 +423,9 @@ impl VM {
             yield_floor: 0,
             frames_below: 0,
             saved_callers: Vec::new(),
+            protected: Vec::new(),
+            protected_floor: 0,
+            protect_request: None,
             hook: None,
             in_hook: false,
             hook_countdown: 0,
@@ -489,6 +561,9 @@ impl VM {
         self.frames.clear();
         self.open_upvalues.clear();
         self.saved_callers.clear();
+        self.protected.clear();
+        self.protected_floor = 0;
+        self.protect_request = None;
         // A chunk that panicked (the REPL keeps its VM across chunks) can
         // leave these mid-call; a new top-level run starts outside any.
         self.native_calls = 0;
@@ -613,6 +688,23 @@ impl VM {
                 && let Some(handle) = state.handle.upgrade()
             {
                 gc.mark_value(&Value::table(handle));
+            }
+        }
+        for call in &self.protected {
+            for v in call.stack.iter().chain(&call.handler) {
+                gc.mark_value(v);
+            }
+            for frame in &call.frames {
+                gc.mark_closure_rc(&frame.closure);
+                for v in frame.varargs() {
+                    gc.mark_value(v);
+                }
+            }
+            for (_, upval) in &call.open_upvalues {
+                if !upval.is_open() {
+                    let val = upval.get_closed();
+                    gc.mark_value(&val);
+                }
             }
         }
         if let Some(co_id) = self.current_co

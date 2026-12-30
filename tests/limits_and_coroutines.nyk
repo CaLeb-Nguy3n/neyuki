@@ -69,10 +69,15 @@ local function yieldsAcrossNative(body: any): boolean
     return string.find(err, "yield across a native function call") != nil
 end
 assert(yieldsAcrossNative(function()
-    local caught, err = try(function() coroutine.yield(1) end)
+    local caught, err = try(function()
+        table.sort({3, 1, 2}, function(a, b)
+            coroutine.yield()
+            return a < b
+        end)
+    end)
     assert(not caught and string.find(err, "yield across") != nil, "try should catch the error")
     return "caught"
-end), "yield inside try")
+end), "yield inside a sort comparator under try")
 assert(yieldsAcrossNative(function()
     table.sort({3, 1, 2}, function(a, b)
         coroutine.yield()

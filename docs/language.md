@@ -564,4 +564,4 @@ Only the modules the file names are loaded, and a name the file declares itself 
 
 ## Limits
 
-Statements and expressions may nest at most 120 levels deep, and each binary operator in a chain such as `a + b + c` counts as a level. A coroutine can only yield from its own frames, not from inside a function a native library called back (a `try` body, a `table.sort` comparator, a metamethod).
+Statements and expressions may nest at most 120 levels deep, and each binary operator in a chain such as `a + b + c` counts as a level. A coroutine can only yield from its own frames, not from inside a function a native library called back (a `table.sort` comparator, a metamethod). The body of a `try` or `pcall` can yield.

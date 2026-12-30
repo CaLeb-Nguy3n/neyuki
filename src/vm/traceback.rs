@@ -39,7 +39,15 @@ impl VM {
                     .unwrap_or(0),
             }
         };
-        let frames: Vec<_> = self.frames.iter().rev().collect();
+        // A protected call in a coroutine runs on a stack of its own; the
+        // frames that made it are put aside but still part of the stack.
+        let outside = self.protected[self.protected_floor..].iter().rev();
+        let frames: Vec<_> = self
+            .frames
+            .iter()
+            .rev()
+            .chain(outside.flat_map(|call| call.frames.iter().rev()))
+            .collect();
         if frames.len() <= KEEP * 2 {
             return frames.into_iter().map(frame_at).collect();
         }
