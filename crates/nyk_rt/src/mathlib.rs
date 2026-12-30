@@ -1,10 +1,12 @@
 //! The `math` library, ported from the VM's `src/vm/libs/math.rs`.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::cmp::Ordering;
 
 use num_bigint::BigInt;
 use num_traits::{FromPrimitive, Signed, ToPrimitive};
+use rand::rngs::StdRng;
+use rand::{Rng, RngExt, SeedableRng};
 
 use crate::args::{arg, float, is_number, number_arg};
 use crate::bigint::{self, Num};
@@ -354,65 +356,40 @@ pub(crate) fn map(args: &[NykVal]) -> Res {
 // ---- random -----------------------------------------------------------------
 
 thread_local! {
-    /// splitmix64 state, seeded from the clock and the address space until
-    /// a script calls `math.randomseed`. (The VM uses a different generator,
-    /// so seeded sequences differ between the two.)
-    static RNG: Cell<u64> = Cell::new(entropy());
+    /// Seeded from the OS until a script calls `math.randomseed`. The same
+    /// generator as the VM's (`src/vm/libs/math.rs`), used in the same way, so
+    /// a seeded sequence is the same in both.
+    static RNG: RefCell<StdRng> = RefCell::new(rand::make_rng());
 }
 
-fn entropy() -> u64 {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    let local = 0u8;
-    nanos ^ (&local as *const u8 as u64).rotate_left(32)
+fn with_rng<T>(f: impl FnOnce(&mut StdRng) -> T) -> T {
+    RNG.with(|rng| f(&mut rng.borrow_mut()))
 }
 
-fn next_u64() -> u64 {
-    RNG.with(|state| {
-        let mut z = state.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
-        state.set(z);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    })
-}
-
-/// A uniform integer in `lo..=hi`, by rejection sampling over the bits of
-/// the range when that is beyond 64 bits.
+/// A uniform integer in `lo..=hi`, with bignum bounds by rejection sampling
+/// over the range's bytes.
 fn random_between(lo: &BigInt, hi: &BigInt) -> NykVal {
     if let (Some(lo), Some(hi)) = (lo.to_i64(), hi.to_i64()) {
-        return NykVal::int(random_word_between(lo, hi));
+        return NykVal::int(with_rng(|rng| rng.random_range(lo..=hi)));
     }
     let range = hi - lo;
-    let digits = range.bits().div_ceil(32);
-    let excess = digits * 32 - range.bits();
-    loop {
-        let mut words: Vec<u32> = (0..digits).map(|_| (next_u64() >> 32) as u32).collect();
-        if let Some(top) = words.last_mut() {
-            *top >>= excess;
+    let bit_count = range.bits();
+    let byte_count = bit_count.div_ceil(8) as usize;
+    let excess_bits = (byte_count as u64 * 8).saturating_sub(bit_count);
+    let mut bytes = vec![0; byte_count];
+    let offset = with_rng(|rng| {
+        loop {
+            rng.fill_bytes(&mut bytes);
+            if excess_bits > 0 {
+                bytes[0] &= u8::MAX >> excess_bits;
+            }
+            let offset = BigInt::from_bytes_be(num_bigint::Sign::Plus, &bytes);
+            if offset <= range {
+                break offset;
+            }
         }
-        let offset = BigInt::new(num_bigint::Sign::Plus, words);
-        if offset <= range {
-            return bigint::value(lo + offset);
-        }
-    }
-}
-
-fn random_word_between(lo: i64, hi: i64) -> i64 {
-    let span = hi.wrapping_sub(lo) as u64;
-    if span == u64::MAX {
-        return next_u64() as i64;
-    }
-    let range = span + 1;
-    // Rejection sampling keeps every value equally likely.
-    let zone = u64::MAX - (u64::MAX % range);
-    loop {
-        let r = next_u64();
-        if r < zone {
-            return lo.wrapping_add((r % range) as i64);
-        }
-    }
+    });
+    bigint::value(lo + offset)
 }
 
 fn integer_bound(value: NykVal, name: &str) -> Result<BigInt, String> {
@@ -433,7 +410,7 @@ fn integer_bound(value: NykVal, name: &str) -> Result<BigInt, String> {
 pub(crate) fn random(args: &[NykVal]) -> Res {
     let (first, second) = (arg(args, 0), arg(args, 1));
     match (first.tag, second.tag) {
-        (TAG_NIL, TAG_NIL) => one(float((next_u64() >> 11) as f64 / (1u64 << 53) as f64)),
+        (TAG_NIL, TAG_NIL) => one(float(with_rng(|rng| rng.random_range(0.0..1.0)))),
         (_, TAG_NIL) => {
             let m = integer_bound(first, "m")?;
             if !m.is_positive() {
@@ -455,10 +432,15 @@ pub(crate) fn random(args: &[NykVal]) -> Res {
 /// Reseeds `math.random`, making its sequence repeatable; without a seed
 /// it goes back to an unpredictable one.
 pub(crate) fn randomseed(args: &[NykVal]) -> Res {
-    let seed = match arg(args, 0).tag {
-        TAG_NIL => entropy(),
-        TAG_INT | TAG_FLOAT => arg(args, 0).raw as u64,
-        TAG_BIGINT => bigint::of(arg(args, 0)).map_or(0, bigint::low_word),
+    let rng = match arg(args, 0).tag {
+        TAG_NIL => rand::make_rng(),
+        // A float's `raw` is its bits.
+        TAG_INT | TAG_FLOAT => StdRng::seed_from_u64(arg(args, 0).raw as u64),
+        TAG_BIGINT => {
+            // The lowest 64 bits of the magnitude, as on the VM.
+            let low = bigint::of(arg(args, 0)).and_then(|b| b.iter_u64_digits().next());
+            StdRng::seed_from_u64(low.unwrap_or(0))
+        }
         _ => {
             return Err(format!(
                 "seed must be a number, got {}",
@@ -466,7 +448,7 @@ pub(crate) fn randomseed(args: &[NykVal]) -> Res {
             ));
         }
     };
-    RNG.with(|state| state.set(seed));
+    RNG.with(|cell| *cell.borrow_mut() = rng);
     Ok(Vec::new())
 }
 

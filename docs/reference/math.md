@@ -197,7 +197,7 @@ local roll = math.random(10, 20)
 
 ## math.randomseed(seed: number?): ()
 
-Seeds the generator so `random` repeats the same sequence; without a seed it goes back to random entropy.
+Seeds the generator so `random` repeats the same sequence; without a seed it goes back to random entropy. The VM and native builds give the same sequence for a seed, but another version of Neyuki may give a different one.
 
 ## math.noise(x: number, y: number?, z: number?): number
 

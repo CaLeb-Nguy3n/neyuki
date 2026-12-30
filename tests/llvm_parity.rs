@@ -3313,6 +3313,23 @@ fn protected_calls_yield_like_on_the_vm() {
 }
 
 #[test]
+fn seeded_random_matches_the_vm() {
+    check_extern_case(
+        "seeded_random",
+        "\
+for _, seed in ipairs({ 0, 42, -7, 1.5, 1 << 70, -(1 << 90) - 3 }) do
+    math.randomseed(seed)
+    for _ = 1, 5 do
+        print(math.random(), math.random(6), math.random(-100, 100))
+    end
+    print(math.random(1 << 80), math.random(-(1 << 63), (1 << 63) - 1), math.random(0, 1 << 64))
+end
+",
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
 fn coroutines_match_the_vm() {
     check_extern_case(
         "coroutines",
