@@ -2347,16 +2347,16 @@ mixed[-2] = \"neg\"
 print(show_for(mixed))
 print(show_pairs(mixed))
 
--- Single-variable loops see values (both direct and via pairs).
+-- A single variable gets values from a table and keys from pairs.
 local sum1 = 0
 for v in { 1, 2, 3, extra = 4 } do
   sum1 = sum1 + v
 end
-local sum2 = 0
-for v in pairs({ 1, 2, 3, extra = 4 }) do
-  sum2 = sum2 + v
+local seen2 = \"\"
+for k in pairs({ 7, 8, 9, extra = 4 }) do
+  seen2 = seen2 .. tostring(k) .. \";\"
 end
-print(sum1, sum2)
+print(sum1, seen2)
 
 -- Empty table and table with holes.
 print(next({}), show_for({}), show_pairs({}))

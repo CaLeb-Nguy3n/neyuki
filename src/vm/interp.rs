@@ -3075,11 +3075,12 @@ impl VM {
                 let callable = tbl
                     .as_table()
                     .is_some_and(|t| t.borrow().metamethod("__call").is_some());
-                if callable {
+                if callable || retc == 1 {
                     // In the iterator slot this table would be called through
-                    // its `__call` on the next step, so walk it through an
-                    // iterator object that yields what the fast path would.
-                    self.stack[iter_idx] = Self::table_iterator(tbl, retc);
+                    // its `__call` on the next step, and with one variable it
+                    // would give its values, where `pairs` gives keys. So walk
+                    // it through an iterator object that yields key and value.
+                    self.stack[iter_idx] = Self::table_iterator(tbl, retc.max(2));
                     false
                 } else {
                     self.stack[iter_idx] = tbl;
@@ -3115,6 +3116,7 @@ impl VM {
 
     /// A callable iterator over `tbl` for a generic `for` with `retc` loop
     /// variables, yielding the same entries as [`Self::table_for_step_into`].
+    /// With `retc >= 2` each step gives the key first.
     fn table_iterator(tbl: Value, retc: u8) -> Value {
         let mut meta = VmTable::new();
         meta.set_str(

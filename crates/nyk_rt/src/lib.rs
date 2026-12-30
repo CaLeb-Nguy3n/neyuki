@@ -142,6 +142,10 @@ pub const TAG_BUFFER: u8 = 9;
 const TAG_ITER_SNAPSHOT: u8 = 10;
 /// An integer that does not fit in 64 bits (see `bigint.rs`).
 pub const TAG_BIGINT: u8 = 11;
+/// Internal iterator of `for k in pairs(t)`; `raw` points to the table. It
+/// tells [`__nyk_tfor_step`] to give the keys, where a table in the iterator
+/// slot gives a single variable its values.
+const TAG_ITER_PAIRS: u8 = 12;
 
 /// A Neyuki value, laid out like `%NykVal = type { i8, i64 }`.
 #[repr(C)]
@@ -2560,8 +2564,8 @@ unsafe fn table_for_step(table_val: NykVal, state: *mut NykVal, retc: u32) -> u3
 
 /// One step of a generic `for` loop whose iterator is not a generated function
 /// (or `print`), matching the VM's `tfor_call`: iterates a table directly,
-/// rewrites `pairs(t)` (`next`, `t`, `nil`) to direct table iteration so
-/// single-variable and multi-variable loops match the VM, and falls back to
+/// rewrites `pairs(t)` (`next`, `t`, `nil`) to table iteration that gives the
+/// key first however many variables the loop has, and falls back to
 /// `__nyk_call_dyn(base, [state, ctrl])` for everything else (such as `ipairs`
 /// or a non-callable value).
 ///
@@ -2590,6 +2594,11 @@ pub unsafe extern "C-unwind" fn __nyk_tfor_step(
         // SAFETY: `base_val` is a table of this runtime and `state` is valid.
         return unsafe { table_for_step(base_val, state, retc) };
     }
+    if base_val.tag == TAG_ITER_PAIRS {
+        let table = NykVal::new(TAG_TABLE, base_val.raw);
+        // SAFETY: `raw` is a table of this runtime and `state` is valid.
+        return unsafe { table_for_step(table, state, retc.max(2)) };
+    }
     if base_val.tag == TAG_NATIVE
         && base_val.raw == NATIVE_NEXT as i64
         && ctrl_val.tag == TAG_NIL
@@ -2597,11 +2606,11 @@ pub unsafe extern "C-unwind" fn __nyk_tfor_step(
     {
         // SAFETY: guaranteed by the caller.
         unsafe {
-            *base = state_val;
+            *base = NykVal::new(TAG_ITER_PAIRS, state_val.raw);
             *state = NykVal::NIL;
         }
         // SAFETY: `state_val` is a table of this runtime and `state` is valid.
-        return unsafe { table_for_step(state_val, state, retc) };
+        return unsafe { table_for_step(state_val, state, retc.max(2)) };
     }
     if base_val.tag != TAG_NATIVE && !callable {
         fail("attempt to call a non-function value");
@@ -3295,7 +3304,7 @@ mod builtin_tests {
             __nyk_table_set(t.tag, t.raw, k.tag, k.raw, TAG_INT, 30);
         }
 
-        // Single-variable loop via `pairs(t)` rewrites to table iteration and yields values.
+        // A single-variable loop via `pairs(t)` yields keys.
         let p = call_all("pairs", &[t]);
         assert_eq!(p.len(), 3);
         let (mut base, mut state, mut ctrl) = (p[0], p[1], p[2]);
@@ -3311,7 +3320,17 @@ mod builtin_tests {
             vals.push(v);
             ctrl = v;
         }
-        assert_eq!(vals, [NykVal::int(10), NykVal::int(20), NykVal::int(30)]);
+        assert_eq!(vals.len(), 3);
+        assert_eq!(vals[..2], [NykVal::int(1), NykVal::int(2)]);
+        assert_eq!(to_text(vals[2]), b"a");
+
+        // The table itself in the iterator slot yields values.
+        let (mut base, mut state, mut ctrl) = (t, NykVal::NIL, NykVal::NIL);
+        // SAFETY: pointers are valid local variables.
+        let n = unsafe { __nyk_tfor_step(&mut base, &mut state, &mut ctrl, 1) };
+        assert_eq!(n, 1);
+        // SAFETY: `n >= 1` results live in the return area.
+        assert_eq!(unsafe { *__nyk_ret_buf(0) }, NykVal::int(10));
     }
 
     #[test]

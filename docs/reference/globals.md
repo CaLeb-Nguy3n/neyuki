@@ -74,7 +74,7 @@ Loads a module once and returns its value. Standard libraries load by name (`"ma
 
 ## pairs(t: table): (function, table, nil)
 
-Returns an iterator over every key and value of `t`. Plain `for k, v in t do` iterates the same way.
+Returns an iterator over every key and value of `t`. The key always comes first, so `for k in pairs(t) do` walks the keys. Plain `for k, v in t do` iterates the same way, but with a single variable `for v in t do` walks the values.
 
 ## ipairs(t: table): (function, table, number)
 

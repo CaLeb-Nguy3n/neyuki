@@ -311,7 +311,7 @@ block_style = "braces"   # or "then-end" (the default)
 
 `neyuki fmt --block-style braces <path>` (or `then-end`) overrides the manifest, and the language server's formatting follows the same setting. The conversion covers `if`/`elseif`/`else` (`} else if` and `elseif` read the same), `while`, `for`, `do`, `repeat ... until` and every kind of function body. `match` and `enum` braces, tables and record types keep their form, and comments, blank lines and strings are untouched. A file is left in its own style if a conversion could not be proven to keep the program the same.
 
-`for k, v in t` walks any table: the array part in order, then the other keys. It also accepts an iterator function such as the ones `gmatch`, `fs.lines` and `utf8.codes` return, and `pairs(t)` or `ipairs(t)` as in Lua. `break` leaves a loop and `continue` skips to its next iteration.
+`for k, v in t` walks any table: the array part in order, then the other keys. With a single variable, `for v in t` gives the values, while `for k in pairs(t)` gives the keys and `for i in ipairs(t)` the indexes. It also accepts an iterator function such as the ones `gmatch`, `fs.lines` and `utf8.codes` return, and `pairs(t)` or `ipairs(t)` as in Lua. `break` leaves a loop and `continue` skips to its next iteration.
 
 ## Enums and pattern matching
 

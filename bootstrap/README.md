@@ -68,8 +68,7 @@ lexer and parser tests, and tests for the compiler passes.
 
 ## Writing code here
 
-- `for k in pairs(t)` gives the values. Write `for k, _ in pairs(t)` for the
-  keys.
+- `for k in pairs(t)` gives the keys and `for v in t` the values.
 - The Rust compiler gives a function at most 255 registers, so very large
   functions (long `if`/`elseif` chains over instruction kinds) are split into
   helpers.

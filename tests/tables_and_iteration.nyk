@@ -61,6 +61,40 @@ for v in { 1, 2, 3, extra = 4 } do
 end
 assert(sum == 10, "values of every key")
 
+-- with pairs and ipairs the first variable is the key, also on its own
+local function keys_of(t)
+    local out = {}
+    for k in pairs(t) do
+        out[#out + 1] = tostring(k)
+    end
+    return table.concat(out, " ")
+end
+assert(keys_of({ 7, 8, x = 1, a = 2 }) == "1 2 a x", "for k in pairs")
+assert(keys_of({}) == "", "for k in pairs of an empty table")
+local indexes = 0
+for i in ipairs({ 5, 5, 5 }) do
+    indexes += i
+end
+assert(indexes == 6, "for i in ipairs")
+local shrinking = { 1, 2, a = 1, b = 2, c = 3 }
+local visited = 0
+for k in pairs(shrinking) do
+    shrinking[k] = nil
+    shrinking.c = nil
+    visited += 1
+end
+assert(visited == 4 and next(shrinking) == nil, "keys removed during the loop are skipped")
+local custom = setmetatable({}, {
+    __pairs = function()
+        return function(_, i)
+            local at = (i ?? 0) + 1
+            if at <= 3 then return at, "v" end
+            return nil
+        end
+    end,
+})
+assert(keys_of(custom) == "1 2 3", "__pairs gives the key first too")
+
 -- pairs, ipairs, next and select
 local count = 0
 for k, v in pairs({ a = 1, b = 2, 3 }) do

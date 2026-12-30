@@ -65,8 +65,8 @@ use num_bigint::BigInt;
 
 use crate::fields::{Entry, Fields};
 use crate::{
-    NykVal, TAG_BIGINT, TAG_BUFFER, TAG_FN, TAG_ITER_SNAPSHOT, TAG_STRING, TAG_TABLE, Table,
-    corolib, is_callable, metamethod,
+    NykVal, TAG_BIGINT, TAG_BUFFER, TAG_FN, TAG_ITER_PAIRS, TAG_ITER_SNAPSHOT, TAG_STRING,
+    TAG_TABLE, Table, corolib, is_callable, metamethod,
 };
 
 /// The bytes of an object's kind; [`MARK`] is set on the live ones during a
@@ -788,7 +788,13 @@ impl Marker {
     pub(crate) fn mark(&mut self, val: NykVal) {
         if matches!(
             val.tag,
-            TAG_STRING | TAG_TABLE | TAG_FN | TAG_BUFFER | TAG_ITER_SNAPSHOT | TAG_BIGINT
+            TAG_STRING
+                | TAG_TABLE
+                | TAG_FN
+                | TAG_BUFFER
+                | TAG_ITER_SNAPSHOT
+                | TAG_ITER_PAIRS
+                | TAG_BIGINT
         ) {
             self.mark_addr(val.raw as usize);
         }

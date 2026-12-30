@@ -34,14 +34,13 @@ local function rec_for(depth)
 end
 assert(rec_for(2) == 5, "recursive numeric for")
 
--- 2. 1-variable `for v in pairs(t)` yields values (matching direct table
--- iteration and `tests/llvm_parity.rs`), and `pairs` works on tables with
+-- 2. 1-variable `for k in pairs(t)` yields keys, and `pairs` works on tables with
 -- `__call` without leaking internal iteration state or invoking `__call`.
-local pvals = {}
-for v in pairs({ a = 10, b = 20 }) do
-    pvals[#pvals + 1] = v
+local pkeys = {}
+for k in pairs({ a = 10, b = 20 }) do
+    pkeys[#pkeys + 1] = k
 end
-assert(#pvals == 2 and pvals[1] == 10 and pvals[2] == 20, "1-var pairs yields values")
+assert(#pkeys == 2 and pkeys[1] == "a" and pkeys[2] == "b", "1-var pairs yields keys")
 
 local call_hits = 0
 local callable_tbl = setmetatable({ x = 1, y = 2 }, {
@@ -55,13 +54,13 @@ for _, v in pairs(callable_tbl) do
     csum = csum + v
 end
 assert(csum == 3 and call_hits == 0, "pairs on __call table must not invoke __call")
-local cvals = {}
-for v in pairs(callable_tbl) do
-    cvals[#cvals + 1] = v
+local ckeys = {}
+for k in pairs(callable_tbl) do
+    ckeys[#ckeys + 1] = k
 end
 assert(
-    #cvals == 2 and cvals[1] == 1 and cvals[2] == 2 and call_hits == 0,
-    "1-var pairs on a __call table yields values"
+    #ckeys == 2 and ckeys[1] == "x" and ckeys[2] == "y" and call_hits == 0,
+    "1-var pairs on a __call table yields keys"
 )
 
 -- 3. Fast SetTable must still trigger `__newindex` on nil array holes.
