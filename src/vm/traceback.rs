@@ -101,7 +101,7 @@ impl VM {
                         frame.function.as_deref().unwrap_or("...")
                     ));
                 } else {
-                    let func = frame.function.as_deref().unwrap_or("<main>");
+                    let func = frame.function.as_deref().unwrap_or("<anonymous>");
                     let src = frame.source.as_deref().unwrap_or("?");
                     out.push_str(&format!(
                         "    {:2}: {} at {}:{}\n",

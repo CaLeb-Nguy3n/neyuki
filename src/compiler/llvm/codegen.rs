@@ -7,6 +7,7 @@ use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
 use crate::ast::op::{BinOp, UnOp};
+use crate::compiler::llvm::debug::{self, DebugInfo};
 use crate::compiler::llvm::runtime::RuntimeMode;
 use crate::compiler::llvm::types::{LlvmTypeHint, format_llvm_cstring, sanitize_ident};
 use crate::compiler::mir::{
@@ -92,6 +93,8 @@ pub struct LlvmModuleCollector {
     /// Locals proven to hold a single closure target, by `(module, scope_id, local)`.
     known_locals: HashMap<(usize, usize, LocalId), KnownTarget>,
     next_scope_id: usize,
+    /// The line tables, when the build has them.
+    pub debug: Option<DebugInfo>,
 }
 
 impl LlvmModuleCollector {
@@ -108,6 +111,7 @@ impl LlvmModuleCollector {
             direct_fns: HashMap::new(),
             known_locals: HashMap::new(),
             next_scope_id: 1,
+            debug: None,
         }
     }
 
@@ -522,6 +526,8 @@ pub struct FunctionEmitter<'a> {
     /// Per-loop `i1` stack slot set by `ForPrep` so `ForLoop` uses the initial
     /// value on the first iteration instead of pre-subtracting `step`.
     for_first: HashMap<LocalId, String>,
+    /// The source line of the statement being emitted.
+    line: u32,
 }
 
 impl<'a> FunctionEmitter<'a> {
@@ -547,6 +553,7 @@ impl<'a> FunctionEmitter<'a> {
             next_label: 0,
             for_locals: HashMap::new(),
             for_first: HashMap::new(),
+            line: 0,
         }
     }
 
@@ -1753,6 +1760,12 @@ impl<'a> FunctionEmitter<'a> {
             let _ = writeln!(self.out, "{}:", Self::bb_name(bb.id));
             self.names.clear();
             for stmt in &bb.statements {
+                if stmt.line > 0 && stmt.line != self.line {
+                    self.line = stmt.line;
+                    if self.collector.debug.is_some() {
+                        self.out.push_str(&debug::line_mark(stmt.line));
+                    }
+                }
                 match &stmt.kind {
                     StatementKind::Assign(place, rvalue) => {
                         if place.projections.is_empty() && skip_callee_temps.contains(&place.local)
@@ -2314,8 +2327,25 @@ impl<'a> FunctionEmitter<'a> {
             );
         }
         self.out.insert_str(entry_pos, &self.entry_allocas);
+        let first_line = body
+            .blocks
+            .iter()
+            .flat_map(|bb| &bb.statements)
+            .map(|stmt| stmt.line)
+            .find(|line| *line > 0)
+            .unwrap_or(0);
+        let debug_name = if self.scope_id == 0 {
+            Some("main")
+        } else {
+            body.name.as_deref()
+        };
+        if let Some(info) = &mut self.collector.debug {
+            let function = info.function(self.module, debug_name, first_line);
+            self.out = info.annotate(&self.out, function, first_line);
+        }
 
         if is_direct {
+            let entry_at = self.out.len();
             // Generic closure entrypoint used by indirect calls, `pcall`, and
             // runtime callbacks.
             let _ = writeln!(
@@ -2340,6 +2370,11 @@ impl<'a> FunctionEmitter<'a> {
                  ret i32 1\n}}",
                 llvm_name, call_args
             );
+            if let Some(info) = &mut self.collector.debug {
+                let entry = info.entry(self.module, debug_name, first_line);
+                let text = self.out.split_off(entry_at);
+                self.out.push_str(&info.annotate(&text, entry, first_line));
+            }
         }
 
         let mut combined = child_defs;

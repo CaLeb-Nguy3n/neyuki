@@ -1,6 +1,7 @@
 //! Textual LLVM IR backend lowering from [`MirProgram`].
 
 pub mod codegen;
+pub mod debug;
 pub mod emit;
 pub mod native;
 pub mod project;
@@ -113,6 +114,7 @@ print(y, v, bump(), va(1))";
         let options = LlvmOptions {
             runtime: RuntimeMode::Extern,
             target: None,
+            debug: false,
         };
         let ll = emit_with(USES_THE_RUNTIME, &options);
         let declared: Vec<String> = runtime_declares(&ll)
@@ -209,6 +211,7 @@ print(y, v, bump(), va(1))";
             &LlvmOptions {
                 runtime: RuntimeMode::Extern,
                 target: None,
+                debug: false,
             },
         );
         for (name, ret, params) in runtime_declares(&extern_ll) {
@@ -244,6 +247,7 @@ print(y, v, bump(), va(1))";
                 &LlvmOptions {
                     runtime: mode,
                     target: None,
+                    debug: false,
                 },
             );
             for (name, _, _) in runtime_declares(&emit_with(
@@ -251,6 +255,7 @@ print(y, v, bump(), va(1))";
                 &LlvmOptions {
                     runtime: RuntimeMode::Extern,
                     target: None,
+                    debug: false,
                 },
             )) {
                 let call = format!("@__nyk_{}(", name);
@@ -281,6 +286,7 @@ print(y, v, bump(), va(1))";
                     triple: "x86_64-pc-windows-msvc".to_string(),
                     datalayout: Some("e-m:w-i64:64-n8:16:32:64-S128".to_string()),
                 }),
+                debug: false,
             },
         );
         let header: Vec<&str> = ll.lines().take(3).collect();
@@ -466,6 +472,7 @@ print(f({}))";
             &LlvmOptions {
                 runtime: RuntimeMode::Extern,
                 target: None,
+                debug: false,
             },
         )
         .expect("compiles");

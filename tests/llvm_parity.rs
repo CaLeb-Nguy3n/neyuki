@@ -3303,6 +3303,74 @@ print(loop.anything)
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn uncaught_errors_show_where_they_happened() {
+    if clang().is_none() {
+        return;
+    }
+    let dir = scratch_dir("error_location");
+    std::fs::create_dir_all(dir.join("util")).expect("create the module directory");
+    std::fs::write(
+        dir.join("util/sum.nyk"),
+        "local M = {}\nfunction M.sum(list)\n    local total = 0\n    for _, v in ipairs(list) do\n        total = total + v\n    end\n    return total\nend\nreturn M\n",
+    )
+    .expect("write the module");
+    let script = dir.join("main.nyk");
+    std::fs::write(
+        &script,
+        "local util = require(\"util/sum\")\nlocal function run(list)\n    local n = util.sum(list)\n    return n + 1\nend\nprint(run({ 1, 2 }))\nprint(pcall(run, { {} }))\nprint(run({ 1, {} }))\n",
+    )
+    .expect("write the script");
+    let trace_of = |stderr: &str| -> Vec<String> {
+        stderr
+            .lines()
+            .skip_while(|line| !line.contains("= stack backtrace:"))
+            .map(str::to_string)
+            .collect()
+    };
+    let vm = neyuki()
+        .current_dir(&dir)
+        .arg("main.nyk")
+        .output()
+        .expect("run on the VM");
+    let vm_trace = trace_of(&String::from_utf8_lossy(&vm.stderr));
+    assert_eq!(vm_trace.len(), 4, "{vm_trace:?}");
+    for level in ["-O0", "-O1"] {
+        let exe = dir.join(format!("app{level}"));
+        let build = Command::new(env!("CARGO_BIN_EXE_neyuki"))
+            .env("NEYUKI_RT_LIB", nyk_rt())
+            .args(["build", "--native", "--summary", "none", level])
+            .arg(&script)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("build");
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let binary = std::fs::read(&exe).expect("read the executable");
+        let place = dir.to_string_lossy().into_owned();
+        assert!(
+            !binary.windows(place.len()).any(|w| w == place.as_bytes()),
+            "the executable reveals where it was built"
+        );
+        let out = Command::new(&exe).output().expect("run");
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let (message, trace) = stderr.split_once('\n').expect("a message and a trace");
+        assert!(message.starts_with("runtime error: "), "{stderr}");
+        assert_eq!(
+            trace,
+            "  --> util/sum.nyk:5\n  = stack backtrace:\n     0: <anonymous> at util/sum.nyk:5\n     1: run at main.nyk:3\n     2: main at main.nyk:8\n",
+            "{level}"
+        );
+        assert_eq!(trace_of(&stderr), vm_trace, "{level}");
+    }
+}
+
 #[test]
 fn protected_calls_yield_like_on_the_vm() {
     check_extern_case(

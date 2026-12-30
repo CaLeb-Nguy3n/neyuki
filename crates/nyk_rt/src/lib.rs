@@ -115,6 +115,7 @@ mod structs;
 mod tablelib;
 mod tasklib;
 mod tomllib;
+mod trace;
 mod utf8lib;
 mod yamllib;
 
@@ -338,7 +339,11 @@ fn raise(msg: Vec<u8>) -> ! {
     }
     // Flushed so the output comes before the error, as it would on the VM.
     flush_all();
-    eprintln!("runtime error: {}", String::from_utf8_lossy(&msg));
+    eprint!(
+        "runtime error: {}\n{}",
+        String::from_utf8_lossy(&msg),
+        trace::describe()
+    );
     std::process::exit(1)
 }
 

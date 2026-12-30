@@ -67,6 +67,9 @@ pub struct ProjectModule {
     /// Its file, or for a bundled standard library module its name
     /// (`@neyuki/io`).
     pub path: PathBuf,
+    /// Its file as error messages show it: relative to the entry script's
+    /// directory, so that the executable does not reveal where it was built.
+    pub shown: String,
     /// Whether it is a bundled standard library module.
     pub bundled: bool,
     pub program: MirProgram,
@@ -507,6 +510,16 @@ fn relative_path(file: &Path, root: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// How error messages name the module `file` of a project in `base_dir`: its
+/// path in the project, else in the working directory, else its name.
+fn shown_path(file: &Path, base_dir: &Path) -> String {
+    module_roots(base_dir)
+        .iter()
+        .find_map(|(root, _)| relative_path(file, root))
+        .or_else(|| Some(file.file_name()?.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| file.display().to_string())
+}
+
 /// The roots a module path is relative to, in the order the VM searches
 /// them: the entry script's directory, then the working directory.
 fn module_roots(base_dir: &Path) -> [(PathBuf, ModuleRoot); 2] {
@@ -613,6 +626,7 @@ pub fn load(
         _ => PathBuf::from("."),
     };
     let mut modules = vec![ProjectModule {
+        shown: shown_path(entry, &base_dir),
         path: entry.to_path_buf(),
         bundled: false,
         program: compile_file(entry, opt_level)?,
@@ -669,6 +683,7 @@ pub fn load(
                         match compile_file(&file, opt_level) {
                             Ok(program) => {
                                 modules.push(ProjectModule {
+                                    shown: shown_path(&file, &base_dir),
                                     path: file,
                                     bundled: false,
                                     program,
@@ -757,6 +772,10 @@ pub fn load(
                     Ok(program) => {
                         modules.push(ProjectModule {
                             bundled: bundled_source.is_some(),
+                            shown: match bundled_source {
+                                Some(_) => file.to_string_lossy().into_owned(),
+                                None => shown_path(&file, &base_dir),
+                            },
                             path: file,
                             program,
                             names: Vec::new(),

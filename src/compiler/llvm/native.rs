@@ -8,6 +8,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::compiler::OptLevel;
+use crate::compiler::llvm::debug;
 use crate::compiler::llvm::runtime::ABI_SYMBOL;
 use crate::compiler::llvm::summary::{Node, Progress, Status, SummaryMode, format_size, render};
 use crate::compiler::llvm::{
@@ -165,12 +166,14 @@ fn emit(args: &Args) -> Result<(String, TargetSpec), String> {
     let llvm_options = LlvmOptions {
         runtime: args.runtime,
         target: Some(target.clone()),
+        debug: false,
     };
     let units: Vec<ModuleUnit> = project
         .modules
         .iter()
         .map(|module| ModuleUnit {
             program: &module.program,
+            file: &module.shown,
             names: &module.names,
             paths: &module.paths,
         })
@@ -624,6 +627,7 @@ fn run_native_build(
             .iter()
             .map(|module| ModuleUnit {
                 program: &module.program,
+                file: &module.shown,
                 names: &module.names,
                 paths: &module.paths,
             })
@@ -632,6 +636,7 @@ fn run_native_build(
         let options = LlvmOptions {
             runtime: RuntimeMode::Extern,
             target: Some(target.clone()),
+            debug: debug::is_supported(&target.triple),
         };
         let natives = native_units(&project);
         let ll = emit_llvm_program(&units, &assets, &natives, args.opt_level, &options);

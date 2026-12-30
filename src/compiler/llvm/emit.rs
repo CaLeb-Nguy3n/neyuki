@@ -5,6 +5,7 @@ use crate::compiler::llvm::codegen::{
     FunctionEmitter, LlvmModuleCollector, emit_bigint_caches, emit_field_sites,
     emit_string_constants, emit_user_globals, main_symbol,
 };
+use crate::compiler::llvm::debug::DebugInfo;
 use crate::compiler::llvm::runtime::{ABI_SYMBOL, RuntimeMode, emit_runtime_prelude};
 use crate::compiler::llvm::target::TargetSpec;
 use crate::compiler::mir::MirProgram;
@@ -15,6 +16,9 @@ pub struct LlvmOptions {
     pub runtime: RuntimeMode,
     /// The `target triple` / `target datalayout` header; none when `None`.
     pub target: Option<TargetSpec>,
+    /// Whether to emit line tables, for the location and stack trace of an
+    /// error (see `debug.rs`).
+    pub debug: bool,
 }
 
 /// Emits standalone textual LLVM IR (`.ll`) for a compiled [`MirProgram`],
@@ -31,6 +35,7 @@ pub fn emit_llvm_ir_with(
 ) -> String {
     let entry = ModuleUnit {
         program,
+        file: "",
         names: &[],
         paths: &[],
     };
@@ -40,6 +45,8 @@ pub fn emit_llvm_ir_with(
 /// One module of a program that is emitted as a single LLVM module.
 pub struct ModuleUnit<'a> {
     pub program: &'a MirProgram,
+    /// Its file as error messages show it.
+    pub file: &'a str,
     /// The strings `require` names this module by. The entry script has
     /// none: nothing requires it.
     pub names: &'a [String],
@@ -125,6 +132,10 @@ pub fn emit_llvm_program(
     options: &LlvmOptions,
 ) -> String {
     let mut collector = LlvmModuleCollector::new();
+    if options.debug {
+        let files: Vec<&str> = units.iter().map(|unit| unit.file).collect();
+        collector.debug = Some(DebugInfo::new(&files));
+    }
     for (module, unit) in units.iter().enumerate() {
         collector.collect_program(unit.program, module);
     }
@@ -236,6 +247,9 @@ pub fn emit_llvm_program(
         "\ndefine i32 @main() {{\nentry:\n  %stack_base = alloca i64\n  call void @{}()\n  call void @__nyk_gc_init(ptr %stack_base)\n{}  %res = call i32 @nyk_main(ptr @nyk_main.closure, ptr null, i32 0) noinline\n  call void @__nyk_finish()\n  ret i32 0\n}}\n",
         ABI_SYMBOL, registrations
     ));
+    if let Some(debug) = &collector.debug {
+        out.push_str(&debug.finish());
+    }
     out
 }
 
