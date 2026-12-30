@@ -1,0 +1,61 @@
+name: macOS
+
+# Nightly and by hand, never on a push or pull request: GitHub often has no
+# macOS runner free, and jobs that wait for one would hold up every merge.
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build & test (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --verbose
+      - name: Run tests
+        run: cargo test --verbose
+      - name: Run tests (nyk_rt)
+        run: cargo test --manifest-path crates/nyk_rt/Cargo.toml --verbose
+
+  # See the job of the same name in rust.yml. The disassembly check does not run
+  # here, so the interpreter check and the long loops show the tail calls work.
+  release-threaded:
+    name: Release threaded interpreter (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Clippy (threaded)
+        run: cargo clippy --release -- -D warnings
+      - name: Build
+        run: cargo build --release
+      - name: Check interpreter
+        run: |
+          ./target/release/neyuki version --verbose
+          ./target/release/neyuki version --verbose | grep -qx "interpreter: threaded"
+      - name: Run tests
+        run: cargo test --release
+      - name: Long loops
+        run: ./target/release/neyuki .github/scripts/long_loops.nyk
