@@ -4569,6 +4569,16 @@ fn struct_construction_matches_the_vm() {
 }
 
 #[test]
+fn results_match_the_vm() {
+    check_extern_case("result", include_str!("result.nyk"), Expect::SameAsVm);
+    check_extern_case(
+        "result_errors",
+        "local function f(r) return r? end\nprint(f(Result.Ok(1)), pcall(f, 1), pcall(f, Result))\nf(\"text\")\n",
+        Expect::Error("'?' expects a Result, got string"),
+    );
+}
+
+#[test]
 fn value_blocks_and_struct_literals_match_the_vm() {
     check_extern_case(
         "value_blocks",

@@ -22,6 +22,7 @@ use crate::sema::types::NeyukiType;
 /// Built-in globals recognized by semantic analysis without per-compile heap
 /// allocations. Must stay strictly sorted for `binary_search`.
 const BUILTIN_GLOBALS: &[&str] = &[
+    "Result",
     "_G",
     "_VERSION",
     "assert",
@@ -76,6 +77,14 @@ pub struct SemanticAnalyzer<'a> {
     pub known_globals: HashSet<String>,
     pub undeclared: HashSet<String>,
     pub(super) current_return_type: Option<NeyukiType>,
+    /// The declared return type of the function a `?` returns from. Unlike
+    /// `current_return_type` it also holds inside `if` and `match`
+    /// expressions, which the parser writes as functions called on the spot.
+    pub(super) try_return_type: Option<NeyukiType>,
+    /// Set while the callee of a call is a function called on the spot.
+    called_on_the_spot: bool,
+    /// The declaration the built-in `Result` stands for.
+    pub(super) result_enum: std::rc::Rc<crate::ast::matching::EnumDecl>,
     pub(super) current_line: u32,
     pub(super) spans: Option<&'a SpanPool>,
     pub(super) attributes: Option<&'a AttributePool>,
@@ -98,6 +107,9 @@ impl<'a> SemanticAnalyzer<'a> {
             known_globals: HashSet::new(),
             undeclared: HashSet::new(),
             current_return_type: None,
+            try_return_type: None,
+            called_on_the_spot: false,
+            result_enum: crate::sema::enums::result_enum(),
             current_line: 1,
             spans: None,
             attributes: None,
@@ -430,6 +442,7 @@ impl<'a> SemanticAnalyzer<'a> {
                 // Analyze function body with its own scope
                 self.scope_mgr.enter_scope(ScopeKind::Function);
                 let prev_ret = self.current_return_type.clone();
+                let prev_try = std::mem::replace(&mut self.try_return_type, ret_ty.clone());
                 self.current_return_type = ret_ty;
 
                 for (index, param) in params.iter().enumerate() {
@@ -441,6 +454,7 @@ impl<'a> SemanticAnalyzer<'a> {
 
                 self.check_unused_symbols();
                 self.current_return_type = prev_ret;
+                self.try_return_type = prev_try;
             }
             Stmt::If { data, .. } => {
                 if let Some(decl) = self.matches.and_then(|m| m.get_match(stmt.node_id())) {
@@ -699,6 +713,7 @@ impl<'a> SemanticAnalyzer<'a> {
                     self.current_return_type = prev_ret;
                     return;
                 }
+                self.called_on_the_spot = matches!(callee.as_ref(), Expr::Function { .. });
                 self.analyze_expr(callee);
                 for a in args {
                     self.analyze_expr(a);
@@ -727,6 +742,10 @@ impl<'a> SemanticAnalyzer<'a> {
             Expr::Unary { expr, .. } | Expr::Paren { expr, .. } => {
                 self.analyze_expr(expr);
             }
+            Expr::Try { expr: inner, .. } => {
+                self.analyze_expr(inner);
+                self.check_try(expr, inner);
+            }
             Expr::Binary { left, right, .. } => {
                 self.analyze_expr(left);
                 self.analyze_expr(right);
@@ -743,6 +762,10 @@ impl<'a> SemanticAnalyzer<'a> {
                 // A function expression keeps no return annotation, so its
                 // returns are not checked against the enclosing function's.
                 let prev_ret = self.current_return_type.take();
+                let prev_try = self.try_return_type.clone();
+                if !std::mem::take(&mut self.called_on_the_spot) {
+                    self.try_return_type = None;
+                }
                 self.scope_mgr.enter_scope(ScopeKind::Function);
                 for param in params {
                     self.define_param(param, None);
@@ -750,6 +773,7 @@ impl<'a> SemanticAnalyzer<'a> {
                 self.analyze_block(body);
                 self.check_unused_symbols();
                 self.current_return_type = prev_ret;
+                self.try_return_type = prev_try;
             }
             Expr::Interp { parts, .. } => {
                 for part in parts {

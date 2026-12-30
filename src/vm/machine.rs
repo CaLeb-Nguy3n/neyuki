@@ -377,8 +377,9 @@ impl BuiltinTemplate {
             "base_globals template must not hold shared mutable values"
         );
 
-        let raw_libs: [(&'static str, Value); 11] = [
+        let raw_libs: [(&'static str, Value); 12] = [
             ("bit", create_bit_lib()),
+            ("Result", crate::vm::builtins::result::result_table()),
             ("buffer", create_buffer_lib()),
             ("coroutine", create_coroutine_lib()),
             ("debug", create_debug_lib()),
@@ -398,7 +399,7 @@ impl BuiltinTemplate {
                 libs.push((name, StrRef::from(name), tbl, needs_deep));
             }
         }
-        // Pre-reserve so cloning `base_globals` already has room for the 13
+        // Pre-reserve so cloning `base_globals` already has room for the 14
         // library and `_G` entries without rehashing in `VM::new()`.
         scratch.globals.reserve(libs.len() + 2);
 
@@ -512,6 +513,10 @@ impl VM {
                     modules.insert("bit32".to_string(), lib.clone());
                 }
                 globals.insert(key.clone(), lib.clone());
+                if *name == "Result" {
+                    // An enum and no library: `require("Result")` is a file.
+                    continue;
+                }
                 // `require("@neyuki/math")` hands back this same table even if
                 // the script later reassigns the global.
                 modules.insert((*name).to_string(), lib);

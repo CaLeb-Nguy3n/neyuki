@@ -154,6 +154,8 @@ pub enum ThirExprKind {
     Vararg,
     /// A call or `...` cut down to its first value.
     Paren(Box<ThirExpr>),
+    /// `expr?` (see [`crate::ast::Expr::Try`]).
+    Try(Box<ThirExpr>),
     Member {
         object: Box<ThirExpr>,
         field: String,

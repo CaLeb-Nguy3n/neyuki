@@ -6,6 +6,7 @@ pub mod gc;
 pub mod global;
 pub mod iter;
 pub mod meta;
+pub mod result;
 
 pub use gc::builtin_collectgarbage;
 pub use global::{
@@ -44,6 +45,10 @@ pub fn register_all(vm: &mut VM) {
     vm.register_native(crate::native_def!("ipairs", iter::builtin_ipairs));
     vm.register_native(crate::native_def!("select", iter::builtin_select));
     vm.register_native(crate::native_def!("warn", iter::builtin_warn));
+    vm.register_native(crate::native_def!(
+        "__try_result",
+        result::builtin_try_result
+    ));
     vm.set_global("_G", iter::globals_table());
     vm.set_global(
         "_VERSION",

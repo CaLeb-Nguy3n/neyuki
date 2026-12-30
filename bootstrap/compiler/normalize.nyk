@@ -41,7 +41,7 @@ depth_expr = function(expr): int
         for _, p in ipairs(expr.parts) do
             if p.__variant == "Expr" then inner = math.max(inner, depth_expr(p.expr)) end
         end
-    elseif v == "Member" or v == "Unary" or v == "Paren" then
+    elseif v == "Member" or v == "Unary" or v == "Paren" or v == "Try" then
         inner = depth_expr(v == "Member" and expr.object or expr.expr)
     elseif v == "Index" then
         inner = math.max(depth_expr(expr.object), depth_expr(expr.index))
@@ -175,6 +175,8 @@ norm_expr = function(expr)
         return Expr.Unary(expr.op, norm_expr(expr.expr), expr.id)
     elseif v == "Paren" then
         return Expr.Paren(norm_expr(expr.expr), expr.id)
+    elseif v == "Try" then
+        return Expr.Try(norm_expr(expr.expr), expr.id)
     elseif v == "Binary" then
         return Expr.Binary(norm_expr(expr.left), expr.op, norm_expr(expr.right), expr.id)
     end

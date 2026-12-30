@@ -19,7 +19,8 @@ use crate::args::{set_field, table_of};
 use crate::{Func, NATIVES, NativeEntry, NykVal, Table};
 use crate::{
     bitlib, bufferlib, corolib, cryptolib, csvlib, ffilib, fslib, httplib, iolib, jsonlib, mathlib,
-    netlib, oslib, single_instance, strlib, tablelib, tasklib, tomllib, utf8lib, yamllib,
+    netlib, oslib, resultlib, single_instance, strlib, tablelib, tasklib, tomllib, utf8lib,
+    yamllib,
 };
 
 /// A library function: `"<lib>.<name>"` goes into that library's table.
@@ -60,6 +61,10 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     lib!("bit.replace", bitlib::replace),
     lib!("bit.tohex", bitlib::tohex),
     lib!("bit.tobit", bitlib::tobit),
+    // the built-in enum Result, and `?`
+    lib!("Result.Ok", resultlib::ok),
+    lib!("Result.Err", resultlib::err),
+    intrinsic!("__try_result", resultlib::try_result),
     // coroutine
     lib!("coroutine.create", corolib::create),
     lib!("coroutine.resume", corolib::resume_native),
@@ -462,8 +467,19 @@ pub(crate) fn library(name: &[u8]) -> Option<NykVal> {
     // `bit32` is another name for `bit`, the same table, as in the VM.
     let name = if name == b"bit32" { b"bit" } else { name };
     let name = *LIBRARIES.iter().find(|lib| lib.as_bytes() == name)?;
+    Some(namespace(name))
+}
+
+/// The global enum `Result`. It is no library: `require("Result")` is a file.
+pub(crate) fn result_enum(name: &[u8]) -> Option<NykVal> {
+    (name == b"Result").then(|| namespace("Result"))
+}
+
+/// The table of the functions in [`LIB_NATIVES`] called `<name>.<field>`, the
+/// same one every time.
+fn namespace(name: &'static str) -> NykVal {
     if let Some(table) = TABLES.with_borrow(|tables| tables.get(name).copied()) {
-        return Some(table);
+        return table;
     }
     let mut table = Table::default();
     for (i, entry) in LIB_NATIVES.iter().enumerate() {
@@ -496,5 +512,5 @@ pub(crate) fn library(name: &[u8]) -> Option<NykVal> {
     table.frozen = true;
     let value = table_of(table);
     TABLES.with_borrow_mut(|tables| tables.insert(name, value));
-    Some(value)
+    value
 }

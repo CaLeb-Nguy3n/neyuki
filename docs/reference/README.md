@@ -8,7 +8,7 @@ These are globals; no `require` is needed.
 
 | Page | What it covers |
 | --- | --- |
-| [Globals](globals.md) | `print`, `type`, `tostring`, `try`, `require`, `pairs`, metatables and the rest of the base functions |
+| [Globals](globals.md) | `print`, `type`, `tostring`, `try`, `Result`, `require`, `pairs`, metatables and the rest of the base functions |
 | [math](math.md) | Rounding, trigonometry, `clamp`, `lerp`, random numbers and noise |
 | [string](string.md) | Searching, slicing, splitting, trimming, patterns and `format` |
 | [table](table.md) | Inserting, removing, sorting, joining, copying and freezing |

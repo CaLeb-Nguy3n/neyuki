@@ -122,6 +122,20 @@ pub struct Parser {
     /// `f { ... }` calls `f` with a table everywhere else. Brackets,
     /// parentheses, table constructors and function bodies clear it.
     pub(crate) no_table_call: bool,
+    /// What a `?` at the cursor would return from.
+    pub(crate) try_scope: TryScope,
+}
+
+/// Where the parser is, for a postfix `?`, which returns from a function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TryScope {
+    /// Outside every function: there is nothing to return from.
+    TopLevel,
+    Function,
+    /// The default of a struct field, which runs when the struct is built.
+    StructDefault,
+    /// A `defer` block, which can only be left through its end.
+    DeferBlock,
 }
 
 /// Words reserved for features to come. The tokenizer reads them as names,
@@ -234,6 +248,7 @@ impl Parser {
             pending: Vec::new(),
             prologue: Vec::new(),
             no_table_call: false,
+            try_scope: TryScope::TopLevel,
         }
     }
 
@@ -265,6 +280,7 @@ impl Parser {
                 pending: Vec::new(),
                 prologue: Vec::new(),
                 no_table_call: false,
+                try_scope: TryScope::TopLevel,
             },
             comments,
         )
@@ -1674,6 +1690,98 @@ end";
     fn optional_chain_rejects_call_and_bare_question() {
         assert!(parse_error("local v = a?.(1)").contains("'?.'"));
         parse_error("local v = a?[1]");
+        let err = parse_error("local function f(a) return a?[1] end");
+        assert!(err.contains("'?.['"), "{err}");
+    }
+
+    /// The expression `f` returns in `local function f(...) return <src> end`.
+    fn returned(src: &str) -> String {
+        let source = format!("local function f(...) return {src} end");
+        let (stmts, _) = Parser::new(&source).parse_program().expect("parses");
+        let Stmt::Function { body, .. } = &stmts[0] else {
+            panic!("expected a function");
+        };
+        let Stmt::Return { values, .. } = &body[0] else {
+            panic!("expected a return");
+        };
+        to_sexpr(&values[0])
+    }
+
+    #[test]
+    fn question_mark_binds_like_a_call() {
+        for (short, long) in [
+            ("a?", "(a?)"),
+            ("-a?", "-(a?)"),
+            ("a? + b?", "(a?) + (b?)"),
+            ("a ^ b?", "a ^ (b?)"),
+            ("a.b[c]:d(e)?", "((a.b[c]):d(e)?)"),
+            ("a? ?? b", "(a?) ?? b"),
+            ("a??b", "a ?? b"),
+            ("a?..b", "(a?) .. b"),
+        ] {
+            assert_eq!(returned(short), returned(long), "{short}");
+        }
+        assert_eq!(returned("a?"), "(try a)");
+        // Older uses of `?` do not become one.
+        for src in ["a?.b", "a?.[1]", "a?:b(1)", "a ?? b", "a?.b?.c"] {
+            assert!(!returned(src).contains("(try "), "{src}");
+        }
+        Parser::new("local function f(a: number?, b: {string}?): number? a ??= 1 return a end")
+            .parse_program()
+            .expect("optional types still parse");
+    }
+
+    #[test]
+    fn question_mark_ends_its_chain() {
+        for after in ["[1]", "(1)", " ?", " .b", " ?.b"] {
+            let err = parse_error(&format!("local function f(a) return a?{after} end"));
+            assert!(err.contains("(value?)") || after == " .b", "{after}: {err}");
+        }
+        assert_eq!(returned("(a?).b"), "(a?).b");
+        parse_error("local function f(a) a? = 1 end");
+        parse_error("local function f(a) a? += 1 end");
+    }
+
+    #[test]
+    fn question_mark_needs_a_function_to_return_from() {
+        for source in [
+            "local x = f()?",
+            "f()?",
+            "local x = if a then f()? else 1",
+            "print(`{f()?}`)",
+            "local function f() end\nlocal x = f()?",
+        ] {
+            let err = parse_error(source);
+            assert!(err.contains("inside one"), "{source}: {err}");
+        }
+        let err = parse_error("local function f() struct S { a = g()? } end");
+        assert!(err.contains("struct field"), "{err}");
+        let err = parse_error("local function f() defer do g()? end end");
+        assert!(err.contains("cannot leave a 'defer' block"), "{err}");
+        let err = parse_error("local function f(a) defer a?.close(g()?) end");
+        assert!(err.contains("deferred optional chain"), "{err}");
+        for source in [
+            "local function f(a) defer a.close(g()?) defer (g()?)?.close() end",
+            "local function f() defer { print(function() return g()? end) } end",
+            "local g = function() f()? end",
+            "function T:m() return `{f()?}` end",
+            "local function f({ a = g()? }) end",
+            "local function f() struct S { a = function() return g()? end } end",
+        ] {
+            if let Err(err) = Parser::new(source).parse_program() {
+                panic!("{source}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn question_mark_before_the_colon_of_a_case() {
+        let source = "local function f(n, r) match n { case 1 if r?: g(n) default: h() } end";
+        let (stmts, _) = Parser::new(source).parse_program().expect("parses");
+        let Stmt::Function { body, .. } = &stmts[0] else {
+            panic!("expected a function");
+        };
+        assert!(crate::ast::visitor::returns_through_try(body));
     }
 
     #[test]

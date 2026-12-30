@@ -8,16 +8,108 @@
 use std::rc::Rc;
 
 use crate::ast::expr::Expr;
-use crate::ast::matching::EnumDecl;
+use crate::ast::matching::{EnumDecl, EnumVariant};
 use crate::ast::stmt::Stmt;
 use crate::ast::ty::TypeExpr;
+use crate::diagnostics::diagnostic::Diagnostic;
 use crate::diagnostics::error_code::ErrorCode;
 use crate::sema::analyzer::SemanticAnalyzer;
 use crate::sema::modules::Qualified;
 use crate::sema::scope::TypeAlias;
 use crate::sema::types::NeyukiType;
 
+/// The name of the built-in enum that `?` unwraps.
+pub(super) const RESULT: &str = "Result";
+
+/// What the global `Result` would be declared as: `enum Result { Ok(value),
+/// Err(error) }`.
+pub(super) fn result_enum() -> Rc<EnumDecl> {
+    let variant = |name: &str, field: &str| EnumVariant {
+        name: name.to_string(),
+        fields: vec![field.to_string()],
+    };
+    Rc::new(EnumDecl {
+        name: RESULT.to_string(),
+        exported: false,
+        variants: vec![variant("Ok", "value"), variant("Err", "error")],
+    })
+}
+
 impl<'a> SemanticAnalyzer<'a> {
+    /// Whether `name` is the built-in `Result`, which any variable or type of
+    /// that name hides.
+    fn is_builtin_result(&self, name: &str) -> bool {
+        name == RESULT
+            && self.scope_mgr.lookup(name).is_none()
+            && self.scope_mgr.lookup_type(name).is_none()
+    }
+
+    /// The enum declaration `name` refers to here (local, built-in or
+    /// `mod.Enum`).
+    pub(super) fn enum_named(&self, name: &str) -> Option<Rc<EnumDecl>> {
+        if self.is_builtin_result(name) {
+            return Some(self.result_enum.clone());
+        }
+        if let Some(decl) = self
+            .scope_mgr
+            .lookup(name)
+            .and_then(|s| s.enum_decl.clone())
+        {
+            return Some(decl);
+        }
+        name.contains('.')
+            .then(|| self.resolve_module_enum(name).map(|(_, decl)| decl))
+            .flatten()
+    }
+
+    /// Whether a function declared to return `ty` may return a `Result`.
+    fn may_be_result(&self, ty: &NeyukiType) -> bool {
+        match ty {
+            NeyukiType::Nil
+            | NeyukiType::Never
+            | NeyukiType::Boolean
+            | NeyukiType::Int
+            | NeyukiType::Float
+            | NeyukiType::Number
+            | NeyukiType::String
+            | NeyukiType::Function { .. }
+            | NeyukiType::Buffer
+            | NeyukiType::Thread
+            | NeyukiType::Array(_) => false,
+            NeyukiType::Optional(inner) => self.may_be_result(inner),
+            NeyukiType::Union(variants) => variants.iter().any(|v| self.may_be_result(v)),
+            NeyukiType::Custom(name) => name == RESULT || !self.is_nominal(name),
+            _ => true,
+        }
+    }
+
+    /// Checks `inner?`: what it unwraps may be a `Result`, and so may what
+    /// the function around it returns.
+    pub(super) fn check_try(&mut self, expr: &Expr, inner: &Expr) {
+        let got = self.infer_expr_type(inner);
+        if !self.may_be_result(&got) {
+            let span = self.find_expr_span(inner);
+            let found = got.display_name();
+            let diag = Diagnostic::error(format!("'?' expects a 'Result', but this is '{found}'"))
+                .with_code(ErrorCode::E0003)
+                .with_label(span, format!("expected 'Result', found '{found}'"));
+            self.diagnostics.push(diag);
+        }
+        if let Some(want) = self.try_return_type.clone()
+            && !self.may_be_result(&want)
+        {
+            let span = self.find_expr_span(expr);
+            let want = want.display_name();
+            let diag = Diagnostic::error(format!(
+                "'?' may return a 'Result', but the function is declared to return '{want}'"
+            ))
+            .with_code(ErrorCode::E0003)
+            .with_label(span, "returns the 'Result.Err' from the function")
+            .with_help("declare the function to return 'Result'");
+            self.diagnostics.push(diag);
+        }
+    }
+
     /// Declares the enum types of one block before any statement of it is
     /// checked, so an annotation may name an enum declared further down.
     pub(super) fn declare_enums(&mut self, statements: &[Stmt]) {
@@ -48,13 +140,11 @@ impl<'a> SemanticAnalyzer<'a> {
                 enumeration: Some(decl.clone()),
             };
             if let Err(orig_span) = self.scope_mgr.define_type(name, alias) {
-                let diag = crate::diagnostics::diagnostic::Diagnostic::error(format!(
-                    "duplicate type '{}' in the same scope",
-                    name
-                ))
-                .with_code(ErrorCode::E0005)
-                .with_label(span, "redefined here")
-                .with_secondary_label(orig_span, "previous definition was here");
+                let diag =
+                    Diagnostic::error(format!("duplicate type '{}' in the same scope", name))
+                        .with_code(ErrorCode::E0005)
+                        .with_label(span, "redefined here")
+                        .with_secondary_label(orig_span, "previous definition was here");
                 self.diagnostics.push(diag);
             }
         }
@@ -63,6 +153,9 @@ impl<'a> SemanticAnalyzer<'a> {
     /// The enum that the variable `name` is the declaration of, when it has a
     /// type.
     fn enum_with_type(&self, name: &str) -> Option<Rc<EnumDecl>> {
+        if self.is_builtin_result(name) {
+            return Some(self.result_enum.clone());
+        }
         let decl = self.scope_mgr.lookup(name)?.enum_decl.clone()?;
         self.scope_mgr.lookup_type(name)?.enumeration.as_ref()?;
         Some(decl)
@@ -114,9 +207,11 @@ impl<'a> SemanticAnalyzer<'a> {
                 Some(Qualified::Nominal(canonical)) if canonical == name
             );
         }
-        self.scope_mgr
-            .lookup_type(name)
-            .is_some_and(|alias| alias.structure.is_some() || alias.enumeration.is_some())
+        self.is_builtin_result(name)
+            || self
+                .scope_mgr
+                .lookup_type(name)
+                .is_some_and(|alias| alias.structure.is_some() || alias.enumeration.is_some())
     }
 
     /// Whether a value of type `got` is certainly not a `want`, because
@@ -194,6 +289,75 @@ mod tests {
             .filter(|d| d.severity == Severity::Error)
             .map(|d| d.message)
             .collect()
+    }
+
+    #[test]
+    fn result_is_a_built_in_enum() {
+        assert_eq!(
+            errors_of("--!strict\nlocal r: Result = Result.Ok(1)\nreturn r"),
+            Vec::<String>::new()
+        );
+        assert_eq!(errors_of("local r: Result = 5\nreturn r").len(), 1);
+        let errs = errors_of(
+            "local function f(r: Result)\nmatch r {\ncase Result.Ok(v): print(v)\n}\nend\nreturn f",
+        );
+        assert_eq!(
+            errs,
+            ["non-exhaustive match: 'Result.Err(error)' not covered"]
+        );
+        // Without the name it may be an enum of another module.
+        let bare = "local function f(r)\nmatch r {\ncase Ok(v): print(v)\n}\nend\nreturn f";
+        assert_eq!(errors_of(bare), Vec::<String>::new());
+        // A declaration of that name hides it.
+        for hidden in [
+            "type Result = number\nlocal r: Result = 5\nreturn r",
+            "local Result = {}\nlocal r: Result = 5\nreturn r, Result",
+            "enum Result { Done }\nlocal function f(r: Result)\nmatch r {\ncase Result.Done: print(1)\n}\nend\nreturn f",
+        ] {
+            assert_eq!(errors_of(hidden), Vec::<String>::new(), "{hidden}");
+        }
+    }
+
+    #[test]
+    fn a_question_mark_needs_a_function_that_may_return_a_result() {
+        let returning = |ty: &str, value: &str| {
+            errors_of(&format!(
+                "local function f(r: Result): {ty}\n    return {value}\nend\nreturn f"
+            ))
+        };
+        for ty in ["number", "string?", "boolean | nil", "{number}"] {
+            for value in ["r?", "if r? then nil else nil", "`{r?}`"] {
+                let errs = returning(ty, value);
+                assert!(
+                    errs.iter()
+                        .any(|e| e.starts_with("'?' may return a 'Result'")),
+                    "{ty}, {value}: {errs:?}"
+                );
+            }
+        }
+        for ty in ["any", "Result", "Result?", "number | Result", "table"] {
+            assert_eq!(returning(ty, "r?"), Vec::<String>::new(), "{ty}");
+        }
+        // The function `?` returns from is the inner one here.
+        let inner = "local function f(r: Result): number\n    local g = function() return r? end\n    print(g)\n    return 1\nend\nreturn f";
+        assert_eq!(errors_of(inner), Vec::<String>::new());
+        let own = "local function f(r: Result): number\n    print((function() return r? end)())\n    return 1\nend\nreturn f";
+        assert_eq!(errors_of(own), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_question_mark_needs_a_result() {
+        let source = "local function f()\n    local n = 1\n    return n?\nend\nreturn f";
+        assert_eq!(
+            errors_of(source),
+            ["'?' expects a 'Result', but this is 'int'"]
+        );
+    }
+
+    #[test]
+    fn the_result_of_a_function_with_a_question_mark_is_not_inferred() {
+        let source = "local function f(r)\n    print(r?)\n    return 1\nend\nlocal s: string = f(Result.Err(2))\nreturn s";
+        assert_eq!(errors_of(source), Vec::<String>::new());
     }
 
     #[test]

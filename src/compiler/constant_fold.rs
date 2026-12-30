@@ -474,10 +474,15 @@ fn fold_expr_scoped(expr: Expr, shadowed: &HashSet<String>) -> Expr {
         Expr::Literal { .. } | Expr::Variable { .. } | Expr::Vararg { .. } => expr,
         Expr::Paren { expr: inner, id } => {
             let inner = fold_expr_scoped(*inner, shadowed);
-            // A call folded to a constant is already one value.
+            // A call folded to a constant is already one value. Around a
+            // function the parentheses say that it is no block of the
+            // function around it (see `parse_prefix_inner`).
             if matches!(
                 inner,
-                Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg { .. }
+                Expr::Call { .. }
+                    | Expr::MethodCall { .. }
+                    | Expr::Vararg { .. }
+                    | Expr::Function { .. }
             ) {
                 Expr::Paren {
                     expr: Box::new(inner),
@@ -487,6 +492,10 @@ fn fold_expr_scoped(expr: Expr, shadowed: &HashSet<String>) -> Expr {
                 inner
             }
         }
+        Expr::Try { expr: inner, id } => Expr::Try {
+            expr: Box::new(fold_expr_scoped(*inner, shadowed)),
+            id,
+        },
         Expr::Interp { parts, id } => {
             let folded_parts: Vec<InterpPart> = parts
                 .into_iter()

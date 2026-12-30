@@ -485,7 +485,10 @@ local function parse_struct(parser, exported: boolean, at: int)
         end
         local has_default = parser:match_symbol("=")
         if has_default then
+            local try_scope = parser.try_scope
+            parser.try_scope = "struct"
             table.insert(defaults, parse_expr(parser))
+            parser.try_scope = try_scope
         end
         table.insert(fields, {
             name = field_name,
@@ -656,6 +659,8 @@ local function parse_function(parser, is_const: boolean, is_global: boolean)
         name = name .. "." .. parser:expect_name()
     end
 
+    local try_scope = parser.try_scope
+    parser.try_scope = "function"
     local params = {}
     local prologue = {}
     if parser:match_symbol("(") then
@@ -675,6 +680,7 @@ local function parse_function(parser, is_const: boolean, is_global: boolean)
     local close = parser:open_block(nil)
     local body = parse_block_until_any(parser, { close })
     parser:close_block(close)
+    parser.try_scope = try_scope
     for i = #prologue, 1, -1 do
         table.insert(body, 1, prologue[i])
     end
@@ -1229,6 +1235,8 @@ local function substitute_expr(expr, from: string, to, id: int)
         return expr
     elseif v == "Paren" then
         return Expr.Paren(substitute_expr(expr.expr, from, to, id), expr.id)
+    elseif v == "Try" then
+        return Expr.Try(substitute_expr(expr.expr, from, to, id), expr.id)
     elseif v == "Interp" then
         local parts = {}
         for i, part in ipairs(expr.parts) do
@@ -1728,6 +1736,11 @@ local function parse_deferred_call(parser, line: int): (any, boolean)
     local v = expr.__variant
     if not is_value and (v == "Call" or v == "MethodCall") then
         if not is_optional_chain(expr) then return expr, false end
+        -- What the chain skips for nil is prepared in a function of its own,
+        -- which a `?` would return from.
+        if ExprP.returns_through_try(expr.callee.body) then
+            parser:fail(`[line {line}] '?' cannot be used inside a deferred optional chain: put its value in a local first`)
+        end
         local call = prepare_optional_call(expr)
         if call != nil then return call, true end
     end
@@ -1749,9 +1762,12 @@ local function parse_defer(parser)
         parser.pos += 1
         opener = nil
     end
+    local try_scope = parser.try_scope
+    parser.try_scope = "defer"
     local close = parser:open_block(opener)
     local body = parse_block_until_any(parser, { close })
     parser:close_block(close)
+    parser.try_scope = try_scope
     local err = leaves_defer(parser, body, line)
     if err != nil then
         if not parser.recovering then parser:fail(err) end

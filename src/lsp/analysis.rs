@@ -20,7 +20,7 @@ pub const KEYWORDS: &[&str] = &[
 /// Types offered where a type annotation is expected, besides object types.
 pub const TYPES: &[&str] = &[
     "any", "nil", "boolean", "number", "int", "float", "string", "table", "function", "buffer",
-    "thread",
+    "thread", "Result",
 ];
 
 /// LSP `CompletionItemKind` values.

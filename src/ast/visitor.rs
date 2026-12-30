@@ -162,7 +162,7 @@ pub fn walk_expr<V: AstVisitor + ?Sized>(visitor: &mut V, expr: &Expr) {
                 visitor.visit_stmt(s);
             }
         }
-        Expr::Unary { expr, .. } | Expr::Paren { expr, .. } => {
+        Expr::Unary { expr, .. } | Expr::Paren { expr, .. } | Expr::Try { expr, .. } => {
             visitor.visit_expr(expr);
         }
         Expr::Binary { left, right, .. } => {
@@ -178,6 +178,53 @@ pub fn walk_expr<V: AstVisitor + ?Sized>(visitor: &mut V, expr: &Expr) {
             }
         }
     }
+}
+
+/// Finds a `?` that returns from the function whose body is visited.
+#[derive(Default)]
+struct FindsTry {
+    found: bool,
+}
+
+impl AstVisitor for FindsTry {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if !self.found && !matches!(stmt, Stmt::Function { .. }) {
+            walk_stmt(self, stmt);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match expr {
+            _ if self.found => {}
+            Expr::Try { .. } => self.found = true,
+            Expr::Function { .. } => {}
+            Expr::Call { callee, args, .. } => {
+                // A function called on the spot is a block of this one: the
+                // parser puts one the user wrote in a `Paren` if it has a `?`.
+                match callee.as_ref() {
+                    Expr::Function { body, .. } => {
+                        for stmt in body {
+                            self.visit_stmt(stmt);
+                        }
+                    }
+                    callee => self.visit_expr(callee),
+                }
+                for arg in args {
+                    self.visit_expr(arg);
+                }
+            }
+            _ => walk_expr(self, expr),
+        }
+    }
+}
+
+/// Whether a function with this body may return early through a `?`.
+pub fn returns_through_try(body: &[Stmt]) -> bool {
+    let mut finder = FindsTry::default();
+    for stmt in body {
+        finder.visit_stmt(stmt);
+    }
+    finder.found
 }
 
 #[derive(Default, Debug, Clone)]

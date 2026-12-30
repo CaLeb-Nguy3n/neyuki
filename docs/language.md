@@ -225,6 +225,7 @@ A function can be called with a table literal without parentheses: `f { x = 1 }`
 | Logic | `and` `or` `not` |
 | Nil fallback | `??` (the right side only when the left is `nil`) |
 | Optional chaining | `?.` `?.[` `?:` (see below) |
+| Unwrapping a `Result` | `?` after a value (see [Results and `?`](#results-and-)) |
 | Text | `..` (concatenation) `#` (length) |
 | Bitwise | `&` `|` `~` (xor, or not when unary) `<<` `>>` (arithmetic) `<<<` `>>>` (logical, 64-bit) |
 
@@ -243,7 +244,7 @@ local reply = conn?:send(build())      -- build() does not run when conn is nil
 local name = user?.name ?? "anon"
 ```
 
-Only a `nil` receiver stops the chain, not `false`, and only what follows the `?` is guarded: in `a?.b.c` a nil `b` is still an error, so write `a?.b?.c` to guard both. The receiver is evaluated once. The index form is `?.[k]` (with the dot) and the method form is `?:`, to match `a:m()`; `a?[k]` is not accepted, which leaves `?` followed by `[` free. To call a field, write `a?.f(x)`. A chain gives one value, so only the first value of a final call is kept, and its type is the type of the chain or `nil`.
+Only a `nil` receiver stops the chain, not `false`, and only what follows the `?` is guarded: in `a?.b.c` a nil `b` is still an error, so write `a?.b?.c` to guard both. The receiver is evaluated once. The index form is `?.[k]` (with the dot) and the method form is `?:`, to match `a:m()`; `a?[k]` is not accepted, because a `?` alone [unwraps a `Result`](#results-and-). To call a field, write `a?.f(x)`. A chain gives one value, so only the first value of a final call is kept, and its type is the type of the chain or `nil`.
 
 A chain is not a place to assign to: `a?.b = 1` and `a?.b++` are syntax errors.
 
@@ -537,6 +538,38 @@ end
 ```
 
 `assert(condition, message)` raises `message` when the condition is false or nil.
+
+### Results and `?`
+
+A function can also return its error as a value. `Result` is an enum that is always there, as if every file began with `enum Result { Ok(value), Err(error) }`, and a `?` after a value unwraps one: `Result.Ok(v)?` is `v`, and a `Result.Err` is returned, as it is, from the function the `?` is written in.
+
+```lua
+local function parse_port(text): Result
+    local port = tonumber(text)
+    if port == nil then return Result.Err("not a number: " .. text) end
+    return Result.Ok(port)
+end
+
+local function address(host, text): Result
+    local port = parse_port(text)?          -- returns the Err, if it is one
+    return Result.Ok(host .. ":" .. port)
+end
+
+match address("localhost", "80") {
+    case Result.Ok(a): print(a)             --> localhost:80
+    case Result.Err(e): print("failed: " .. e)
+}
+```
+
+- `?` binds like a call, tighter than every operator: `-f()?` is `-(f()?)`, and `f()? ?? x` falls back to `x` when the `Ok` holds `nil`.
+- It ends the chain it is in. `f()?.name` is an [optional chain](#optional-chaining) on the `Result` itself, so write `(f()?).name` to read a field of the value. `f()?[k]`, `f()?(x)` and `f()? ?` are syntax errors.
+- The value is evaluated once, and only the first value of a call counts. Anything but a `Result` raises the error `'?' expects a Result, got ...`. It does not catch errors raised with `error`.
+- Inside an `if` or `match` expression, an optional chain or a `` `{...}` `` it returns from the function around them. In a function of your own, also one called on the spot, it returns from that function.
+- Outside every function there is nothing to return from, so `?` is a syntax error there, and in the default value of a struct field.
+- Returning through `?` runs the [deferred calls](#deferred-calls), like `return`, and like `return` it cannot leave a `defer do ... end` block. The arguments of `defer f(x?)` are fine, but not those of `defer a?.f(x?)`.
+- A function that uses `?` and declares what it returns has to allow a `Result`: `: number` is an error (`E0003`), `: Result`, `: number | Result` and `: any` are fine.
+- A `Result` or type of your own hides the built-in one. `?` works with any enum called `Result` that has the variants `Ok` and `Err`.
+- In programs built with `emit-llvm`, `?` needs `--runtime=extern`. `neyuki build --native` always uses that runtime.
 
 ## Deferred calls
 

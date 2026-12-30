@@ -1048,7 +1048,9 @@ impl Resolver<'_> {
                 self.stmts(body);
                 self.pop_scope();
             }
-            Expr::Unary { expr, .. } | Expr::Paren { expr, .. } => self.expr(expr),
+            Expr::Unary { expr, .. } | Expr::Paren { expr, .. } | Expr::Try { expr, .. } => {
+                self.expr(expr)
+            }
             Expr::Binary { left, right, .. } => {
                 self.expr(left);
                 self.expr(right);

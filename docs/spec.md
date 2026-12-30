@@ -223,6 +223,15 @@ Precedence hierarchy from lowest to highest:
 | 13 | `^` | Right | Exponentiation |
 | 14 | Postfix calls, indexing | Left | `()`, `[]`, `.`, `:`, and `{ ... }` (a call with one table, except right after a condition or loop header) |
 | 14 | Optional postfix | Left | `?.name`, `?.[expr]` and `?:name(args)`: nil when the receiver is nil, skipping the rest of the postfix chain; the receiver is evaluated once. Not an assignment target. |
+| 14 | Try postfix | None | `expr?`: the value of a `Result.Ok`, or a return of the `Result.Err` from the enclosing function. Ends the postfix chain. |
+
+```ebnf
+TryExpr         ::= PostfixExpr "?"
+                    (* only inside a function body or parameter list; on the same line it is
+                       not followed by ".", "[", "(", "?" or "?.". "?." and "?:" NAME "("
+                       are optional postfixes, "??" is nil-coalescing. The ":" that ends a
+                       "case" is never part of "?:". *)
+```
 
 ---
 
@@ -309,6 +318,7 @@ A `TypeAliasStmt` names a type for its scope (blocks scope aliases like locals; 
 ### 5.3 Error Handling
 - Exceptions are raised via `error(msg)` or runtime violations (division by zero, assertion failures).
 - Protected execution using `try(f, ...)` or `pcall(f, ...)`.
+- `Result` is a global enum with the variants `Ok(value)` and `Err(error)`. `expr?` evaluates `expr` once, to one value: for an `Ok` it gives its value, for an `Err` it returns that same value from the enclosing function, running its deferred calls, and for anything else it raises an error. `if` and `match` expressions, optional chains and interpolated strings are not functions of their own here.
 - Uncaught exceptions produce structured diagnostics conforming to compiler diagnostics standard `runtime error[E0200]` with file, line, column, source gutter context, and stack backtrace.
 
 ### 5.4 Deferred Calls

@@ -612,6 +612,30 @@ function Builder:lower_value_block(k, dst: int)
     self.current_line = line
 end
 
+-- `inner?`: `ok, dst = __try_result(inner)`, then a return of `inner` unless
+-- `ok`. The return leaves the function even from inside a value block, which is
+-- a part of it.
+function Builder:lower_try(inner, dst: int)
+    local result = self:lower_expr(inner, nil)
+    local helper = self:alloc_temp()
+    self:emit_assign(helper, { k = "Global", name = "__try_result" })
+    local ok = self:alloc_temp()
+    local test_bb = self:alloc_bb()
+    self:finish_and_switch({
+        k = "Call",
+        dsts = { ok, dst },
+        callee = copy(helper),
+        args = { copy(result) },
+        retc = 2,
+        target = test_bb,
+    }, test_bb)
+    local err_bb = self:alloc_bb()
+    local ok_bb = self:alloc_bb()
+    self:finish_and_switch({ k = "SwitchBool", cond = copy(ok), true_bb = ok_bb, false_bb = err_bb }, err_bb)
+    self:run_defers_to(0)
+    self:finish_and_switch({ k = "Return", ops = { copy(result) } }, ok_bb)
+end
+
 function Builder:lower_expr(expr, target: int?): int
     local k = expr.kind
     local t = k.tag
@@ -651,6 +675,8 @@ function Builder:lower_expr(expr, target: int?): int
         self:emit_assign(dst, { k = "UnaryOp", op = k.op.__variant, src = copy(s) })
     elseif t == "Call" or t == "MethodCall" then
         self:lower_call(k, dst)
+    elseif t == "Try" then
+        self:lower_try(k.expr, dst)
     elseif t == "Table" then
         self:lower_table(k.entries, dst)
     elseif t == "Index" then

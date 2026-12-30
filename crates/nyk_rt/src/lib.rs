@@ -109,6 +109,7 @@ mod jsonlib;
 mod mathlib;
 mod netlib;
 mod oslib;
+mod resultlib;
 mod single_instance;
 mod stdlib;
 mod strlib;
@@ -435,6 +436,7 @@ pub unsafe extern "C-unwind" fn __nyk_global_get(out: *mut NykVal, name: *const 
         .copied();
     let val = assigned
         .or_else(|| stdlib::library(name))
+        .or_else(|| stdlib::result_enum(name))
         .or_else(|| (name == b"print").then(|| NykVal::new(TAG_BUILTIN_PRINT, 0)))
         .or_else(|| global_native(name))
         .unwrap_or(NykVal::NIL);
@@ -3236,6 +3238,31 @@ mod builtin_tests {
 
     fn call(name: &str, args: &[NykVal]) -> NykVal {
         call_all(name, args).first().copied().unwrap_or(NykVal::NIL)
+    }
+
+    #[test]
+    fn try_result_reads_the_built_in_enum() {
+        let mut result = NykVal::NIL;
+        // SAFETY: valid out-pointer and NUL-terminated name.
+        unsafe { __nyk_global_get(&mut result, c"Result".as_ptr()) };
+        assert_eq!(result.tag, TAG_TABLE);
+        let ok = resultlib::ok(&[NykVal::int(7)]).unwrap()[0];
+        assert_eq!(
+            call_all("__try_result", &[ok]),
+            [NykVal::bool(true), NykVal::int(7)]
+        );
+        let ok = resultlib::ok(&[]).unwrap()[0];
+        assert_eq!(
+            call_all("__try_result", &[ok]),
+            [NykVal::bool(true), NykVal::NIL]
+        );
+        let err = resultlib::err(&[NykVal::int(7)]).unwrap()[0];
+        assert_eq!(call("__try_result", &[err]), NykVal::bool(false));
+        assert_eq!(
+            resultlib::try_result(&[NykVal::int(1)]).unwrap_err(),
+            "'?' expects a Result, got number"
+        );
+        assert!(stdlib::library(b"Result").is_none(), "not a module");
     }
 
     #[test]

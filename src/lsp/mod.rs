@@ -2253,6 +2253,42 @@ end
     }
 
     #[test]
+    fn test_lsp_knows_the_built_in_result() {
+        let resp = complete_at_end("local r = Res");
+        assert!(resp.contains("\"label\":\"Result\""), "{resp}");
+        assert!(!resp.contains("Result.Ok\""), "{resp}");
+        let resp = complete_at_end("local r = Result.");
+        assert!(resp.contains("\"label\":\"Ok\""), "{resp}");
+        assert!(resp.contains("\"label\":\"Err\""), "{resp}");
+        let resp = complete_at_end("local r: Res");
+        assert!(resp.contains("\"label\":\"Result\""), "{resp}");
+        // It is a global, not something to `require`.
+        let resp = complete_at_end("local r = require(\"Res");
+        assert!(!resp.contains("\"label\":\"Result\""), "{resp}");
+
+        let mut server = LspServer::new();
+        open_document(&mut server, "local r = Result.Err(1)\n");
+        let resp = position_request(&mut server, "textDocument/hover", 0, 18);
+        assert!(resp.contains("Result.Err(error: any?): Result"), "{resp}");
+        let resp = position_request(&mut server, "textDocument/hover", 0, 12);
+        assert!(resp.contains("Result: table"), "{resp}");
+    }
+
+    #[test]
+    fn test_lsp_follows_names_through_a_postfix_question_mark() {
+        let text = "local function f(r)\n    local v = r?\n    return if v then r? else v\nend\nreturn f\n";
+        let mut server = LspServer::new();
+        open_document(&mut server, text);
+        let resp = position_request(&mut server, "textDocument/references", 1, 14);
+        assert_eq!(resp.matches("\"uri\":").count(), 3, "{resp}");
+        let resp = position_request(&mut server, "textDocument/references", 2, 14);
+        assert_eq!(resp.matches("\"uri\":").count(), 3, "{resp}");
+        // A chain after `?` in parentheses still completes nothing wrong.
+        let resp = complete_at_end("local function f(r)\n    return math.floor(r?) + math.fl");
+        assert!(resp.contains("\"label\":\"floor\""), "{resp}");
+    }
+
+    #[test]
     fn test_lsp_hover_through_bindings() {
         let text = "local log = require(\"@neyuki/log\")\nlocal l = log.new()\nl:info(\"x\")\nprint(\"math.floor\")\n";
         let mut server = LspServer::new();

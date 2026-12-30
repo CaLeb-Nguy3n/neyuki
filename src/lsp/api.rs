@@ -214,7 +214,8 @@ impl MemberSource for Api {
     fn globals(&self) -> Vec<Entry> {
         self.entries
             .iter()
-            .filter(|entry| entry.page == "globals")
+            // `Result.Ok` is a member of a global, not one itself.
+            .filter(|entry| entry.page == "globals" && !entry.name.contains('.'))
             .cloned()
             .collect()
     }

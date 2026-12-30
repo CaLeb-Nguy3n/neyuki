@@ -482,11 +482,15 @@ fold_expr = function(expr, shadowed)
         return expr
     elseif v == "Paren" then
         local inner = fold_expr(expr.expr, shadowed)
-        -- A call folded to a constant is already one value.
-        if MULTI[inner.__variant] then
+        -- A call folded to a constant is already one value. Around a
+        -- function the parentheses say that it is no block of the function
+        -- around it (see `parse_prefix_inner`).
+        if MULTI[inner.__variant] or inner.__variant == "Function" then
             return Expr.Paren(inner, expr.id)
         end
         return inner
+    elseif v == "Try" then
+        return Expr.Try(fold_expr(expr.expr, shadowed), expr.id)
     elseif v == "Interp" then
         local parts = {}
         local all_literals = true

@@ -249,6 +249,11 @@ fn write_expr(out: &mut String, expr: &HirExpr) {
             write_expr(out, inner);
             out.push(')');
         }
+        HirExprKind::Try(inner) => {
+            out.push('(');
+            write_expr(out, inner);
+            out.push_str("?)");
+        }
         HirExprKind::Member { object, field } => {
             write_expr(out, object);
             let _ = write!(out, ".{}", field);

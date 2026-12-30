@@ -665,6 +665,43 @@ impl<'a> MirBuilder<'a> {
         self.current_line = line;
     }
 
+    /// `inner?`: `ok, dst = __try_result(inner)`, then a return of `inner`
+    /// unless `ok`. The runtime's `__try_result` raises the error for a value
+    /// that is not a `Result`. The return leaves the function even from
+    /// inside a [`ValueBlock`], which is a part of it.
+    fn lower_try(&mut self, inner: &ThirExpr, dst: LocalId) {
+        let result = self.lower_expr(inner, None);
+        let helper = self.alloc_temp(NeyukiType::Any);
+        self.emit_assign(helper, Rvalue::Global("__try_result".to_string()));
+        let ok = self.alloc_temp(NeyukiType::Any);
+        let test_bb = self.alloc_bb();
+        self.finish_and_switch(
+            TerminatorKind::Call {
+                dsts: vec![ok, dst],
+                callee: Operand::Copy(Place::local(helper)),
+                args: vec![Operand::Copy(Place::local(result))],
+                retc: 2,
+                target: test_bb,
+            },
+            test_bb,
+        );
+        let err_bb = self.alloc_bb();
+        let ok_bb = self.alloc_bb();
+        self.finish_and_switch(
+            TerminatorKind::SwitchBool {
+                cond: Operand::Copy(Place::local(ok)),
+                true_bb: ok_bb,
+                false_bb: err_bb,
+            },
+            err_bb,
+        );
+        self.run_defers_to(0);
+        self.finish_and_switch(
+            TerminatorKind::Return(vec![Operand::Copy(Place::local(result))]),
+            ok_bb,
+        );
+    }
+
     fn lower_expr(&mut self, expr: &ThirExpr, target: Option<LocalId>) -> LocalId {
         // Lowered as a single value, which keeps only the first result.
         if let ThirExprKind::Paren(inner) = &expr.kind {
@@ -683,6 +720,7 @@ impl<'a> MirBuilder<'a> {
                 );
             }
             ThirExprKind::Paren(_) => unreachable!("handled above"),
+            ThirExprKind::Try(inner) => self.lower_try(inner, dst),
             ThirExprKind::Vararg => {
                 self.emit_assign(dst, Rvalue::Vararg);
             }

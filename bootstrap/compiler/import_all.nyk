@@ -96,7 +96,7 @@ function Walker:expr(e)
     elseif v == "Index" then
         self:expr(e.object)
         self:expr(e.index)
-    elseif v == "Unary" or v == "Paren" then
+    elseif v == "Unary" or v == "Paren" or v == "Try" then
         self:expr(e.expr)
     elseif v == "Binary" then
         self:expr(e.left)

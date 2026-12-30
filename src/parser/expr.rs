@@ -1,17 +1,37 @@
 //! Expression parsing.
 
-use super::Parser;
 use super::action_helper::ActionHelper;
 use super::stmt::{
     call_on_the_spot, call_on_the_spot_with, is_match_expression, parse_body, parse_match_expr,
     parse_param_list, return_one, single_value,
 };
 use super::types::read_type_annotation;
+use super::{Parser, TryScope};
 use crate::ast::expr::OPTIONAL_CHAIN_VALUE;
+use crate::ast::visitor::returns_through_try;
 use crate::ast::*;
 
 pub fn parse_expr(parser: &mut Parser) -> Result<Expr, String> {
     parse_precedence(parser, 0)
+}
+
+/// Runs `parse` for a part of a function, where `?` returns from it.
+pub(super) fn in_function<T>(
+    parser: &mut Parser,
+    parse: impl FnOnce(&mut Parser) -> Result<T, String>,
+) -> Result<T, String> {
+    with_try_scope(parser, TryScope::Function, parse)
+}
+
+pub(super) fn with_try_scope<T>(
+    parser: &mut Parser,
+    scope: TryScope,
+    parse: impl FnOnce(&mut Parser) -> Result<T, String>,
+) -> Result<T, String> {
+    let saved = std::mem::replace(&mut parser.try_scope, scope);
+    let res = parse(parser);
+    parser.try_scope = saved;
+    res
 }
 
 /// Parses an expression with `f { ... }` calls allowed again, for the inside
@@ -113,13 +133,13 @@ pub fn parse_prefix_inner(parser: &mut Parser) -> Result<Expr, String> {
         let fn_line = parser.peek().line;
         parser.expect_keyword("function")?;
         parser.expect_symbol("(")?;
-        let params = parse_param_list(parser)?;
+        let params = in_function(parser, parse_param_list)?;
         let prologue = std::mem::take(&mut parser.prologue);
         if parser.match_symbol(":") {
             read_type_annotation(parser);
         }
         let body_braced = parser.check_symbol("{");
-        let body = parse_body(parser, None)?;
+        let body = in_function(parser, |parser| parse_body(parser, None))?;
         if body_braced {
             parser.braced_fn_lines.push(fn_line);
         }
@@ -149,11 +169,18 @@ pub fn parse_prefix_inner(parser: &mut Parser) -> Result<Expr, String> {
         parser.expect_symbol("(")?;
         let inner = parse_enclosed_expr(parser)?;
         parser.expect_symbol(")")?;
-        // Parentheses cut a call or `...` down to its first value.
-        let expr = if matches!(
-            inner,
-            Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg { .. }
-        ) {
+        // Parentheses cut a call or `...` down to its first value. A function
+        // with a `?` keeps them too: called right here it would otherwise look
+        // like the blocks the parser makes for `if` expressions and the like,
+        // which are run as part of the function around them, and the `?` would
+        // return from that one.
+        let returns_early =
+            matches!(&inner, Expr::Function { body, .. } if returns_through_try(body));
+        let expr = if returns_early
+            || matches!(
+                inner,
+                Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg { .. }
+            ) {
             let expr = Expr::Paren {
                 id: NodeId::next(),
                 expr: Box::new(inner),
@@ -234,7 +261,7 @@ pub fn parse_prefix_inner(parser: &mut Parser) -> Result<Expr, String> {
         }
         "interp" => {
             parser.pos += 1;
-            let parts = parse_interp_parts(&token.value)?;
+            let parts = parse_interp_parts(&token.value, parser.try_scope)?;
             let expr = Expr::Interp {
                 id: NodeId::next(),
                 parts,
@@ -346,6 +373,9 @@ pub fn parse_postfix(parser: &mut Parser, mut expr: Expr) -> Result<Expr, String
         if parser.check_symbol("?.") || check_optional_method_call(parser) {
             expr = parse_optional_chain(parser, expr, start)?;
             break;
+        } else if parser.check_symbol("?") {
+            expr = parse_try(parser, expr, start)?;
+            break;
         } else if parser.match_symbol(".") {
             let field = parser.expect_name()?;
             let node = Expr::Member {
@@ -404,7 +434,55 @@ pub fn parse_postfix(parser: &mut Parser, mut expr: Expr) -> Result<Expr, String
     Ok(expr)
 }
 
+/// `expr?`, which ends the postfix chain: what is done with the value goes
+/// after parentheses, `(f()?).name`, because `f()?.name` is an optional chain.
+fn parse_try(parser: &mut Parser, expr: Expr, start: SourceLocation) -> Result<Expr, String> {
+    let line = parser.peek().line;
+    match parser.try_scope {
+        TryScope::Function => {}
+        TryScope::TopLevel => {
+            return Err(format!(
+                "[line {line}] '?' returns from a function, so it can only be used inside one"
+            ));
+        }
+        TryScope::StructDefault => {
+            return Err(format!(
+                "[line {line}] '?' cannot be used in the default value of a struct field"
+            ));
+        }
+        TryScope::DeferBlock => {
+            return Err(format!("[line {line}] '?' cannot leave a 'defer' block"));
+        }
+    }
+    parser.expect_symbol("?")?;
+    let next = parser.peek();
+    if next.kind == "symbol"
+        && next.line == line
+        && matches!(next.value.as_str(), "." | "[" | "(" | "?" | "?.")
+    {
+        let hint = if next.value == "[" {
+            ", or '?.[' for an optional index"
+        } else {
+            ""
+        };
+        return Err(format!(
+            "[line {line}] '?' ends an expression, got '{}' after it: write '(value?)' in parentheses to go on{hint}",
+            next.value
+        ));
+    }
+    let node = Expr::Try {
+        id: NodeId::next(),
+        expr: Box::new(single_value(expr)),
+    };
+    parser.record_span(node.node_id(), start);
+    Ok(node)
+}
+
 fn check_optional_method_call(parser: &Parser) -> bool {
+    // The `:` of `case n if ok(n)?: f()` ends the case.
+    if parser.case_colon_pos == Some(parser.pos + 1) {
+        return false;
+    }
     let tok = |i: usize| parser.tokens.get(parser.pos + i);
     parser.check_symbol("?")
         && tok(1).is_some_and(|t| t.kind == "symbol" && t.value == ":")
@@ -609,7 +687,10 @@ pub fn check_method_call(parser: &Parser) -> bool {
             .is_some_and(|t| t.kind == "symbol" && t.value == "(")
 }
 
-pub fn parse_interp_parts(value: &str) -> Result<Vec<InterpPart>, String> {
+pub(super) fn parse_interp_parts(
+    value: &str,
+    try_scope: TryScope,
+) -> Result<Vec<InterpPart>, String> {
     // The tokenizer encodes the parts as `L<len>:<text>` and `E<len>:<source>`.
     let malformed = || "syntax error: malformed interpolated string".to_string();
     let mut parts = Vec::new();
@@ -643,6 +724,7 @@ pub fn parse_interp_parts(value: &str) -> Result<Vec<InterpPart>, String> {
             expression
         };
         let mut inner_parser = Parser::new(source);
+        inner_parser.try_scope = try_scope;
         let (statements, _pool) = inner_parser.parse_program()?;
         if statements.len() != 1 {
             return Err(format!(

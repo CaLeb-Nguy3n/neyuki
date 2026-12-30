@@ -39,6 +39,31 @@ The same as `try`, under Lua's name.
 
 Like `pcall`, but an error is passed through `handler` and its result is returned after `false`. Use `debug.traceback` as the handler to keep the stack.
 
+## Result: table
+
+The built-in enum `Result { Ok(value), Err(error) }`, for functions that return an error instead of raising it. A postfix `?` unwraps one: `f()?` is the value of an `Ok`, and an `Err` is returned from the function the `?` is in. See [Results and `?`](../language.md#results-and-).
+
+```lua
+local function read_port(text): Result
+    local port = tonumber(text)
+    if port == nil then return Result.Err("not a number: " .. text) end
+    return Result.Ok(port)
+end
+
+local function address(host, text): Result
+    local port = read_port(text)?
+    return Result.Ok(host .. ":" .. port)
+end
+```
+
+## Result.Ok(value: any?): Result
+
+A success holding `value`, as the field `value` and at index 1.
+
+## Result.Err(error: any?): Result
+
+A failure holding `error`, as the field `error` and at index 1.
+
 ## type(value: any): string
 
 The basic type of a value: `"nil"`, `"boolean"`, `"number"`, `"string"`, `"table"`, `"function"`, `"buffer"` or `"thread"`. Integers and floats are both `"number"`.

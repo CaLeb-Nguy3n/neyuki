@@ -6,6 +6,7 @@ use crate::ast::expr::{Expr, OPTIONAL_CHAIN_VALUE, Param};
 use crate::ast::literal::Literal;
 use crate::ast::op::{BinOp, UnOp};
 use crate::ast::stmt::{IfData, Stmt};
+use crate::ast::visitor::returns_through_try;
 use crate::diagnostics::diagnostic::Diagnostic;
 use crate::diagnostics::error_code::ErrorCode;
 use crate::sema::analyzer::SemanticAnalyzer;
@@ -211,7 +212,7 @@ impl<'a> SemanticAnalyzer<'a> {
                 }
                 _ => NeyukiType::Number,
             },
-            Expr::MethodCall { .. } | Expr::Vararg { .. } => NeyukiType::Any,
+            Expr::MethodCall { .. } | Expr::Vararg { .. } | Expr::Try { .. } => NeyukiType::Any,
         }
     }
 
@@ -237,8 +238,14 @@ impl<'a> SemanticAnalyzer<'a> {
             }
         }
         let is_vararg = params.iter().any(|p| p.variadic);
-        let ret_ty =
-            explicit_ret.unwrap_or_else(|| self.infer_body_return_type_with_env(body, &env));
+        let ret_ty = explicit_ret.unwrap_or_else(|| {
+            if returns_through_try(body) {
+                // Any of its `?` may return a `Result.Err` instead.
+                NeyukiType::Any
+            } else {
+                self.infer_body_return_type_with_env(body, &env)
+            }
+        });
         generics::generalize_function(param_types, ret_ty, is_vararg)
     }
 

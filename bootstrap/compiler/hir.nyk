@@ -264,6 +264,8 @@ function Lowerer:lower_expr(expr)
         kind = { tag = "Function", params = expr.params, body = self:lower_block(expr.body) }
     elseif v == "Paren" then
         kind = { tag = "Paren", expr = self:lower_expr(expr.expr) }
+    elseif v == "Try" then
+        kind = { tag = "Try", expr = self:lower_expr(expr.expr) }
     elseif v == "Unary" then
         kind = { tag = "Unary", op = expr.op, expr = self:lower_expr(expr.expr) }
     elseif v == "Binary" then
@@ -412,7 +414,7 @@ local function optimize_expr(expr, o1: boolean)
         for _, a in ipairs(k.args) do optimize_expr(a, o1) end
     elseif t == "Function" then
         optimize_block(k.body, o1)
-    elseif t == "Paren" then
+    elseif t == "Paren" or t == "Try" then
         optimize_expr(k.expr, o1)
     elseif t == "Unary" then
         local inner = k.expr

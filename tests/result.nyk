@@ -1,0 +1,254 @@
+-- The built-in `Result` enum and the postfix `?`.
+
+local function parse(text: string): Result
+    local n = tonumber(text)
+    if n == nil then return Result.Err(`not a number: {text}`) end
+    return Result.Ok(n)
+end
+
+local function same(result, variant, value)
+    assert(result.__enum == "Result", "is a Result")
+    assert(result.__variant == variant, `expected {variant}, got {result.__variant}`)
+    assert(result[1] == value, `expected {value}, got {result[1]}`)
+end
+
+-- The enum itself: fields by name and by position, `match`, nil payloads.
+assert(Result.Ok(1).value == 1)
+assert(Result.Err("e").error == "e")
+same(Result.Ok(nil), "Ok", nil)
+same(Result.Ok(), "Ok", nil)
+same(Result.Ok(false), "Ok", false)
+assert(match parse("4") { case Result.Ok(n): n * 2, case Result.Err(e): e } == 8)
+assert(match parse("x") { case Result.Ok(n): n, case Result.Err(e): e } == "not a number: x")
+assert(not pcall(function() Result.Other = 1 end), "Result is frozen")
+
+-- Unwraps `Ok`, returns the very same `Err`.
+local function add(a, b)
+    return Result.Ok(parse(a)? + parse(b)?)
+end
+same(add("1", "2"), "Ok", 3)
+same(add("1", "b"), "Err", "not a number: b")
+local failure = Result.Err({ code = 7 })
+local function pass() return failure? end
+assert(pass() == failure, "the same value is returned")
+
+-- What follows does not run, and the operand runs once.
+local calls = 0
+local function counted(r) calls += 1; return r end
+local function stops()
+    counted(Result.Ok(1))?
+    counted(Result.Err("stop"))?
+    counted(Result.Ok(2))?
+    return "end"
+end
+same(stops(), "Err", "stop")
+assert(calls == 2)
+
+-- Precedence: tighter than every operator, looser than nothing before it.
+local function precedence()
+    local r = { ok = Result.Ok(3), get = function(self, n) return Result.Ok(n) end }
+    assert(-r.ok? == -3)
+    assert(2 ^ r.ok? == 8)
+    assert(r.ok? * 2 + 1 == 7)
+    assert(not r.ok? == false)
+    assert(#Result.Ok("abc")? == 3)
+    assert(r:get(5)? == 5)
+    assert(r["ok"]? == 3)
+    assert(r.ok?.."!" == "3!")
+    assert(r.ok? .. "!" == "3!")
+    assert((Result.Ok({ name = "n" })?).name == "n")
+    assert((Result.Ok(Result.Ok(9))?)? == 9)
+    return "done"
+end
+assert(precedence() == "done")
+
+-- Next to the older uses of `?`.
+local function neighbours(t: { a: number? }?, missing): any
+    assert(t?.a == 1)
+    assert(t?.["a"] == 1)
+    assert(missing?.a == nil)
+    assert(missing?:run(1) == nil)
+    assert((missing ?? 2) == 2)
+    assert((Result.Ok(nil)? ?? 5) == 5)
+    assert((missing ?? Result.Ok(6)?) == 6)
+    missing ??= Result.Ok(7)?
+    assert(missing == 7)
+    -- An optional chain on a Result reads the Result, it does not unwrap it.
+    assert(Result.Ok({ value = 1 })?.name == nil)
+    -- A `?` in an argument of a skipped chain does not run.
+    local gone = nil
+    assert(gone?:run(Result.Err("not run")?) == nil)
+    return true
+end
+assert(neighbours({ a = 1 }, nil) == true)
+local function chain_argument(t) return t?:id(Result.Err("ran")?) end
+same(chain_argument({ id = function(self, v) return v end }), "Err", "ran")
+assert(chain_argument(nil) == nil)
+
+-- From inside `if` and `match` expressions, chains and strings it returns
+-- from the function that is written, not from the expression.
+local function if_expr(flag, r)
+    local v = if flag then r? else 0
+    return "after " .. v
+end
+assert(if_expr(true, Result.Ok(1)) == "after 1")
+assert(if_expr(false, Result.Err("e")) == "after 0")
+same(if_expr(true, Result.Err("e")), "Err", "e")
+
+local function if_condition(r) return if r? then "yes" else "no" end
+assert(if_condition(Result.Ok(false)) == "no")
+same(if_condition(Result.Err("c")), "Err", "c")
+
+local function match_expr(n, r)
+    local v = match n {
+        case 1: r?
+        case x if r? == x: "guard"
+        default: if n > 5 then (if r? then "deep" else "no") else "small"
+    }
+    return "got " .. v
+end
+assert(match_expr(1, Result.Ok("one")) == "got one")
+same(match_expr(1, Result.Err("m")), "Err", "m")
+assert(match_expr(2, Result.Ok(2)) == "got guard")
+same(match_expr(2, Result.Err("g")), "Err", "g")
+assert(match_expr(9, Result.Ok(true)) == "got deep")
+
+local function in_string(r) return `<{r?}> {if true then r? else 0}` end
+assert(in_string(Result.Ok("s")) == "<s> s")
+same(in_string(Result.Err("i")), "Err", "i")
+
+local function varargs(...)
+    local first = if select("#", ...) > 1 then (...)? else 0
+    return first, select("#", ...)
+end
+local a, b = varargs(Result.Ok("v"), 2)
+assert(a == "v" and b == 2)
+same(varargs(Result.Err("va"), 2), "Err", "va")
+
+-- A function of your own is the one `?` returns from, called at once or not.
+local function own_function(r)
+    local inner = (function() return r? + 1 end)()
+    local nested = (function() return if r? then (function() return r? end)() else 0 end)()
+    return { inner, nested }
+end
+assert(own_function(Result.Ok(1))[1] == 2)
+same(own_function(Result.Err("own"))[1], "Err", "own")
+same(own_function(Result.Err("own"))[2], "Err", "own")
+local ok, caught = pcall(function() return Result.Err("p")? end)
+assert(ok)
+same(caught, "Err", "p")
+
+-- The `:` of a case ends the guard, also before a call.
+local function guard(n, r)
+    local seen = ""
+    match n {
+        case x if r?: tostring(x) seen = "guard"
+        default: seen = "default"
+    }
+    return seen
+end
+assert(guard(1, Result.Ok(false)) == "default")
+same(guard(1, Result.Err("case")), "Err", "case")
+
+-- Loops, block headers, conditions, assignments, several values, tables.
+local function each(list)
+    local sum = 0
+    for _, r in ipairs(list) do sum += r? end
+    for i = 1, Result.Ok(2)? do sum += i end
+    while Result.Ok(sum < 20)? do sum += 10 end
+    repeat sum += 1 until Result.Ok(true)?
+    if Result.Ok(true)? then sum += 100 end
+    for _, v in Result.Ok({ 1, 2 })? do sum += v end
+    return sum
+end
+assert(each({ Result.Ok(1), Result.Ok(2) }) == 130)
+same(each({ Result.Ok(1), Result.Err("loop"), Result.Ok(2) }), "Err", "loop")
+
+local function many(r)
+    local x, y = r?, r?
+    x, y = y, r?
+    local t = { r?, key = r?, [r?] = 1, r? }
+    return x + y, #t, t.key, select("#", r?, r?)
+end
+local m1, m2, m3, m4 = many(Result.Ok(4))
+assert(m1 == 8 and m2 == 2 and m3 == 4 and m4 == 2)
+
+local closures = {}
+local function captured(list)
+    for i, r in ipairs(list) do
+        local kept = r?
+        closures[i] = function() kept += 1; return kept end
+    end
+end
+same(captured({ Result.Ok(1), Result.Ok(10), Result.Err("end") }), "Err", "end")
+assert(closures[1]() == 2 and closures[2]() == 11 and closures[1]() == 3)
+
+-- Coroutines and methods.
+local co = coroutine.wrap(function() return coroutine.yield(1)? end)
+assert(co() == 1)
+same(co(Result.Err("co")), "Err", "co")
+local object = { r = Result.Err("self") }
+function object:get() return self.r? end
+same(object:get(), "Err", "self")
+
+-- A `?` that returns runs the deferred calls, like `return`.
+local log = {}
+local function note(text) table.insert(log, text) end
+local function deferring(r)
+    defer note("outer")
+    for i = 1, 3 do
+        defer note(`loop {i}`)
+        if i == 2 then
+            defer note("branch")
+            local v = if i == 2 then r? else 0
+            note(`value {v}`)
+        end
+    end
+    return "end"
+end
+same(deferring(Result.Err("defer")), "Err", "defer")
+assert(table.concat(log, ", ") == "loop 1, branch, loop 2, outer", table.concat(log, ", "))
+log = {}
+assert(deferring(Result.Ok(5)) == "end")
+assert(table.concat(log, ", ") == "loop 1, value 5, branch, loop 2, loop 3, outer", table.concat(log, ", "))
+log = {}
+-- An argument is evaluated at the `defer`, and a function in a deferred
+-- block has a `?` of its own.
+local function defer_argument(r)
+    defer do note((function() return r? end)().__variant) end
+    defer note(r?)
+    note("body")
+end
+same(defer_argument(Result.Err("argument")), "Err", "argument")
+assert(table.concat(log, ", ") == "Err", table.concat(log, ", "))
+-- The value to return is fixed before the deferred calls run.
+local function reassigned(r)
+    defer do r = Result.Err("changed") end
+    r?
+end
+same(reassigned(Result.Err("kept")), "Err", "kept")
+
+-- Default values of destructured parameters belong to the function.
+local function defaults({ v = Result.Err("default")? }) return v end
+assert(defaults({ v = 1 }) == 1)
+same(defaults({}), "Err", "default")
+
+-- Anything that is not a Result is an error.
+enum Other { Ok(value), Err(error) }
+for _, bad in ipairs({ 1, "text", {}, Other.Ok(1), print }) do
+    local fine, message = pcall(function() return bad? end)
+    assert(not fine and message:find("'?' expects a Result, got ", 1, true) != nil, message)
+end
+local fine, message = pcall(function(nothing) return nothing? end)
+assert(not fine and message:find("got nil", 1, true) != nil, message)
+
+-- An enum of the same name hides the built-in one and works with `?`.
+do
+    enum Result { Ok(v), Err(e), Pending }
+    local function f(r) return r? + 1 end
+    assert(f(Result.Ok(1)) == 2)
+    assert(f(Result.Err("mine")).e == "mine")
+    assert(not pcall(f, Result.Pending))
+end
+
+print("result ok")

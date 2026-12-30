@@ -152,7 +152,7 @@ end
 function Resolver:expr(expr)
     local k = expr.kind
     local t = k.tag
-    if t == "Paren" then
+    if t == "Paren" or t == "Try" then
         self:expr(k.expr)
     elseif t == "Member" then
         self:expr(k.object)

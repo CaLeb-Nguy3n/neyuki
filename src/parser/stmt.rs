@@ -2,11 +2,12 @@
 
 use super::action_helper::ActionHelper;
 use super::case_pattern::parse_pattern_test;
-use super::expr::{parse_expr, parse_header_expr};
+use super::expr::{in_function, parse_expr, parse_header_expr, with_try_scope};
 use super::tokenizer::WordEngine;
 use super::types::{read_alias_type, read_field_type, read_type_annotation};
-use super::{BlockMark, Parser, is_reserved_name, reserved_word_error};
+use super::{BlockMark, Parser, TryScope, is_reserved_name, reserved_word_error};
 use crate::ast::expr::OPTIONAL_CHAIN_VALUE;
+use crate::ast::visitor::returns_through_try;
 use crate::ast::*;
 
 /// The hidden local that holds `a?.b` in `defer a?.b:m()`.
@@ -446,7 +447,9 @@ fn parse_defer(parser: &mut Parser) -> Result<Stmt, String> {
                 .get(parser.pos + 1)
                 .is_some_and(|t| t.kind == "symbol" && t.value == "{");
         parser.pos += usize::from(braces_follow);
-        let body = parse_body(parser, (!braces_follow).then_some("do"))?;
+        let body = with_try_scope(parser, TryScope::DeferBlock, |parser| {
+            parse_body(parser, (!braces_follow).then_some("do"))
+        })?;
         if let Some(err) = leaves_defer(parser, &body, line) {
             if !parser.recovering {
                 return Err(err);
@@ -463,6 +466,16 @@ fn parse_defer(parser: &mut Parser) -> Result<Stmt, String> {
         let deferred = if is_value || !is_call {
             None
         } else if is_optional_chain(&expr) {
+            // What the chain skips for nil is prepared in a function of its
+            // own, which a `?` would return from.
+            if let Expr::Call { callee, .. } = &expr
+                && let Expr::Function { body, .. } = callee.as_ref()
+                && returns_through_try(body)
+            {
+                return Err(format!(
+                    "[line {line}] '?' cannot be used inside a deferred optional chain: put its value in a local first"
+                ));
+            }
             prepare_optional_call(expr).map(|call| (call, true))
         } else {
             Some((expr, false))
@@ -1159,7 +1172,7 @@ pub fn parse_function(
     };
 
     let mut params = if parser.match_symbol("(") {
-        parse_param_list(parser)?
+        in_function(parser, parse_param_list)?
     } else {
         Vec::new()
     };
@@ -1175,7 +1188,10 @@ pub fn parse_function(
     };
 
     let body_braced = parser.check_symbol("{");
-    let body = with_prologue(prologue, parse_body(parser, None)?);
+    let body = with_prologue(
+        prologue,
+        in_function(parser, |parser| parse_body(parser, None))?,
+    );
     if body_braced {
         parser.braced_fn_lines.push(fn_line);
     }
@@ -1705,7 +1721,8 @@ fn parse_struct(parser: &mut Parser, exported: bool, at: usize) -> Result<Stmt, 
         };
         let has_default = parser.match_symbol("=");
         if has_default {
-            defaults.push(parse_expr(parser)?);
+            let scope = TryScope::StructDefault;
+            defaults.push(with_try_scope(parser, scope, parse_expr)?);
         }
         fields.push(StructField {
             name: field_name,
@@ -2565,7 +2582,9 @@ fn substitute_expr(expr: &mut Expr, from: &str, to: &Expr, id: NodeId) -> bool {
     }
     let mut found = false;
     match expr {
-        Expr::Paren { expr: inner, .. } | Expr::Unary { expr: inner, .. } => {
+        Expr::Paren { expr: inner, .. }
+        | Expr::Unary { expr: inner, .. }
+        | Expr::Try { expr: inner, .. } => {
             found |= substitute_expr(inner, from, to, id);
         }
         Expr::Interp { parts, .. } => {

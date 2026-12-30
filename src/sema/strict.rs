@@ -22,6 +22,7 @@ use crate::diagnostics::error_code::ErrorCode;
 use crate::diagnostics::span::Span;
 use crate::lsp::api::MemberSource;
 use crate::sema::analyzer::SemanticAnalyzer;
+use crate::sema::enums::RESULT;
 use crate::sema::modules::Qualified;
 use crate::sema::symbol::SymbolKind;
 use crate::sema::types::NeyukiType;
@@ -204,7 +205,8 @@ impl<'a> SemanticAnalyzer<'a> {
         !matches!(
             NeyukiType::from_ast_type(&TypeExpr::Named(name.to_string())),
             NeyukiType::Custom(_)
-        ) || self.scope_mgr.lookup_type(name).is_some()
+        ) || name == RESULT
+            || self.scope_mgr.lookup_type(name).is_some()
     }
 }
 

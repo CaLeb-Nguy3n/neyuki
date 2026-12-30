@@ -147,6 +147,7 @@ function TokenizerEngine:read_fast_symbol(): string
     local candidates = SYMBOLS[scanner:peek()]
     if candidates then
         for _, sym in ipairs(candidates) do
+            -- `a?..b` is `a?` and a concatenation.
             if scanner:starts_with(sym) and not (sym == "?." and scanner:starts_with("?..")) then
                 scanner:advance_bytes(#sym)
                 return sym

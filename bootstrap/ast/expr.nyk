@@ -28,6 +28,9 @@ enum Expr
     -- A call or `...` in parentheses, which yields exactly one value.
     -- Other parenthesized expressions need no node of their own.
     Paren(expr, id),
+    -- `expr?`: the value of a `Result.Ok`, or a return of the `Result.Err`
+    -- from the function it is written in.
+    Try(expr, id),
 end
 
 enum InterpPart

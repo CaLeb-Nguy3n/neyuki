@@ -67,6 +67,10 @@ export type Parser = {
     -- `f { ... }` calls `f` with a table everywhere else. Brackets,
     -- parentheses, table constructors and function bodies clear it.
     no_table_call: boolean,
+    -- What a `?` at the cursor would return from: "function", "top" outside
+    -- every function, "struct" in the default of a struct field, or "defer"
+    -- in a `defer` block.
+    try_scope: string,
 }
 
 local ParserMethods = {}
@@ -96,6 +100,7 @@ local function make(tokens: {any}, lex_error: string?): Parser
         pending = {},
         prologue = {},
         no_table_call = false,
+        try_scope = "top",
     }, ParserMethods)
 end
 
@@ -443,7 +448,9 @@ end
 
 -- A new parser over `source`, for the expressions in interpolated strings.
 function ParserMethods:spawn(source: string): Parser
-    return P.new(source)
+    local parser = P.new(source)
+    parser.try_scope = self.try_scope
+    return parser
 end
 
 -- Tokens --------------------------------------------------------------------------

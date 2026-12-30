@@ -130,6 +130,32 @@ end
 
 ExprP.parse_interp_parts = parse_interp_parts
 
+-- Whether a function with this body may return early through a `?`. A
+-- function called on the spot is a block of this one: one the user wrote is in
+-- a `Paren` if it has a `?` (see `parse_prefix_inner`).
+local function returns_through_try(body: {any}): boolean
+    local pending = { body }
+    while #pending > 0 do
+        local node = table.remove(pending)
+        local v = node.__variant
+        if v == "Try" then return true end
+        if v == "Call" and node.callee.__variant == "Function" then
+            table.insert(pending, node.callee.body)
+        end
+        if v != "Function" then
+            for key, value in pairs(node) do
+                -- Nodes hold every field by name and by position.
+                if type(value) == "table" and (v == nil or type(key) == "string") then
+                    table.insert(pending, value)
+                end
+            end
+        end
+    end
+    return false
+end
+
+ExprP.returns_through_try = returns_through_try
+
 local function parse_prefix_inner(parser)
     local start = parser:current_loc()
     if parser:check_keyword("function") then
@@ -140,6 +166,8 @@ local function parse_prefix_inner(parser)
         end
         parser:expect_keyword("function")
         parser:expect_symbol("(")
+        local try_scope = parser.try_scope
+        parser.try_scope = "function"
         local params = parser:parse_param_list()
         local prologue = parser.prologue
         parser.prologue = {}
@@ -149,6 +177,7 @@ local function parse_prefix_inner(parser)
         local close = parser:open_block(nil)
         local body = parser:parse_block_until(close)
         parser:close_block(close)
+        parser.try_scope = try_scope
         for i = #prologue, 1, -1 do
             table.insert(body, 1, prologue[i])
         end
@@ -172,10 +201,14 @@ local function parse_prefix_inner(parser)
         local inner = parse_precedence(parser)
         parser.no_table_call = saved_table_call
         parser:expect_symbol(")")
-        -- Parentheses cut a call or `...` down to its first value.
+        -- Parentheses cut a call or `...` down to its first value. A function
+        -- with a `?` keeps them too: called right here it would otherwise be
+        -- taken for a block of the function around it, like the ones made for
+        -- `if` expressions, and the `?` would return from that function.
         local expr = inner
         local v = inner.__variant
-        if v == "Call" or v == "MethodCall" or v == "Vararg" then
+        if v == "Call" or v == "MethodCall" or v == "Vararg"
+            or (v == "Function" and returns_through_try(inner.body)) then
             expr = Expr.Paren(inner, NodeId.next())
             parser:record_span(expr.id, start)
         end
@@ -274,6 +307,8 @@ ExprP.check_method_call = check_method_call
 
 -- `a?:m(`, the optional method call.
 local function check_optional_method_call(parser): boolean
+    -- The `:` of `case n if ok(n)?: f()` ends the case.
+    if parser.case_colon_pos == parser.pos + 1 then return false end
     local t1 = parser.tokens[parser.pos + 1]
     local t2 = parser.tokens[parser.pos + 2]
     local t3 = parser.tokens[parser.pos + 3]
@@ -283,11 +318,41 @@ local function check_optional_method_call(parser): boolean
         and t3 != nil and t3.kind == "symbol" and t3.value == "("
 end
 
+-- `expr?`, which ends the postfix chain: what is done with the value goes
+-- after parentheses, `(f()?).name`, because `f()?.name` is an optional chain.
+local function parse_try(parser, expr, start)
+    local line = parser:peek().line
+    if parser.try_scope == "top" then
+        parser:fail(`[line {line}] '?' returns from a function, so it can only be used inside one`)
+    elseif parser.try_scope == "struct" then
+        parser:fail(`[line {line}] '?' cannot be used in the default value of a struct field`)
+    elseif parser.try_scope == "defer" then
+        parser:fail(`[line {line}] '?' cannot leave a 'defer' block`)
+    end
+    parser:expect_symbol("?")
+    local next_tok = parser:peek()
+    local after = next_tok.value
+    if next_tok.kind == "symbol" and next_tok.line == line
+        and (after == "." or after == "[" or after == "(" or after == "?" or after == "?.") then
+        local hint = after == "[" and ", or '?.[' for an optional index" or ""
+        parser:fail(`[line {line}] '?' ends an expression, got '{after}' after it: write '(value?)' in parentheses to go on{hint}`)
+    end
+    local v = expr.__variant
+    if v == "Call" or v == "MethodCall" or v == "Vararg" then
+        expr = Expr.Paren(expr, NodeId.next())
+    end
+    local node = Expr.Try(expr, NodeId.next())
+    parser:record_span(node.id, start)
+    return node
+end
+
 parse_postfix = function(parser, expr)
     while true do
         local start = start_of(parser, expr)
         if parser:check_symbol("?.") or check_optional_method_call(parser) then
             return parser:parse_optional_chain(expr, start)
+        elseif parser:check_symbol("?") then
+            return parse_try(parser, expr, start)
         elseif parser:match_symbol(".") then
             local field = parser:expect_name()
             expr = Expr.Member(expr, field, NodeId.next())

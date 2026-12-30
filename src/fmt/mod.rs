@@ -1570,6 +1570,29 @@ mod tests {
     }
 
     #[test]
+    fn test_block_style_after_a_postfix_question_mark() {
+        let src = "local function f(r)\n    if r? then return 1 end\n    while g(r)? do h() end\n    for _, x in r? do h(x?) end\n    return if r? then (r?).a else r? ?? 1\nend\n";
+        let braced = format_source_styled(src, BlockStyle::Braces).unwrap();
+        assert_eq!(
+            braced,
+            "local function f(r) {\n    if r? { return 1 }\n    while g(r)? { h() }\n    for _, x in r? { h(x?) }\n    return if r? then (r?).a else r? ?? 1\n}\n"
+        );
+        assert_eq!(
+            format_source_styled(&braced, BlockStyle::ThenEnd).unwrap(),
+            src
+        );
+        assert_eq!(format_source(src).unwrap(), src);
+    }
+
+    #[test]
+    fn test_format_source_indents_blocks_after_a_postfix_question_mark() {
+        let input =
+            "local function f(r)\nif r? then\nlocal v = {\na = r?,\nb = r?.b,\n}\nend\nend\n";
+        let expected = "local function f(r)\n    if r? then\n        local v = {\n            a = r?,\n            b = r?.b,\n        }\n    end\nend\n";
+        assert_eq!(format_source(input).unwrap(), expected);
+    }
+
+    #[test]
     fn test_block_style_else_if_chain() {
         let braced = "if a {\n    x()\n} else if b {\n    y()\n} else {\n        z()\n}\n";
         let plain = format_source_styled(braced, BlockStyle::ThenEnd).unwrap();

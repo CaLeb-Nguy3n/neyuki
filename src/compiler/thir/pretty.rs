@@ -273,6 +273,11 @@ fn write_expr(out: &mut String, expr: &ThirExpr) {
             write_expr(out, inner);
             out.push(')');
         }
+        ThirExprKind::Try(inner) => {
+            out.push('(');
+            write_expr(out, inner);
+            out.push_str("?)");
+        }
         ThirExprKind::Member {
             object,
             field,

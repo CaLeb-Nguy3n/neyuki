@@ -16,6 +16,9 @@ use crate::sema::types::NeyukiType;
 struct ThirLowerer {
     ctx: TypeContext,
     next_id: u32,
+    /// Whether the function being lowered has a `?`, so it may also return a
+    /// `Result.Err`.
+    returns_early: bool,
 }
 
 impl ThirLowerer {
@@ -23,6 +26,7 @@ impl ThirLowerer {
         Self {
             ctx: TypeContext::new(),
             next_id: 0,
+            returns_early: false,
         }
     }
 
@@ -371,9 +375,18 @@ impl ThirLowerer {
                 variadic: p.variadic,
             });
         }
+        let outer_returns_early = std::mem::replace(&mut self.returns_early, false);
         let lowered_body = self.lower_block(body);
         let captures = self.ctx.exit_fn();
-        let effective_ret = declared_ret.unwrap_or_else(|| infer_body_return_type(&lowered_body));
+        let effective_ret = if self.returns_early {
+            NeyukiType::Any
+        } else {
+            declared_ret.unwrap_or_else(|| infer_body_return_type(&lowered_body))
+        };
+        // The `?` of a function called on the spot is one of the function
+        // around it (see `ValueBlock`). For any other function this only
+        // makes the type less precise.
+        self.returns_early |= outer_returns_early;
         (thir_params, lowered_body, captures, effective_ret)
     }
 
@@ -417,6 +430,11 @@ impl ThirLowerer {
             HirExprKind::Paren(inner) => {
                 let inner = self.lower_expr(inner);
                 (inner.ty.first_value(), ThirExprKind::Paren(Box::new(inner)))
+            }
+            HirExprKind::Try(inner) => {
+                self.returns_early = true;
+                let inner = self.lower_expr(inner);
+                (NeyukiType::Any, ThirExprKind::Try(Box::new(inner)))
             }
             HirExprKind::Member { object, field } => {
                 let obj = self.lower_expr(object);

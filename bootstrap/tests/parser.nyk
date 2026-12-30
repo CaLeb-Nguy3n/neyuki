@@ -72,6 +72,34 @@ describe("parser", function()
         end
     end)
 
+    it("parses a postfix question mark", function()
+        local function returned(source: string)
+            return parse(`local function f(...) return {source} end`)[1].body[1].values[1]
+        end
+        expect_tree(returned("a?"), Expr.Try(var("a"), id()))
+        for _, pair in ipairs({
+            { "-a?", "-(a?)" },
+            { "a? + b?", "(a?) + (b?)" },
+            { "a ^ b?", "a ^ (b?)" },
+            { "a? ?? b", "(a?) ?? b" },
+            { "a?..b", "(a?) .. b" },
+        }) do
+            expect_tree(returned(pair[1]), returned(pair[2]))
+        end
+        expect(returned("a ?? b").__variant):toBe("Binary")
+        expect(returned("a?.b").__variant):toBe("Call")
+
+        expect(contains(parse_err("local x = f()?"), "inside one")):toBe(true)
+        expect(contains(parse_err("print(`{f()?}`)"), "inside one")):toBe(true)
+        expect(contains(parse_err("local function f() struct S { a = g()? } end"), "struct field")):toBe(true)
+        expect(contains(parse_err("local function f() defer do g()? end end"), "cannot leave a 'defer' block")):toBe(true)
+        expect(contains(parse_err("local function f(a) defer a?.close(g()?) end"), "deferred optional chain")):toBe(true)
+        expect(contains(parse_err("local function f(a) return a?[1] end"), "'?.['")):toBe(true)
+        for _, after in ipairs({ "(1)", " ?", " ?.b" }) do
+            expect(contains(parse_err(`local function f(a) return a?{after} end`), "(value?)")):toBe(true)
+        end
+    end)
+
     it("parses a brace match and rejects mixed or unclosed blocks", function()
         expect(#parse("match x {\ncase 1: print(1)\ndefault: print(2)\n}\nprint(x)")):toBe(2)
         for _, source in ipairs({

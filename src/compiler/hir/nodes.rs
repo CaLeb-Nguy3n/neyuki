@@ -123,6 +123,8 @@ pub enum HirExprKind {
     Vararg,
     /// A call or `...` cut down to its first value.
     Paren(Box<HirExpr>),
+    /// `expr?` (see [`crate::ast::Expr::Try`]).
+    Try(Box<HirExpr>),
     Member {
         object: Box<HirExpr>,
         field: String,

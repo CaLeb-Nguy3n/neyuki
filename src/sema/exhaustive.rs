@@ -225,22 +225,10 @@ impl<'a> SemanticAnalyzer<'a> {
         self.diagnostics.push(diag);
     }
 
-    /// The enum declaration `name` refers to here (local or `mod.Enum`).
-    fn enum_named(&self, name: &str) -> Option<Rc<EnumDecl>> {
-        if let Some(decl) = self
-            .scope_mgr
-            .lookup(name)
-            .and_then(|s| s.enum_decl.clone())
-        {
-            return Some(decl);
-        }
-        name.contains('.')
-            .then(|| self.resolve_module_enum(name).map(|(_, decl)| decl))
-            .flatten()
-    }
-
     /// The enums the cases are about: the ones their patterns name, else the
-    /// only one in scope that has every variant written without its enum.
+    /// only one in scope that has every variant written without its enum. The
+    /// built-in `Result` counts only when it is named, since `case Ok(v)` may
+    /// as well be about an enum of another module.
     fn matched_enums(&self, decl: &MatchDecl) -> Vec<Rc<EnumDecl>> {
         let mut enums: Vec<Rc<EnumDecl>> = Vec::new();
         let mut bare = Vec::new();

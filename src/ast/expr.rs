@@ -72,6 +72,12 @@ pub enum Expr {
         expr: Box<Expr>,
         id: NodeId,
     },
+    /// `expr?`: the value of a `Result.Ok`, or a return of the `Result.Err`
+    /// from the function it is written in.
+    Try {
+        expr: Box<Expr>,
+        id: NodeId,
+    },
 }
 
 impl PartialEq for Expr {
@@ -167,6 +173,7 @@ impl PartialEq for Expr {
             ) => la == lb && oa == ob && ra == rb,
             (Expr::Table { entries: a, .. }, Expr::Table { entries: b, .. }) => a == b,
             (Expr::Paren { expr: a, .. }, Expr::Paren { expr: b, .. }) => a == b,
+            (Expr::Try { expr: a, .. }, Expr::Try { expr: b, .. }) => a == b,
             _ => false,
         }
     }
@@ -204,7 +211,8 @@ impl Expr {
             | Expr::Unary { id, .. }
             | Expr::Binary { id, .. }
             | Expr::Table { id, .. }
-            | Expr::Paren { id, .. } => *id,
+            | Expr::Paren { id, .. }
+            | Expr::Try { id, .. } => *id,
         }
     }
 
