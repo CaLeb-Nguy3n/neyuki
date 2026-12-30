@@ -1,4 +1,4 @@
-//! Writes `.nyc` bytecode files.
+//! Writes `.nykb` bytecode files.
 
 use crate::bytecode::format::BytecodeHeader;
 use crate::bytecode::instruction::Instruction;
@@ -658,6 +658,69 @@ fn write_proto(buf: &mut Vec<u8>, proto: &Proto, parent_source: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decodes every instruction row of the specification with the loader and
+    /// compares its name, operands and size.
+    #[test]
+    fn documentation_matches_the_format() {
+        let doc = include_str!("../../docs/bytecode_v4.md");
+        assert!(doc.contains(&format!("files of format {BYTECODE_VERSION},")));
+        let mut tags = Vec::new();
+        for line in doc.lines() {
+            let cells: Vec<&str> = line
+                .split(" | ")
+                .map(|c| c.trim_matches(['|', ' ', '`']))
+                .collect();
+            let &[tag, name, operands, ..] = cells.as_slice() else {
+                continue;
+            };
+            let Ok(tag) = tag.parse::<u8>() else {
+                continue;
+            };
+            if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                continue; // a table of something else
+            }
+            let mut bytes = vec![tag];
+            let mut fields = Vec::new();
+            for operand in operands.split(", ") {
+                let (field, kind) = operand.split_once(": ").unwrap();
+                let size = match kind {
+                    "u8" => 1,
+                    "u16" | "i16" => 2,
+                    "i32" => 4,
+                    other => panic!("unknown operand type {other} in: {line}"),
+                };
+                bytes.extend(std::iter::repeat_n(0, size));
+                fields.push(field);
+            }
+            let mut cursor = 0;
+            let inst = crate::bytecode::deserialize::read_instruction(
+                &bytes,
+                &mut cursor,
+                BYTECODE_VERSION,
+            )
+            .unwrap_or_else(|err| panic!("{err}: {line}"));
+            assert_eq!(cursor, bytes.len(), "operand sizes: {line}");
+            let shown = format!("{inst:?}");
+            let (shown_name, rest) = shown.split_once(" { ").unwrap();
+            let shown_fields: Vec<&str> = rest
+                .trim_end_matches(" }")
+                .split(", ")
+                .map(|f| f.split_once(": ").unwrap().0)
+                .collect();
+            assert_eq!((name, fields), (shown_name, shown_fields), "{line}");
+            tags.push(tag);
+        }
+        tags.sort_unstable();
+        let last = tags.len() as u8;
+        assert_eq!(tags, (1..=last).collect::<Vec<u8>>(), "each tag once");
+        let after = crate::bytecode::deserialize::read_instruction(
+            &[last + 1; 16],
+            &mut 0,
+            BYTECODE_VERSION,
+        );
+        assert!(after.is_err(), "tag {} is not documented", last + 1);
+    }
 
     #[test]
     fn test_magic_header_and_version() {

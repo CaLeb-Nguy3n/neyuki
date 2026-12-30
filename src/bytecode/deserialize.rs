@@ -194,7 +194,11 @@ fn read_constant(bytes: &[u8], cursor: &mut usize) -> Result<Constant, String> {
     }
 }
 
-fn read_instruction(bytes: &[u8], cursor: &mut usize, version: u8) -> Result<Instruction, String> {
+pub(super) fn read_instruction(
+    bytes: &[u8],
+    cursor: &mut usize,
+    version: u8,
+) -> Result<Instruction, String> {
     let tag = read_u8(bytes, cursor)?;
     if tag >= 75 && version < 9 {
         return Err(format!(

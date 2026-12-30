@@ -74,8 +74,6 @@ Statement       ::= BindingStmt
                   | ReturnStmt
                   | BreakStmt
                   | ContinueStmt
-                  | GotoStmt
-                  | LabelStmt
                   | TypeAliasStmt
                   | ExprStmt
 
@@ -193,8 +191,6 @@ EnumFieldList   ::= IDENTIFIER { "," IDENTIFIER }
 ReturnStmt      ::= "return" [ ExprList ]
 BreakStmt       ::= "break"
 ContinueStmt    ::= "continue"
-GotoStmt        ::= "goto" IDENTIFIER
-LabelStmt       ::= "::" IDENTIFIER "::"
 ExprStmt        ::= Expr
 
 ExprList        ::= Expr { "," Expr }
@@ -228,7 +224,7 @@ Precedence hierarchy from lowest to highest:
 
 ## 4. Formal Type System Specification
 
-Neyuki features a gradual, sound static type system with optional runtime enforcement.
+Neyuki has gradual static types: annotations are optional, checked before a program runs, and erased when it is compiled. The checker catches mistakes; it does not prove their absence. A value can have another type than its annotation says when it comes from `any` or an unannotated value, or when a table is changed through another name with a wider type, since tables are covariant (rule 7). `checktype` and `asserttype` check a value while the program runs.
 
 ### 4.1 Type Expressions Syntax
 ```ebnf
@@ -287,7 +283,7 @@ A `TypeAliasStmt` names a type for its scope (blocks scope aliases like locals; 
 6. **Structural Record Types**:
    - Record `R1 = { f1: T1, ..., fn: Tn, ... }` is a subtype of `R2 = { f1: U1, ..., fn: Un }` if for each field `fi` in `R2`, `R1` contains `fi` and `R1.fi <: R2.fi` (depth and width subtyping).
 7. **Array and Table Types**:
-   - `[T] <: [U]` if `T <: U` (covariant read).
+   - `[T] <: [U]` if `T <: U`. This is convenient but not safe for writes: a `{int}` passed as `{number | string}` can be given a string.
 8. **Function Types**:
    - `(A1, ..., An) -> R1 <: (B1, ..., Bn) -> R2` if and only if:
      - For all `i`, `Bi <: Ai` (contravariant parameters).
