@@ -53,6 +53,11 @@ unsafe fn field_at(
     val.copied().unwrap_or(NykVal::NIL)
 }
 
+/// The names of the fields in a struct's description.
+fn names(fields: &[NykVal]) -> impl Iterator<Item = NykVal> + '_ {
+    fields.as_chunks::<3>().0.iter().map(|&[name, ..]| name)
+}
+
 fn is_same(a: NykVal, b: NykVal) -> bool {
     a.tag == b.tag && a.raw == b.raw
 }
@@ -114,6 +119,14 @@ pub(crate) fn construct(structure: NykVal, given: NykVal, owned: bool) -> Option
             ..Table::default()
         })
     };
+    // A computed default runs code of the program, which could change the
+    // description, so the order of the fields is taken before.
+    let runs_code = missing.iter().any(|&(_, _, computed)| computed);
+    let order: Vec<NykVal> = if runs_code {
+        names(fields).collect()
+    } else {
+        Vec::new()
+    };
     let set_field = |name: NykVal, value: NykVal| {
         // SAFETY: the reference is gone before any other one is made.
         let table = unsafe { &mut *(instance.raw as usize as *mut Table) };
@@ -121,13 +134,14 @@ pub(crate) fn construct(structure: NykVal, given: NykVal, owned: bool) -> Option
             crate::fail(msg);
         }
     };
-    if missing.iter().any(|&(_, _, computed)| computed) {
-        // Keep `instance`, `structure`, and every queued field name and default
+    if runs_code {
+        // Keep `instance`, `structure`, every field name in `order` and every queued default
         // alive across computed default callbacks, even if a callback clears
         // `S.new`, detaches the metatable, or mutates `__struct` and collects.
-        let mut roots = Vec::with_capacity(2 + missing.len() * 2);
+        let mut roots = Vec::with_capacity(2 + order.len() + missing.len() * 2);
         roots.push(instance);
         roots.push(structure);
+        roots.extend(&order);
         for &(name, default, _) in &missing {
             roots.push(name);
             roots.push(default);
@@ -148,8 +162,96 @@ pub(crate) fn construct(structure: NykVal, given: NykVal, owned: bool) -> Option
         }
     }
     // SAFETY: as above.
-    unsafe {
-        (*(instance.raw as usize as *mut Table)).meta = Some(structure.raw as usize as *mut Table);
+    let made = unsafe { &mut *(instance.raw as usize as *mut Table) };
+    // The fields in the order of the declaration, whatever order they were
+    // given in, so that a place that reads one finds it where it found it in
+    // the last instance (see `Fields::arrange`).
+    if runs_code {
+        made.hash.arrange(order);
+    } else {
+        made.hash.arrange(names(fields));
     }
+    made.meta = Some(structure.raw as usize as *mut Table);
     Some(instance)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TAG_BOOL;
+
+    /// A struct `{ x, y = 5, z? }` as `lower_struct` describes it, without
+    /// its `__call`, which a plain construction does not run.
+    fn structure() -> NykVal {
+        let structure = args::table_of(Table::default());
+        let call = NykVal::int(0);
+        let mut description = Table::default();
+        for val in [
+            structure,
+            call,
+            NykVal::static_str(c"x"),
+            NykVal::int(0),
+            NykVal::new(TAG_BOOL, 0),
+            NykVal::static_str(c"y"),
+            NykVal::int(CONSTANT),
+            NykVal::int(5),
+            NykVal::static_str(c"z"),
+            NykVal::int(OPTIONAL),
+            NykVal::new(TAG_BOOL, 0),
+        ] {
+            description.push(val);
+        }
+        let mut meta = Table::default();
+        args::set_field(&mut meta, c"__call", call);
+        args::set_field(&mut meta, c"__struct", args::table_of(description));
+        let meta = args::table_of(meta);
+        // SAFETY: tables just made, which nothing else refers to.
+        unsafe {
+            (*(structure.raw as usize as *mut Table)).meta = Some(meta.raw as usize as *mut Table);
+        }
+        structure
+    }
+
+    /// The keys of `instance` in the order the generated code sees them.
+    fn keys(instance: NykVal) -> Vec<NykVal> {
+        // SAFETY: a table of this runtime.
+        let table = unsafe { table(instance) }.expect("a table");
+        table.hash.iter().map(|(key, _)| key).collect()
+    }
+
+    #[test]
+    fn instances_have_their_fields_in_declaration_order() {
+        let structure = structure();
+        let (x, y, z) = (
+            NykVal::static_str(c"x"),
+            NykVal::static_str(c"y"),
+            NykVal::static_str(c"z"),
+        );
+        // Keys with the same text as the declaration's, but other strings.
+        let given = |names: &[&str]| {
+            let mut table = Table::default();
+            for (n, name) in names.iter().enumerate() {
+                let _ = table.set(NykVal::string(name.as_bytes()), NykVal::int(n as i64 + 1));
+            }
+            args::table_of(table)
+        };
+        for owned in [true, false] {
+            // Given backwards, with the optional field.
+            let instance = construct(structure, given(&["z", "y", "x"]), owned).expect("made");
+            assert_eq!(keys(instance), [x, y, z]);
+            // The default comes before a field that was given.
+            let instance = construct(structure, given(&["z", "x"]), owned).expect("made");
+            assert_eq!(keys(instance), [x, y, z]);
+            // SAFETY: a table of this runtime.
+            let made = unsafe { table(instance) }.expect("a table");
+            assert_eq!(made.get(y), NykVal::int(5));
+            assert_eq!(made.get(x), NykVal::int(2));
+            assert!(made.meta.is_some());
+            // Without the optional field, the others keep their places.
+            let instance = construct(structure, given(&["x"]), owned).expect("made");
+            assert_eq!(keys(instance), [x, y]);
+        }
+        // A missing required field is left to `__call`.
+        assert!(construct(structure, given(&["y"]), true).is_none());
+    }
 }

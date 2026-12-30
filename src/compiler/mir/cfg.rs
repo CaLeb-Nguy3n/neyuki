@@ -251,4 +251,9 @@ pub struct MirBody {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MirProgram {
     pub main: MirBody,
+    /// The fields of each `struct` the module declares, in declaration
+    /// order, which is the order a native build keeps them in an instance
+    /// (see `Fields::arrange` in `crates/nyk_rt/src/fields.rs`), each with
+    /// whether it is optional: without a default, so often not there.
+    pub structs: Vec<Vec<(String, bool)>>,
 }

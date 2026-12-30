@@ -471,6 +471,16 @@ pub fn compile_source_to_mir(
     let thir_module = thir::lower_hir_to_thir(&hir_module);
     let mut mir_program = mir::lower_thir_to_mir(&thir_module, options.keep_locals);
     mir::optimize_mir(&mut mir_program, options.opt_level);
+    mir_program.structs = parsed
+        .matches
+        .structs()
+        .map(|(_, decl)| {
+            decl.fields
+                .iter()
+                .map(|f| (f.name.clone(), f.optional && !f.has_default))
+                .collect()
+        })
+        .collect();
     Ok(mir_program)
 }
 

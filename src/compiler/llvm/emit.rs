@@ -224,7 +224,7 @@ pub fn emit_llvm_program(
     emit_runtime_prelude(&mut out, options.runtime);
     out.push_str(&emit_string_constants(&collector.string_literals));
     out.push_str(&emit_bigint_caches(&collector.bigint_caches));
-    out.push_str(&emit_field_sites(collector.field_sites));
+    out.push_str(&emit_field_sites(&collector.field_sites));
     out.push_str(&asset_data);
     if options.runtime == RuntimeMode::Builtin {
         out.push_str(&emit_user_globals(&collector.user_globals));

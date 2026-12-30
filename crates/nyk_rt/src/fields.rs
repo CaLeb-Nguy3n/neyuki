@@ -292,6 +292,43 @@ impl Fields {
         Some(&mut self.entries_mut()[pos].val)
     }
 
+    /// Moves the entries of `keys`, which are distinct, to the front in that
+    /// order, skipping those that are not there, and gives each the key from
+    /// `keys` (the same text). The other entries follow in no particular
+    /// order. Returns how many were found.
+    ///
+    /// A struct instance has its fields in the order of the declaration this
+    /// way, however it was made, so that every place that reads one finds it
+    /// at the same position (see `structs.rs`).
+    pub fn arrange(&mut self, keys: impl IntoIterator<Item = NykVal>) -> usize {
+        let (mut next, mut moved) = (0, false);
+        for key in keys {
+            let entries = self.entries_mut();
+            let Some(at) = entries[next..]
+                .iter()
+                .position(|e| is_same(e.key, key))
+                .map(|at| at + next)
+            else {
+                continue;
+            };
+            entries.swap(next, at);
+            entries[next].key = key;
+            moved |= at != next;
+            next += 1;
+        }
+        // The same keys keep their hashes; only the positions changed.
+        if let Some(index) = self.index.as_mut().filter(|_| moved) {
+            index.slots.fill(0);
+            // SAFETY: the first `len` entries are initialized.
+            let entries =
+                unsafe { std::slice::from_raw_parts(self.entries.as_ptr(), self.len as usize) };
+            for (pos, entry) in entries.iter().enumerate() {
+                index.add(hash_of(entry.key), pos);
+            }
+        }
+        next
+    }
+
     /// Sets the value of `key`, which must not be nil.
     pub fn insert(&mut self, key: NykVal, val: NykVal) {
         match self.find(key) {
@@ -452,6 +489,43 @@ mod tests {
         }
         fields.clear();
         assert!(fields.is_empty() && fields.get(text(1)).is_none());
+    }
+
+    #[test]
+    fn arranged_keys_come_first_in_their_order() {
+        let keys: Vec<NykVal> = (0..12).map(text).collect();
+        for count in [3, 12] {
+            let mut fields = Fields::default();
+            // Backwards, with a key that is not arranged in between and
+            // the second key missing.
+            for n in (0..count).rev().filter(|&n| n != 1) {
+                fields.insert(text(n), NykVal::int(n as i64));
+                if n == count - 1 {
+                    fields.insert(NykVal::int(-1), NykVal::int(-1));
+                }
+            }
+            assert_eq!(fields.arrange(keys[..count].iter().copied()), count - 1);
+            let order: Vec<NykVal> = fields.iter().map(|(key, _)| key).collect();
+            let expected: Vec<NykVal> = keys[..count]
+                .iter()
+                .copied()
+                .filter(|&key| key != keys[1])
+                .chain([NykVal::int(-1)])
+                .collect();
+            // The very keys given, so that comparing pointers finds them.
+            assert_eq!(order, expected);
+            // An index, which twelve entries have, still finds every one.
+            for n in (0..count).filter(|&n| n != 1) {
+                assert_eq!(fields.get(text(n)), Some(NykVal::int(n as i64)));
+            }
+            assert_eq!(fields.get(NykVal::int(-1)), Some(NykVal::int(-1)));
+            assert_eq!(fields.get(text(1)), None);
+            assert_eq!(fields.remove(text(0)), Some(NykVal::int(0)));
+            assert_eq!(
+                fields.get(text(count - 1)),
+                Some(NykVal::int(count as i64 - 1))
+            );
+        }
     }
 
     #[test]

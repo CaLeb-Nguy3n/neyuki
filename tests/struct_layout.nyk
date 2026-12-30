@@ -1,0 +1,187 @@
+-- Native builds keep the fields of a struct instance in the order of the
+-- declaration, however the instance was made, and every place that reads or
+-- writes a field by name starts out looking where the declaration puts it.
+-- None of that may show: run by the VM's test suite and, natively, by
+-- tests/llvm_parity.rs.
+
+local function fails(f, message)
+    local ok, err = try(f)
+    assert(not ok and tostring(err):find(message, 1, true), message .. ": " .. tostring(err))
+end
+local function keys(t)
+    local out = {}
+    for k, _ in pairs(t) do out[#out + 1] = tostring(k) end
+    return table.concat(out, " ")
+end
+
+-- Hides the type of a value from the checker, which would reject on its own
+-- the mistakes made on purpose here.
+local function hide(...) return ... end
+
+local made = 0
+local function counted(value)
+    made += 1
+    return value
+end
+
+struct V { x: number, y: number, z: number = 0 }
+
+function V.sum(v) return v.x + v.y + v.z end
+
+-- One place reads instances made in every way there is.
+local function make(i)
+    local k = i % 7
+    if k == 0 then return V { x = i, y = 1, z = 2 } end
+    if k == 1 then return V { z = 2, y = 1, x = i } end
+    if k == 2 then return V { y = 1, x = i } end
+    if k == 3 then return V.new(i, 1, 2) end
+    if k == 4 then return V({ y = 1, x = i, z = 2 }) end
+    if k == 5 then
+        local given = { z = 2, x = i, y = 1 }
+        local v = V(given)
+        assert(v != given and keys(given) == "x y z" and getmetatable(given) == nil)
+        return v
+    end
+    local frozen = table.freeze({ y = 1, x = i })
+    local v = V(frozen)
+    assert(v != frozen and frozen.x == i and getmetatable(frozen) == nil)
+    return v
+end
+local function read(v) return v.x * 100 + v.y * 10 + v.z end
+local function bump(v) v.y = v.y + 1 end
+for round = 1, 3 do
+    for i = 1, 70 do
+        local v = make(i)
+        local z = if i % 7 == 2 or i % 7 == 6 then 0 else 2
+        assert(read(v) == i * 100 + 10 + z, tostring(v))
+        bump(v)
+        assert(v.y == 2 and v:sum() == i + 2 + z)
+        assert(keys(v) == "x y z", keys(v))
+        assert(tostring(v) == "V { x = " .. i .. ", y = 2, z = " .. z .. " }", tostring(v))
+        assert(V.is(v) and getmetatable(v) == V and table.length(v) == 3)
+    end
+end
+
+-- Sealing still holds, whatever the layout.
+local v = hide(V { y = 1, x = 2 })
+fails(function() v.w = 1 end, "struct V has no field 'w'")
+fails(function() return hide(V) { x = 1, y = 2, w = 3 } end, "unknown field 'w' for struct V")
+fails(function() return V { y = 2 } end, "missing field 'x' of struct V")
+assert(v.w == nil and v.sum == V.sum)
+
+-- Removing a field and setting it again moves it to the end.
+v.x = nil
+assert(v.x == nil and keys(v) == "y z" and read({ x = 0, y = v.y, z = v.z }) == 10)
+v.x = 5
+assert(v.x == 5 and read(v) == 510 and keys(v) == "x y z")
+bump(v)
+assert(v.y == 2 and v:sum() == 7)
+
+-- Optional fields: absent ones move the fields after them up.
+struct O { a: number, note: string?, b: number, extra: any?, c: number = counted(3) }
+local function sum_o(o) return o.a + o.b + o.c end
+local shapes = {
+    O { a = 1, b = 2 },
+    O { b = 2, note = "n", a = 1 },
+    O { extra = false, b = 2, a = 1 },
+    O.new(1, "n", 2, true),
+    O { c = 3, b = 2, a = 1, note = "n" },
+}
+assert(made == 4, "a computed default runs only when it is needed")
+for _ = 1, 3 do
+    for i, o in ipairs(shapes) do assert(sum_o(o) == 6, tostring(i)) end
+end
+assert(keys(shapes[1]) == "a b c" and keys(shapes[2]) == "a b c note")
+assert(keys(shapes[3]) == "a b c extra" and keys(shapes[4]) == "a b c extra note")
+local o = hide(shapes[1])
+o.note = "later"
+assert(o.note == "later" and keys(o) == "a b c note" and sum_o(o) == 6)
+o.note = nil
+assert(o.note == nil and keys(o) == "a b c")
+fails(function() o.other = 1 end, "struct O has no field 'other'")
+assert(tostring(shapes[3]) == "O { a = 1, b = 2, extra = false, c = 3 }", tostring(shapes[3]))
+
+-- Defaults run in the order of the declaration, after the given fields.
+local order = {}
+local function note(name, value)
+    order[#order + 1] = name
+    return value
+end
+struct D {
+    first: string = note("first", "1"),
+    given: string,
+    second: string = note("second", "2"),
+    gone: any = note("gone", nil),
+    third: { number } = note("third", { 3 }),
+}
+local d = D { given = note("given", "g") }
+assert(table.concat(order, ",") == "given,first,second,gone,third", table.concat(order, ","))
+assert(d.first == "1" and d.given == "g" and d.second == "2" and d.gone == nil and d.third[1] == 3)
+assert(keys(d) == "first given second third")
+d.gone = "now"
+assert(d.gone == "now" and keys(d) == "first given gone second third")
+
+-- Two structs with a field of the same name in different places, and a plain
+-- table, through one place.
+struct A { name: string, size: number }
+struct B { size: number, flag: boolean, name: string }
+local function size_of(t) return t.size end
+local function rename(t, name) t.name = name end
+local mixed = { A { size = 1, name = "a" }, B { name = "b", size = 2, flag = true }, { size = 3 } }
+for _ = 1, 3 do
+    local total = 0
+    for _, t in ipairs(mixed) do total += size_of(t) end
+    assert(total == 6)
+end
+for i, t in ipairs(mixed) do rename(t, "n" .. i) end
+assert(mixed[1].name == "n1" and mixed[2].name == "n2" and mixed[3].name == "n3")
+
+-- More fields than are searched one by one.
+struct Wide {
+    f1: number, f2: number, f3: number, f4: number, f5: number, f6: number,
+    f7: number, f8: number, f9: number, f10: number, f11: number = 11, f12: number?,
+}
+local wide = hide(Wide { f10 = 10, f9 = 9, f8 = 8, f7 = 7, f6 = 6, f5 = 5, f4 = 4, f3 = 3, f2 = 2, f1 = 1 })
+local function wide_sum(w)
+    return w.f1 + w.f2 + w.f3 + w.f4 + w.f5 + w.f6 + w.f7 + w.f8 + w.f9 + w.f10 + w.f11
+end
+assert(wide_sum(wide) == 66 and wide.f12 == nil)
+wide.f12 = 12
+wide.f1 = nil
+assert(wide.f12 == 12 and wide.f1 == nil and wide.f11 == 11 and table.length(wide) == 11)
+wide.f1 = 1
+assert(wide_sum(wide) == 66 and wide.f12 == 12)
+
+-- `__index` and `__newindex` of a struct whose metatable is changed.
+struct M { x: number }
+local seen = {}
+M.__index = function(_, k) return "missing " .. k end
+M.__newindex = function(t, k, val)
+    seen[#seen + 1] = k
+    rawset(t, k, val)
+end
+local m = hide(M { x = 1 })
+assert(m.x == 1 and m.other == "missing other")
+m.other = 2
+assert(m.other == 2 and seen[1] == "other")
+m.x = 3
+assert(m.x == 3 and #seen == 1)
+
+-- Instances made and read in coroutines, with collections in between.
+local co = coroutine.wrap(function(n)
+    local total = 0
+    for i = 1, n do
+        local p = make(i)
+        local junk = {}
+        for j = 1, 20 do junk[j] = { tostring(j) } end
+        coroutine.yield(read(p))
+        total += p.x
+    end
+    return total
+end)
+local got = co(30)
+for _ = 2, 30 do got = co() end
+assert(got == 3010)
+assert(co() == 465)
+
+print("ok")

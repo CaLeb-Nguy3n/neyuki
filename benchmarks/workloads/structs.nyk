@@ -1,0 +1,79 @@
+-- Struct construction, field reads and writes, and methods on struct instances.
+
+local mode = os.args()[1] ?? "default"
+assert(mode == "smoke" or mode == "default", "unknown mode: " .. tostring(mode))
+
+local rounds = 4000
+local built = 3000000
+local steps = 2000
+local expected = 4510016628133
+if mode == "smoke" then
+    rounds = 40
+    built = 30000
+    steps = 20
+    expected = 470966297
+end
+
+struct Vec3 { x: number, y: number, z: number = 0 }
+
+struct Particle { pos: Vec3, vel: Vec3, mass: number = 1, tag: string? }
+
+function Vec3.dot(a, b)
+    return a.x * b.x + a.y * b.y + a.z * b.z
+end
+
+-- The same struct, made four ways: the fields given in another order, a
+-- default left out, and positionally.
+local function make(i)
+    local k = i % 4
+    if k == 0 then
+        return Vec3 { x = i, y = 1, z = 2 }
+    elseif k == 1 then
+        return Vec3 { z = 2, y = 1, x = i }
+    elseif k == 2 then
+        return Vec3 { y = 1, x = i }
+    end
+    return Vec3.new(i, 1, 2)
+end
+
+-- Field reads and writes on instances made in different ways.
+local vectors = {}
+for i = 1, 1000 do
+    vectors[i] = make(i)
+end
+local sum = 0
+for _ = 1, rounds do
+    for i = 1, #vectors do
+        local v = vectors[i]
+        sum = sum + v.x + v.y + v.z
+        v.y = v.y + 1
+    end
+end
+
+-- Construction.
+for i = 1, built do
+    local v = make(i)
+    sum = sum + v.x + v.z
+end
+
+-- Nested structs and a method.
+local particles = {}
+for i = 1, 100 do
+    particles[i] = Particle {
+        vel = Vec3 { x = 1, y = 2, z = i },
+        pos = Vec3 { x = i, y = 0 },
+    }
+end
+for _ = 1, steps do
+    for i = 1, #particles do
+        local p = particles[i]
+        local pos, vel = p.pos, p.vel
+        pos.x = pos.x + vel.x * p.mass
+        pos.y = pos.y + vel.y
+        pos.z = pos.z + vel.z
+        sum = sum + pos:dot(vel) % 7
+    end
+end
+
+assert(sum == expected, string.format("structs(%s) expected %d, got %d", mode, expected, sum))
+print(string.format("structs(%d, %d, %d) = %d", rounds, built, steps, sum))

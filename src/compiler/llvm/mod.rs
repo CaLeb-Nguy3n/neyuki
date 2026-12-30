@@ -23,7 +23,7 @@ mod tests {
     use crate::compiler::hir::lower_ast;
     use crate::compiler::mir::{lower_thir_to_mir, optimize_mir};
     use crate::compiler::thir::lower_hir_to_thir;
-    use crate::compiler::{OptLevel, compile_source};
+    use crate::compiler::{OptLevel, compile_source, compile_source_to_llvm_ir};
 
     #[test]
     fn test_emit_llvm_ir_contains_entry_runtime_and_functions() {
@@ -402,5 +402,95 @@ print(fib(10))";
         );
         let main = function_body(&dyn_ll, "nyk_main");
         assert!(!main.contains(".direct("), "{}", main);
+    }
+
+    /// The position each place that reads or writes a field by name looks
+    /// at first, by the name.
+    fn field_site_seeds(ll: &str) -> Vec<(String, u32)> {
+        let text_of = |sym: &str| {
+            let line = ll
+                .lines()
+                .find(|l| l.starts_with(&format!("{} = ", sym)))
+                .unwrap_or_else(|| panic!("no {}", sym));
+            let text = line.split("c\"").nth(1).expect("a string constant");
+            let text = text.split('"').next().unwrap();
+            text.trim_end_matches("\\00").to_string()
+        };
+        let seed_of = |sym: &str| {
+            let line = ll
+                .lines()
+                .find(|l| l.starts_with(&format!("{} = internal global i32 ", sym)))
+                .unwrap_or_else(|| panic!("no {}", sym));
+            line.rsplit(' ').next().unwrap().parse::<u32>().unwrap()
+        };
+        // The name is a pointer into its constant, made just before.
+        let mut constants = std::collections::HashMap::new();
+        let mut seeds = Vec::new();
+        for line in ll.lines().filter(|l| l.starts_with("  ")) {
+            if let Some((tmp, rest)) = line.trim_start().split_once(" = getelementptr ")
+                && let Some(sym) = rest.split("ptr ").nth(1)
+            {
+                constants.insert(tmp, sym.split(',').next().unwrap());
+            }
+            if !line.contains("@__nyk_get_field(") && !line.contains("@__nyk_set_field(") {
+                continue;
+            }
+            let ptrs: Vec<&str> = line
+                .split("ptr ")
+                .skip(1)
+                .map(|p| p.split([',', ')']).next().unwrap())
+                .collect();
+            let [name, site] = ptrs[..2] else {
+                panic!("{}", line)
+            };
+            seeds.push((text_of(constants[name]), seed_of(site)));
+        }
+        seeds
+    }
+
+    #[test]
+    fn test_field_sites_start_where_the_structs_keep_the_field() {
+        let code = "\
+struct A { size: number, note: string?, kind: string, name: string }
+struct B { kind: string, size: number, flag: boolean, name: string }
+struct C { flag: boolean, size: number, name: string }
+local function f(t)
+    t.name = \"n\"
+    return t.size, t.flag, t.note, t.other
+end
+print(f({}))";
+        let ll = compile_source_to_llvm_ir(
+            code,
+            "t",
+            crate::compiler::Options::RUN,
+            &LlvmOptions {
+                runtime: RuntimeMode::Extern,
+                target: None,
+            },
+        )
+        .expect("compiles");
+        // The code that `struct` is lowered to reads fields too (its
+        // `__tostring` reads every one), so each name has places of its own
+        // there, which start where the ones in `f` do.
+        let mut seeds = std::collections::BTreeMap::<String, Vec<u32>>::new();
+        for (name, seed) in field_site_seeds(&ll) {
+            seeds.entry(name).or_default().push(seed);
+        }
+        for (name, seed) in [
+            // Two of the structs keep `flag`, at 2 and at 0: the first wins.
+            ("flag", 0),
+            // Where two of the three keep it.
+            ("name", 2),
+            // The optional field itself is there; `kind` takes its place
+            // when it is not.
+            ("note", 1),
+            ("kind", 0),
+            ("other", 0),
+            ("size", 1),
+            ("__index", 0),
+        ] {
+            let found = &seeds[name];
+            assert!(found.iter().all(|&s| s == seed), "{}: {:?}", name, found);
+        }
     }
 }

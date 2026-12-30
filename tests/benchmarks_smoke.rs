@@ -1,4 +1,4 @@
-//! Smoke-tests the Milestone 5 benchmark suite (`benchmarks/run.nyk` and all 7
+//! Smoke-tests the Milestone 5 benchmark suite (`benchmarks/run.nyk` and all 8
 //! workloads under `benchmarks/workloads/`) on the VM, and verifies native
 //! LLVM builds when LLVM tools are available (or when `NEYUKI_REQUIRE_LLVM=1`).
 
@@ -15,6 +15,7 @@ const EXPECTED_WORKLOADS: &[&str] = &[
     "sieve",
     "spectral_norm",
     "strings_json",
+    "structs",
     "tables_sort",
 ];
 

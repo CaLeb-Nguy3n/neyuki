@@ -4342,6 +4342,15 @@ fn table_fields_match_the_vm() {
 }
 
 #[test]
+fn struct_layout_matches_the_vm() {
+    check_extern_case(
+        "struct_layout",
+        include_str!("struct_layout.nyk"),
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
 fn number_constants_match_the_vm() {
     check_extern_case(
         "number_constants",

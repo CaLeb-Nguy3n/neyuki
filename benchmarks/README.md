@@ -13,6 +13,7 @@ Each script in `benchmarks/workloads/` validates its own deterministic checksum 
 | `nbody.nyk` | N-body orbital simulation with table fields and float math (Benchmarks Game) |
 | `sieve.nyk` | Sieve of Eratosthenes: integer loops and dense array indexing |
 | `spectral_norm.nyk` | Floating-point numerical loops (Benchmarks Game) |
+| `structs.nyk` | Struct construction (named, reordered, defaulted, positional), field reads and writes, nested structs and methods |
 | `strings_json.nyk` | String formatting/transforms and `json.encode`/`json.decode` roundtrips |
 | `tables_sort.nyk` | Hash table mutations, closures, and `table.sort` |
 

@@ -77,8 +77,12 @@ pub struct LlvmModuleCollector {
     /// The variable that keeps each integer literal beyond 64 bits, once
     /// `__nyk_bigint` has made it.
     pub bigint_caches: BTreeSet<String>,
-    /// How many places read or write a field by name (see `field_site`).
-    pub field_sites: usize,
+    /// For each place that reads or writes a field by name, the position
+    /// it looks at first (see `field_site`).
+    pub field_sites: Vec<u32>,
+    /// For each field name, how many of the program's structs have it at
+    /// each position (see `MirProgram::structs`).
+    field_slots: HashMap<String, BTreeMap<u32, usize>>,
     /// The symbol of each nested function, by module, scope and index.
     pub fn_names: HashMap<(usize, usize, usize), String>,
     /// Unique child scope ID allocated for each nested function.
@@ -97,7 +101,8 @@ impl LlvmModuleCollector {
             string_map: HashMap::new(),
             user_globals: BTreeSet::new(),
             bigint_caches: BTreeSet::new(),
-            field_sites: 0,
+            field_sites: Vec::new(),
+            field_slots: HashMap::new(),
             fn_names: HashMap::new(),
             child_scopes: HashMap::new(),
             direct_fns: HashMap::new(),
@@ -128,15 +133,46 @@ impl LlvmModuleCollector {
         format!("getelementptr inbounds (i8, ptr {sym}, i64 8)")
     }
 
-    /// The variable of one more place that reads or writes a field by name,
-    /// which remembers the position it last found it at.
-    fn field_site(&mut self) -> String {
-        self.field_sites += 1;
-        format!("@.site.{}", self.field_sites - 1)
+    /// The variable of one more place that reads or writes the field `name`,
+    /// which remembers the position it last found it at. It starts at the
+    /// position the structs of the program keep `name` at, so that the first
+    /// instance it sees is found there too.
+    fn field_site(&mut self, name: &str) -> String {
+        self.field_sites.push(self.field_slot(name).unwrap_or(0));
+        format!("@.site.{}", self.field_sites.len() - 1)
+    }
+
+    /// The position of the field `name` in an instance of a struct of the
+    /// program, with the optional fields before it left out: the one most
+    /// structs that have the field keep it at, the first of those on a tie,
+    /// or `None` when no struct has it.
+    pub fn field_slot(&self, name: &str) -> Option<u32> {
+        let slots = self.field_slots.get(name)?;
+        let most = slots.values().copied().max()?;
+        slots
+            .iter()
+            .find(|&(_, &count)| count == most)
+            .map(|(&slot, _)| slot)
     }
 
     /// Collects module `module` of the program (0 is the entry script).
     pub fn collect_program(&mut self, prog: &MirProgram, module: usize) {
+        for fields in &prog.structs {
+            // An optional field is taken to be left out, which moves the
+            // fields after it up by one.
+            let mut slot = 0u32;
+            for (name, optional) in fields {
+                *self
+                    .field_slots
+                    .entry(name.clone())
+                    .or_default()
+                    .entry(slot)
+                    .or_default() += 1;
+                if !optional {
+                    slot = slot.saturating_add(1);
+                }
+            }
+        }
         self.collect_body(&prog.main, module, 0);
         self.analyze_known_callees(&prog.main, module);
     }
@@ -1039,7 +1075,7 @@ impl<'a> FunctionEmitter<'a> {
             (self.field_name(&place.projections[last]), self.runtime)
         {
             let name = self.emit_string_ptr(&f);
-            let site = self.collector.field_site();
+            let site = self.collector.field_site(&f);
             let _ = writeln!(
                 self.out,
                 "  call void @__nyk_set_field(%NykVal {}, ptr {}, ptr {}, %NykVal {})",
@@ -1111,7 +1147,7 @@ impl<'a> FunctionEmitter<'a> {
     fn read_projection(&mut self, base: &str, proj: &Projection) -> String {
         if let (Some(f), RuntimeMode::Extern) = (self.field_name(proj), self.runtime) {
             let name = self.emit_string_ptr(&f);
-            let site = self.collector.field_site();
+            let site = self.collector.field_site(&f);
             let res = self.tmp();
             let _ = writeln!(
                 self.out,
@@ -2352,12 +2388,12 @@ pub fn emit_bigint_caches(caches: &BTreeSet<String>) -> String {
     out
 }
 
-pub fn emit_field_sites(count: usize) -> String {
+pub fn emit_field_sites(seeds: &[u32]) -> String {
     let mut out = String::new();
-    for n in 0..count {
-        let _ = writeln!(out, "@.site.{} = internal global i32 0", n);
+    for (n, seed) in seeds.iter().enumerate() {
+        let _ = writeln!(out, "@.site.{} = internal global i32 {}", n, seed);
     }
-    if count > 0 {
+    if !seeds.is_empty() {
         out.push('\n');
     }
     out

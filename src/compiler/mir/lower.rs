@@ -1698,5 +1698,6 @@ pub fn lower_thir_to_mir(thir: &ThirModule, keep_locals: bool) -> MirProgram {
             blocks: builder.blocks,
             functions: builder.functions,
         },
+        structs: Vec::new(),
     }
 }
