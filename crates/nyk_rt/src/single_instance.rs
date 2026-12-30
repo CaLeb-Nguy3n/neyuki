@@ -186,6 +186,8 @@ fn is_closing_io_err(err: &std::io::Error) -> bool {
         std::io::ErrorKind::BrokenPipe
             | std::io::ErrorKind::ConnectionReset
             | std::io::ErrorKind::ConnectionAborted
+            // What macOS reports for a socket whose other end is gone.
+            | std::io::ErrorKind::NotConnected
             | std::io::ErrorKind::UnexpectedEof
     );
     #[cfg(windows)]
@@ -1817,6 +1819,21 @@ mod tests {
         platform::wake_fd_for_test(&wake_write);
         handle.join().unwrap();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn a_closing_instance_is_not_an_error() {
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionReset,
+            ErrorKind::NotConnected,
+        ] {
+            assert!(super::is_closing_io_err(&Error::from(kind)), "{kind}");
+        }
+        assert!(!super::is_closing_io_err(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
     }
 
     #[test]
