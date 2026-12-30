@@ -151,7 +151,11 @@ pub(crate) fn builtin_sub(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, St
     if i > j {
         return Ok(vec![Value::str("")]);
     }
-    Ok(vec![bytes_to_string(&bytes[i - 1..j])])
+    // A character belongs to the slice when its first byte is in the range, so
+    // no slice cuts one in half and `s:sub(1, n) .. s:sub(n + 1)` is `s`.
+    let start = next_boundary(bytes, i - 1);
+    let end = next_boundary(bytes, j);
+    Ok(vec![bytes_to_string(&bytes[start..end])])
 }
 
 pub(crate) fn builtin_lower(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
@@ -237,6 +241,34 @@ struct Capture {
     len: isize,
 }
 
+/// The byte offset of the first character boundary at or after `pos`.
+fn next_boundary(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && is_continuation(bytes[pos]) {
+        pos += 1;
+    }
+    pos
+}
+
+/// Whether `byte` continues a UTF-8 character that an earlier byte started.
+fn is_continuation(byte: u8) -> bool {
+    byte & 0xC0 == 0x80
+}
+
+/// The character that starts at byte `pos`, which is inside `bytes`, and the
+/// offset after it.
+fn char_at(bytes: &[u8], pos: usize) -> (u32, usize) {
+    let lead = bytes[pos];
+    if lead < 0x80 {
+        return (u32::from(lead), pos + 1);
+    }
+    let end = next_boundary(bytes, pos + 1);
+    let code = std::str::from_utf8(&bytes[pos..end])
+        .ok()
+        .and_then(|s| s.chars().next())
+        .map_or(0xFFFD, u32::from);
+    (code, end)
+}
+
 struct MatchState<'a> {
     src: &'a [u8],
     pat: &'a [u8],
@@ -272,7 +304,7 @@ impl<'a> MatchState<'a> {
             if p >= self.pat.len() {
                 return Err("malformed pattern (ends with '%')".to_string());
             }
-            return Ok(p + 1);
+            return Ok(char_at(self.pat, p).1);
         }
         if c == b'[' {
             if self.pat_at(p) == b'^' {
@@ -296,10 +328,10 @@ impl<'a> MatchState<'a> {
             }
             return Ok(p + 1);
         }
-        Ok(p)
+        Ok(next_boundary(self.pat, p))
     }
 
-    fn match_bracket_class(&self, c: u8, p: usize, ec: usize) -> bool {
+    fn match_bracket_class(&self, c: u32, p: usize, ec: usize) -> bool {
         let mut p = p + 1;
         let mut sig = true;
         if self.pat[p] == b'^' {
@@ -308,78 +340,98 @@ impl<'a> MatchState<'a> {
         }
         while p < ec {
             if self.pat[p] == b'%' {
-                p += 1;
-                if match_class(c, self.pat[p]) {
+                let (class, next) = char_at(self.pat, p + 1);
+                if match_class(c, class) {
                     return sig;
                 }
-                p += 1;
-            } else if self.pat_at(p + 1) == b'-' && p + 2 < ec {
-                if self.pat[p] <= c && c <= self.pat[p + 2] {
+                p = next;
+                continue;
+            }
+            let (low, next) = char_at(self.pat, p);
+            if self.pat_at(next) == b'-' && next + 1 < ec {
+                let (high, after) = char_at(self.pat, next + 1);
+                if low <= c && c <= high {
                     return sig;
                 }
-                p += 3;
+                p = after;
             } else {
-                if self.pat[p] == c {
+                if low == c {
                     return sig;
                 }
-                p += 1;
+                p = next;
             }
         }
         !sig
     }
 
-    fn single_match(&self, s: usize, p: usize, ep: usize) -> bool {
+    /// The offset after the character at `s` if the pattern item at `p..ep`
+    /// matches it.
+    fn single_match(&self, s: usize, p: usize, ep: usize) -> Option<usize> {
         if s >= self.src.len() {
-            return false;
+            return None;
         }
-        let c = self.src[s];
-        match self.pat[p] {
+        let (c, next) = char_at(self.src, s);
+        let matched = match self.pat[p] {
             b'.' => true,
-            b'%' => match_class(c, self.pat[p + 1]),
+            b'%' => match_class(c, char_at(self.pat, p + 1).0),
             b'[' => self.match_bracket_class(c, p, ep - 1),
-            pc => pc == c,
-        }
+            _ => char_at(self.pat, p).0 == c,
+        };
+        matched.then_some(next)
     }
 
-    fn match_balance(&self, s: usize, p: usize) -> Result<Option<usize>, String> {
-        if p + 1 >= self.pat.len() {
-            return Err("malformed pattern (missing arguments to '%b')".to_string());
+    /// Matches `%b` at `s`, whose delimiters start at `p`. Returns the offsets
+    /// after the match and after the delimiters.
+    fn match_balance(&self, s: usize, p: usize) -> Result<Option<(usize, usize)>, String> {
+        let missing = || "malformed pattern (missing arguments to '%b')".to_string();
+        if p >= self.pat.len() {
+            return Err(missing());
         }
-        if s >= self.src.len() || self.src[s] != self.pat[p] {
+        let (open, p) = char_at(self.pat, p);
+        if p >= self.pat.len() {
+            return Err(missing());
+        }
+        let (close, p) = char_at(self.pat, p);
+        if s >= self.src.len() {
             return Ok(None);
         }
-        let open = self.pat[p];
-        let close = self.pat[p + 1];
+        let (first, mut s) = char_at(self.src, s);
+        if first != open {
+            return Ok(None);
+        }
         let mut cont = 1;
-        let mut s = s + 1;
         while s < self.src.len() {
-            let c = self.src[s];
+            let (c, next) = char_at(self.src, s);
+            s = next;
             if c == close {
                 cont -= 1;
                 if cont == 0 {
-                    return Ok(Some(s + 1));
+                    return Ok(Some((s, p)));
                 }
             } else if c == open {
                 cont += 1;
             }
-            s += 1;
         }
         Ok(None)
     }
 
     fn max_expand(&mut self, s: usize, p: usize, ep: usize) -> Result<Option<usize>, String> {
-        let mut i = 0usize;
-        while self.single_match(s + i, p, ep) {
-            i += 1;
+        let mut end = s;
+        while let Some(next) = self.single_match(end, p, ep) {
+            end = next;
         }
         loop {
-            if let Some(res) = self.do_match(s + i, ep + 1)? {
+            if let Some(res) = self.do_match(end, ep + 1)? {
                 return Ok(Some(res));
             }
-            if i == 0 {
+            if end == s {
                 return Ok(None);
             }
-            i -= 1;
+            // Back over one whole character.
+            end -= 1;
+            while end > s && is_continuation(self.src[end]) {
+                end -= 1;
+            }
         }
     }
 
@@ -388,10 +440,9 @@ impl<'a> MatchState<'a> {
             if let Some(res) = self.do_match(s, ep + 1)? {
                 return Ok(Some(res));
             }
-            if self.single_match(s, p, ep) {
-                s += 1;
-            } else {
-                return Ok(None);
+            match self.single_match(s, p, ep) {
+                Some(next) => s = next,
+                None => return Ok(None),
             }
         }
     }
@@ -474,9 +525,9 @@ impl<'a> MatchState<'a> {
                     break if s == self.src.len() { Some(s) } else { None };
                 }
                 b'%' if self.pat_at(p + 1) == b'b' => match self.match_balance(s, p + 2)? {
-                    Some(next) => {
+                    Some((next, after)) => {
                         s = next;
-                        p += 4;
+                        p = after;
                         continue;
                     }
                     None => break None,
@@ -487,8 +538,15 @@ impl<'a> MatchState<'a> {
                         return Err("missing '[' after '%f' in pattern".to_string());
                     }
                     let ep = self.class_end(p)?;
-                    let previous = if s == 0 { 0 } else { self.src[s - 1] };
-                    let current = self.src.get(s).copied().unwrap_or(0);
+                    let previous = match (0..s).rev().find(|&i| !is_continuation(self.src[i])) {
+                        Some(start) => char_at(self.src, start).0,
+                        None => 0,
+                    };
+                    let current = if s < self.src.len() {
+                        char_at(self.src, s).0
+                    } else {
+                        0
+                    };
                     if !self.match_bracket_class(previous, p, ep - 1)
                         && self.match_bracket_class(current, p, ep - 1)
                     {
@@ -510,26 +568,26 @@ impl<'a> MatchState<'a> {
                 _ => {
                     let ep = self.class_end(p)?;
                     let epc = self.pat_at(ep);
-                    if !self.single_match(s, p, ep) {
+                    let Some(next) = self.single_match(s, p, ep) else {
                         if epc == b'*' || epc == b'?' || epc == b'-' {
                             p = ep + 1;
                             continue;
                         }
                         break None;
-                    }
+                    };
                     match epc {
                         b'?' => {
-                            if let Some(res) = self.do_match(s + 1, ep + 1)? {
+                            if let Some(res) = self.do_match(next, ep + 1)? {
                                 break Some(res);
                             }
                             p = ep + 1;
                             continue;
                         }
-                        b'+' => break self.max_expand(s + 1, p, ep)?,
+                        b'+' => break self.max_expand(next, p, ep)?,
                         b'*' => break self.max_expand(s, p, ep)?,
                         b'-' => break self.min_expand(s, p, ep)?,
                         _ => {
-                            s += 1;
+                            s = next;
                             p = ep;
                             continue;
                         }
@@ -568,7 +626,15 @@ impl<'a> MatchState<'a> {
     }
 }
 
-fn match_class(c: u8, cl: u8) -> bool {
+/// Whether the character `c` is in the class `%cl`. The classes are ASCII, so
+/// other characters are only in the negated ones (`%S`, `%W`, ...).
+fn match_class(c: u32, cl: u32) -> bool {
+    let Ok(cl) = u8::try_from(cl) else {
+        return c == cl;
+    };
+    // 0xFF is in no ASCII class, like the characters it stands for.
+    let code = c;
+    let c = u8::try_from(c).unwrap_or(0xFF);
     let result = match cl.to_ascii_lowercase() {
         b'a' => c.is_ascii_alphabetic(),
         b'c' => c.is_ascii_control(),
@@ -580,7 +646,7 @@ fn match_class(c: u8, cl: u8) -> bool {
         b'u' => c.is_ascii_uppercase(),
         b'w' => c.is_ascii_alphanumeric(),
         b'x' => c.is_ascii_hexdigit(),
-        _ => return cl == c,
+        _ => return u32::from(cl) == code,
     };
     if cl.is_ascii_uppercase() {
         !result
@@ -625,7 +691,7 @@ fn find_aux(args: &[Value], find: bool) -> Result<Vec<Value>, String> {
     let anchor = pat.first() == Some(&b'^');
     let p = if anchor { 1 } else { 0 };
     let mut ms = MatchState::new(src, pat);
-    let mut s1 = init - 1;
+    let mut s1 = next_boundary(src, init - 1);
     loop {
         ms.reset();
         if let Some(e) = ms.do_match(s1, p)? {
@@ -636,7 +702,7 @@ fn find_aux(args: &[Value], find: bool) -> Result<Vec<Value>, String> {
             }
             return ms.push_captures(s1, e, true);
         }
-        s1 += 1;
+        s1 = next_boundary(src, s1 + 1);
         if anchor || s1 > src.len() {
             return Ok(vec![Value::NIL]);
         }
@@ -758,8 +824,9 @@ pub(crate) fn builtin_gsub(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, St
                 last_match = Some(e);
             }
             _ if pos < src.len() => {
-                out.push(src[pos]);
-                pos += 1;
+                let next = next_boundary(src, pos + 1);
+                out.extend_from_slice(&src[pos..next]);
+                pos = next;
             }
             _ => break,
         }
@@ -811,7 +878,7 @@ fn gmatch_step(_vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
         if anchor {
             break;
         }
-        start += 1;
+        start = next_boundary(src, start + 1);
     }
     state
         .borrow_mut()

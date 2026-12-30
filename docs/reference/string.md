@@ -2,7 +2,7 @@
 
 Text functions. Every string also has these as methods, so `s:upper()` is `string.upper(s)`. Strings are UTF-8 and indices are byte positions starting at 1; negative indices count from the end (`-1` is the last byte). `#s` and `string.len` count bytes, `string.count` counts characters.
 
-Patterns follow Lua: `.` any character, `%a` letters, `%d` digits, `%s` whitespace, `%w` letters and digits, `%p` punctuation, `%l`/`%u` lower and upper case (capitalized classes such as `%S` negate), `[set]` and `[^set]`, the quantifiers `*`, `+`, `-` (lazy) and `?`, the anchors `^` and `$`, captures `( )`, `%b()` for balanced pairs and `%f[set]` for frontiers. `%` escapes a special character.
+Patterns follow Lua: `.` any character, `%a` letters, `%d` digits, `%s` whitespace, `%w` letters and digits, `%p` punctuation, `%l`/`%u` lower and upper case (capitalized classes such as `%S` negate), `[set]` and `[^set]`, the quantifiers `*`, `+`, `-` (lazy) and `?`, the anchors `^` and `$`, captures `( )`, `%b()` for balanced pairs and `%f[set]` for frontiers. `%` escapes a special character. A pattern matches whole characters: `.`, a set and a literal such as `é` each match one character however many bytes it takes, and the ends of a range such as `[а-я]` are characters. The named classes are ASCII, so `é` is not in `%a` or `%w`, but it is in `%A` and `%W`. The positions that `find` and `()` give are still byte positions.
 
 ## string.len(s: string): number
 
@@ -18,10 +18,11 @@ print(#"héllo", string.count("héllo")) --> 6	5
 
 ## string.sub(s: string, i: number, j: number?): string
 
-The substring from byte `i` to byte `j` (default: the end), both inclusive.
+The substring from byte `i` to byte `j` (default: the end), both inclusive. A character that takes several bytes is never cut: it is in the substring when its first byte is in the range. So `s:sub(1, n) .. s:sub(n + 1)` is `s` for every `n`, and the result can be a few bytes longer than the range, or empty if the range holds only the later bytes of a character. To slice by characters use [`utf8.sub`](utf8.md), and for raw bytes a [`buffer`](buffer.md).
 
 ```lua
 print(("neyuki"):sub(1, 3), ("neyuki"):sub(-2)) --> ney	ki
+print(("héllo"):sub(1, 2), ("héllo"):sub(3))     --> hé	llo
 ```
 
 ## string.upper(s: string): string
@@ -38,7 +39,7 @@ print(("neyuki"):sub(1, 3), ("neyuki"):sub(-2)) --> ney	ki
 
 ## string.reverse(s: string): string
 
-`s` with its bytes in reverse order.
+`s` with its characters in reverse order.
 
 ## string.split(s: string, separator: string?): {string}
 

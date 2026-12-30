@@ -1,0 +1,62 @@
+-- Strings are UTF-8: slices and patterns never cut a character in half.
+local s = "héllo wörld, 日本語 🎉!"
+
+-- every split point puts the string back together
+for n = 0, #s + 1 do
+    local left, right = s:sub(1, n), s:sub(n + 1)
+    assert(left .. right == s, `split at {n}`)
+    assert(utf8.len(left) != nil and utf8.len(right) != nil, `valid halves at {n}`)
+end
+local pieces = {}
+for i = 1, #s do
+    pieces[i] = s:sub(i, i)
+end
+assert(table.concat(pieces) == s, "single-byte slices cover every character once")
+
+assert(("héllo"):sub(1, 2) == "hé", "the first byte decides")
+assert(("héllo"):sub(3) == "llo", "a later byte does not")
+assert(("héllo"):sub(3, 3) == "", "only the tail of a character")
+assert(("héllo"):sub(-4) == "llo", "negative start inside a character")
+assert(("héllo"):sub(-5, -4) == "é", "negative range")
+assert(("é"):sub(2) == "" and ("é"):sub(0) == "é" and ("é"):sub(5) == "", "edges")
+assert(("neyuki"):sub(2, 4) == "eyu", "ASCII is unchanged")
+
+-- `.` is one character
+assert(("日本語"):match(".") == "日", "one character")
+assert(("日本語"):match("^.(.)") == "本", "the second character")
+assert(("日本語"):match("(.)$") == "語", "the last character")
+local chars = {}
+for c in ("aé日🎉"):gmatch(".") do
+    chars[#chars + 1] = c
+end
+assert(table.concat(chars, "|") == "a|é|日|🎉", "gmatch by character")
+assert(select(2, ("aé日🎉"):gsub(".", "x")) == 4, "gsub counts characters")
+assert(("éa"):gsub(".", "x", 1) == "xa", "a limited gsub leaves whole characters")
+assert(("éé"):gsub("", "-") == "-é-é-", "empty matches fall between characters")
+
+-- sets, ranges, literals and quantifiers
+assert(("xéy"):match("[éü]") == "é", "a set of characters")
+assert(("xèy"):match("[éü]") == nil, "shares a byte with é but is not in the set")
+assert(("xéy"):match("[^x]") == "é", "a negated set")
+assert(("abc привет!"):match("[а-я]+") == "привет", "a range of characters")
+assert(("ab日c"):match("[b-日]+") == "b日c", "a range from ASCII")
+assert(("ééé!"):match("é*") == "ééé" and ("ééé!"):match("é+!") == "ééé!", "a repeated character")
+assert(("caf"):match("^café?$") == "caf" and ("café"):match("^café?$") == "café", "an optional one")
+assert(("日本語"):match("^(.-)語") == "日本", "lazy")
+assert(("日本語"):match("^(.*).$") == "日本", "greedy backs off by a character")
+assert(("é%"):match("%é%%") == "é%", "an escaped character")
+
+-- named classes are ASCII
+assert(("é"):match("%a") == nil and ("é"):match("%W") == "é" and ("é"):match("%S") == "é", "classes")
+
+-- %b, %f, back references and positions
+assert(("x«a«b»c»y"):match("%b«»") == "«a«b»c»", "balanced")
+assert(("été fin"):gsub("%f[%w]%w+", "<%0>") == "é<t>é <fin>", "frontier")
+assert(("éaé"):match("(.)a%1") == "é", "back reference")
+local from, to = ("aéb"):find("[é]")
+assert(from == 2 and to == 3, "find gives byte positions")
+assert(("aéb"):find(".", 3) == 4, "a start inside a character moves to the next one")
+assert(("aéb"):match("()b") == 4, "a position capture is a byte position")
+assert(#("("):rep(3):gsub("%(", "é") == 6, "a literal replacement")
+
+print("string utf-8 tests passed")
