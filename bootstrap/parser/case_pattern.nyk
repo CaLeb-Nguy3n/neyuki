@@ -156,7 +156,7 @@ local function parse_primary_inner(parser)
     end
 
     local line = tok.line
-    -- `defer` is a keyword already, so test the word and not its kind.
+    -- The words reserved for the future are read as names.
     if ErrorM.is_reserved_name("name", tok.value) then
         parser:fail(ErrorM.reserved_word_error(line, tok.value))
     end

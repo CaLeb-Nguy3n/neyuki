@@ -389,7 +389,23 @@ fn eliminate_dead_temps(body: &mut MirBody) -> bool {
                         }
                     }
                 }
+                StatementKind::Defer { values, trailing } => {
+                    for v in values {
+                        mark_operand_reads(v, &mut reads);
+                    }
+                    if let Some(source) = trailing {
+                        mark_spread_reads(source, &mut reads);
+                    }
+                }
+                StatementKind::HoldReturn { values, source, .. } => {
+                    for v in values {
+                        mark_operand_reads(v, &mut reads);
+                    }
+                    mark_spread_reads(source, &mut reads);
+                }
                 StatementKind::VarargMany(_)
+                | StatementKind::DeferBlock
+                | StatementKind::RunDefers
                 | StatementKind::DebugLocal { .. }
                 | StatementKind::DebugScopeEnd { .. } => {}
             }

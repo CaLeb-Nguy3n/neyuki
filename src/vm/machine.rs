@@ -4,6 +4,7 @@ use std::rc::{Rc, Weak};
 
 use crate::bytecode::proto::Proto;
 use crate::dap::DapSession;
+use crate::vm::defer::{Deferred, Unwinding};
 use crate::vm::frame::CallFrame;
 use crate::vm::gc::GcTracker;
 use crate::vm::hash::{FxHashMap, new_map, with_capacity};
@@ -45,6 +46,8 @@ pub struct CoroutineState {
     /// The protected calls the coroutine is suspended inside, outermost
     /// first, moved here from `VM::protected`.
     pub(crate) protected: Vec<ProtectedCall>,
+    /// Its pending deferred calls, moved here from `VM::defers`.
+    pub(crate) defers: Vec<Deferred>,
 }
 
 impl CoroutineState {
@@ -58,6 +61,7 @@ impl CoroutineState {
         std::iter::once(&self.func)
             .chain(&self.yield_values)
             .chain(self.protected.iter().filter_map(|p| p.handler.as_ref()))
+            .chain(self.defers.iter().flat_map(Deferred::values))
     }
 
     /// The register stack of the coroutine and of each protected call in it.
@@ -97,6 +101,12 @@ pub(crate) struct ProtectedCall {
     pub retc: u8,
     /// The message handler of an `xpcall`.
     pub handler: Option<Value>,
+    /// How many entries of `VM::defers`, from `VM::defer_floor`, are older
+    /// than the call.
+    pub defers: usize,
+    /// Set when the call is a deferred one, run because of this error, which
+    /// goes on afterwards.
+    pub unwinding: Option<Unwinding>,
 }
 
 /// A protected call that `resume` is asked to start.
@@ -193,6 +203,10 @@ pub struct VM {
     /// Set along with `is_yielding` by a `pcall` that wants `resume` to run
     /// its body.
     pub(crate) protect_request: Option<ProtectRequest>,
+    /// Calls waiting for a block to exit, those of every running coroutine
+    /// included. Those of the current one start at `defer_floor`.
+    pub(crate) defers: Vec<Deferred>,
+    pub(crate) defer_floor: usize,
     /// Active `debug.sethook` hook, if any.
     pub hook: Option<DebugHook>,
     /// True while a hook function itself runs: hooks never trigger hooks.
@@ -426,6 +440,8 @@ impl VM {
             protected: Vec::new(),
             protected_floor: 0,
             protect_request: None,
+            defers: Vec::new(),
+            defer_floor: 0,
             hook: None,
             in_hook: false,
             hook_countdown: 0,
@@ -564,6 +580,8 @@ impl VM {
         self.protected.clear();
         self.protected_floor = 0;
         self.protect_request = None;
+        self.defers.clear();
+        self.defer_floor = 0;
         // A chunk that panicked (the REPL keeps its VM across chunks) can
         // leave these mid-call; a new top-level run starts outside any.
         self.native_calls = 0;
@@ -578,7 +596,16 @@ impl VM {
         self.stack.resize(max_reg + 1, Value::NIL);
 
         self.frames.push(CallFrame::new(closure, 0));
-        self.catch_panics(|vm| vm.run())
+        self.catch_panics(|vm| {
+            vm.run().map_err(|err| {
+                if vm.defers.is_empty() {
+                    return err;
+                }
+                vm.frames.clear();
+                vm.close_upvalues(0);
+                vm.unwind_defers(0, err)
+            })
+        })
     }
 
     /// Runs a whole program: the main chunk, then every task it left
@@ -721,6 +748,9 @@ impl VM {
             gc.mark_value(&hook.func);
         }
         for v in &self.returned {
+            gc.mark_value(v);
+        }
+        for v in self.defers.iter().flat_map(Deferred::values) {
             gc.mark_value(v);
         }
         gc.mark_value(&self.string_lib);

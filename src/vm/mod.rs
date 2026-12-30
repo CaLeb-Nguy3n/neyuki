@@ -1,6 +1,7 @@
 pub mod buffer;
 pub mod builtins;
 pub mod call;
+pub mod defer;
 pub mod frame;
 pub mod gc;
 pub mod hash;

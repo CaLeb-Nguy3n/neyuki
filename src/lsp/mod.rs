@@ -1599,7 +1599,7 @@ fn collect_symbols_from_stmts(
             crate::ast::Stmt::Repeat { body, .. } => {
                 collect_symbols_from_stmts(body, spans, matches, out);
             }
-            crate::ast::Stmt::Expr { expr, .. } => {
+            crate::ast::Stmt::Expr { expr, .. } | crate::ast::Stmt::Defer { call: expr, .. } => {
                 collect_symbols_from_expr(expr, spans, matches, out);
             }
             crate::ast::Stmt::Assign { value, .. } => {

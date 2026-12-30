@@ -2,13 +2,14 @@
 
 // Magic bytes at the start of compiled bytecode binary
 pub const MAGIC: &[u8; 7] = b"neyuki!";
-/// Oldest bytecode format version this VM still decodes. Formats 7 and 8 only
+/// Oldest bytecode format version this VM still decodes. Formats 7 to 10 only
 /// append opcodes (7: immediate integer ops, tags 55..=65; 8: constant-operand
-/// super-instructions `AddK`..`GeK`, tags 66..=74) without altering any older
-/// opcode or prototype layout, so v6 and v7 `.nykb` files stay loadable. The
+/// super-instructions `AddK`..`GeK`, tags 66..=74; 9: `IDivK` and `ModK`, tags
+/// 75 and 76; 10: `defer`, tags 77..=80) without altering any older opcode or
+/// prototype layout, so v6 to v9 `.nykb` files stay loadable. The
 /// deserializer rejects a tag newer than the file's declared version.
 pub const MIN_SUPPORTED_BYTECODE_VERSION: u8 = 6;
-pub const BYTECODE_VERSION: u8 = 9;
+pub const BYTECODE_VERSION: u8 = 10;
 
 #[inline]
 pub fn is_supported_version(version: u8) -> bool {

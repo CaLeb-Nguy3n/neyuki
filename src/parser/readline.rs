@@ -759,6 +759,12 @@ impl Scanner {
             }
         }
 
+        if self.prev == "defer" {
+            self.blocks.push(OpenBlock::BraceBlock { brace_depth });
+            self.depths.brace += 1;
+            return;
+        }
+
         // Not in a block header: this `{` opens a table, struct literal /
         // table-call (`Vector { x = 1 }`), destructuring pattern, or type.
         self.note_expr_if_value();
@@ -1226,7 +1232,7 @@ impl Scanner {
                     self.note_expr_if_value();
                 }
             }
-            "local" | "const" | "global" | "return" | "break" | "continue" => {
+            "local" | "const" | "global" | "return" | "break" | "continue" | "defer" => {
                 self.pop_completed_expr_ifs();
             }
             "and" | "or" => {
@@ -1286,6 +1292,7 @@ fn is_statement_keyword(word: &str) -> bool {
             | "then"
             | "break"
             | "continue"
+            | "defer"
     )
 }
 
@@ -1299,6 +1306,7 @@ fn is_type_stop_keyword(word: &str) -> bool {
             | "elseif"
             | "until"
             | "return"
+            | "defer"
             | "local"
             | "const"
             | "global"
@@ -1497,6 +1505,7 @@ fn looks_like_match_header(chars: &[char], i: usize) -> bool {
                 | "repeat"
                 | "break"
                 | "continue"
+                | "defer"
         );
     }
     false
@@ -1588,6 +1597,21 @@ mod tests {
                 status = engine.feed_line(line);
             }
             assert_eq!(status, ChunkStatus::Complete, "{chunk:?}");
+        }
+    }
+
+    #[test]
+    fn test_readline_defer() {
+        let mut engine = ReadLineEngine::new();
+        assert_eq!(engine.feed_line("defer f()\n"), ChunkStatus::Complete);
+        engine.take_chunk();
+        for (open, close) in [("defer do\n", "end\n"), ("defer {\n", "}\n")] {
+            let status = engine.feed_line(open);
+            assert!(matches!(status, ChunkStatus::Incomplete { .. }), "{open}");
+            let status = engine.feed_line("f()\n");
+            assert!(matches!(status, ChunkStatus::Incomplete { .. }), "{open}");
+            assert_eq!(engine.feed_line(close), ChunkStatus::Complete, "{open}");
+            engine.take_chunk();
         }
     }
 

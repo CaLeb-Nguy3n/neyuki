@@ -1,0 +1,595 @@
+-- `defer`: calls that run when the block they are in exits.
+
+local coroutine = require("@neyuki/coroutine")
+local table = require("@neyuki/table")
+local task = require("@neyuki/task")
+
+local log = {}
+
+local function note(what)
+    log[#log + 1] = tostring(what)
+end
+
+local function take()
+    local all = table.concat(log, " ")
+    log = {}
+    return all
+end
+
+local function expect(want, what)
+    local got = take()
+    assert(got == want, `{what}: expected '{want}', got '{got}'`)
+end
+
+-- ORDER AND BLOCKS -----------------------------------------------------------
+
+do
+    defer note("first")
+    defer note("second")
+    defer do
+        note("third")
+        note("fourth")
+    end
+    note("body")
+end
+expect("body third fourth second first", "reverse order")
+
+do
+    defer note("outer")
+    do
+        defer note("inner")
+        note("in")
+    end
+    note("out")
+end
+expect("in inner out outer", "nested blocks")
+
+if true then
+    defer note("deferred")
+    note("then")
+end
+note("after")
+expect("then deferred after", "if")
+
+-- A defer that is not reached does not run.
+local function early(leave)
+    defer note("a")
+    if leave then
+        return "left"
+    end
+    defer note("b")
+    return "stayed"
+end
+assert(early(true) == "left")
+expect("a", "unreached defer")
+assert(early(false) == "stayed")
+expect("b a", "reached defer")
+
+-- LOOPS ----------------------------------------------------------------------
+
+for i = 1, 5 do
+    defer note("d" .. i)
+    if i == 2 then
+        continue
+    end
+    if i == 4 then
+        break
+    end
+    note(i)
+end
+expect("1 d1 d2 3 d3 d4", "numeric for")
+
+for _, v in ipairs({ "x", "y" }) do
+    defer note("end " .. v)
+    note(v)
+end
+expect("x end x y end y", "generic for")
+
+do
+    local n = 0
+    while n < 3 do
+        n += 1
+        defer note("w" .. n)
+        if n == 2 then
+            break
+        end
+    end
+    expect("w1 w2", "while")
+end
+
+do
+    -- The condition still sees the block's locals, so the calls run after it.
+    local n = 0
+    repeat
+        n += 1
+        local done = n >= 3
+        defer note("r" .. n)
+        if n == 2 then
+            continue
+        end
+        note("body" .. n)
+    until (function()
+        note("until")
+        return done
+    end)()
+    expect("body1 until r1 until r2 body3 until r3", "repeat")
+end
+
+do
+    -- Leaving several blocks at once runs those of each, innermost first.
+    for i = 1, 2 do
+        defer note("loop" .. i)
+        do
+            defer note("block")
+            if i == 1 then
+                defer note("if")
+                continue
+            end
+            break
+        end
+    end
+    expect("if block loop1 block loop2", "break out of nested blocks")
+end
+
+-- RETURN ---------------------------------------------------------------------
+
+local function counter()
+    local n = 1
+    defer do
+        n = 100
+        note("n" .. n)
+    end
+    return n
+end
+assert(counter() == 1, "the result is fixed before the calls run")
+expect("n100", "return of a captured local")
+
+local function three()
+    return 1, nil, 3
+end
+
+local function forward()
+    defer note("outer")
+    do
+        defer note("inner")
+        return "first", three()
+    end
+end
+do
+    local a, b, c, d, e = forward()
+    assert(a == "first" and b == 1 and c == nil and d == 3 and e == nil)
+    assert(select("#", forward()) == 4)
+    expect("inner outer inner outer", "return f()")
+end
+
+local function varargs(...)
+    defer do
+        note(select("#", ...))
+        three()
+    end
+    return ...
+end
+assert(select("#", varargs(nil, nil, nil)) == 3)
+assert(select("#", varargs()) == 0)
+expect("3 0", "return ...")
+
+local function none()
+    defer note("none")
+    return
+end
+assert(none() == nil)
+expect("none", "return without values")
+
+-- `return f()` runs `f` before the deferred calls.
+local function tail()
+    defer note("after f")
+    return (function()
+        note("f")
+        return "r"
+    end)()
+end
+assert(tail() == "r")
+expect("f after f", "tail call")
+
+-- WHAT IS EVALUATED WHEN -----------------------------------------------------
+
+do
+    local v = "old"
+    local f = note
+    defer f(v)
+    defer do
+        note("block sees " .. v)
+    end
+    v = "new"
+    f = nil
+end
+expect("block sees new old", "arguments are evaluated at the defer")
+
+do
+    local obj = { name = "obj" }
+    function obj:close(how)
+        note(self.name .. " " .. how)
+    end
+    local which = obj
+    defer which:close("closed")
+    which = { name = "other" }
+end
+expect("obj closed", "method call")
+
+do
+    local missing = nil
+    local present = {
+        name = "p",
+        close = function(how)
+            note("closed " .. tostring(how))
+        end,
+    }
+    function present:stop(how)
+        note(self.name .. " stopped " .. how)
+    end
+    defer missing?.close(note("not evaluated"))
+    defer present?.close("plain")
+    defer missing?:stop("no")
+    defer present?:stop("yes")
+end
+expect("p stopped yes closed plain", "optional calls")
+
+do
+    defer note(three())
+    local function all(...)
+        note(select("#", ...))
+    end
+    defer all("x", three())
+    defer all(table.unpack({ 1, 2 }))
+end
+expect("2 4 1", "multiple arguments")
+
+do
+    local callable = setmetatable({}, {
+        __call = function(_, v)
+            note("called " .. v)
+        end,
+    })
+    defer callable("table")
+end
+expect("called table", "callable table")
+
+do
+    local ok, err = pcall(function()
+        local f = nil
+        defer note("kept")
+        defer f()
+        note("not reached")
+    end)
+    assert(not ok and string.find(err, "attempt to defer a call to a nil value", 1, true), err)
+    expect("kept", "deferring nil")
+end
+
+-- Calls can defer calls of their own.
+do
+    defer do
+        defer note("inner end")
+        note("inner")
+    end
+    note("body")
+end
+expect("body inner inner end", "defer in a defer")
+
+do
+    defer do
+        for i = 1, 3 do
+            if i == 2 then
+                break
+            end
+            note(i)
+        end
+    end
+end
+expect("1", "a loop in a defer can be left")
+
+-- ERRORS ---------------------------------------------------------------------
+
+do
+    local ok, err = pcall(function()
+        defer note("one")
+        do
+            defer note("two")
+            error("boom")
+        end
+    end)
+    assert(not ok and string.find(err, "boom", 1, true), err)
+    expect("two one", "error")
+end
+
+do
+    -- Through several functions.
+    local function deep(n)
+        defer note(n)
+        if n == 0 then
+            error("deep")
+        end
+        deep(n - 1)
+    end
+    assert(not pcall(deep, 3))
+    expect("0 1 2 3", "error through calls")
+end
+
+do
+    -- A runtime error, and one from a native.
+    assert(not pcall(function()
+        defer note("arith")
+        local x = nil
+        return x + 1
+    end))
+    assert(not pcall(function()
+        defer note("native")
+        table.sort({ 3, 2, 1 }, function(a, b)
+            defer note("compare")
+            error("no order")
+        end)
+    end))
+    expect("arith compare native", "runtime errors")
+end
+
+do
+    -- An error in a deferred call replaces the one it runs for.
+    local ok, err = pcall(function()
+        defer note("last")
+        defer error("second")
+        defer note("middle")
+        error("first")
+    end)
+    assert(not ok and string.find(err, "second", 1, true), err)
+    expect("middle last", "error in a defer while unwinding")
+
+    ok, err = pcall(function()
+        defer note("last")
+        defer error("only")
+        return "fine"
+    end)
+    assert(not ok and string.find(err, "only", 1, true), err)
+    expect("last", "error in a defer")
+end
+
+do
+    -- One that catches its own errors changes nothing.
+    local ok, err = pcall(function()
+        defer do
+            pcall(error, "hidden")
+        end
+        error("shown")
+    end)
+    assert(not ok and string.find(err, "shown", 1, true), err)
+end
+
+do
+    -- The handler sees the state after the calls.
+    local ok, res = xpcall(function()
+        defer note("cleanup")
+        error("bad")
+    end, function(err)
+        note("handler")
+        return "handled"
+    end)
+    assert(not ok and res == "handled")
+    expect("cleanup handler", "xpcall")
+end
+
+do
+    local function leaves()
+        defer note("kept")
+        error("x")
+    end
+    defer note("outer stays")
+    assert(not pcall(leaves))
+    note("caught")
+end
+expect("kept caught outer stays", "only what the error skipped runs")
+
+-- COROUTINES -----------------------------------------------------------------
+
+do
+    local co = coroutine.create(function(a)
+        defer do
+            note("got " .. tostring(coroutine.yield("in defer")))
+        end
+        defer coroutine.yield("direct")
+        note(a)
+        return "result", 2
+    end)
+    local ok, v = coroutine.resume(co, "start")
+    assert(ok and v == "direct")
+    ok, v = coroutine.resume(co)
+    assert(ok and v == "in defer")
+    local two
+    ok, v, two = coroutine.resume(co, "resumed")
+    assert(ok and v == "result" and two == 2)
+    assert(coroutine.status(co) == "dead")
+    expect("start got resumed", "yield in a defer")
+end
+
+do
+    -- While an error unwinds.
+    local co = coroutine.create(function()
+        defer note("outermost")
+        local ok, err = pcall(function()
+            defer note("last")
+            defer do
+                note(coroutine.yield("a"))
+                note(coroutine.yield("b"))
+            end
+            error("kept")
+        end)
+        assert(not ok and string.find(err, "kept", 1, true), err)
+        note("caught")
+        defer coroutine.yield("c")
+        error("final")
+    end)
+    local _, v = coroutine.resume(co)
+    assert(v == "a")
+    _, v = coroutine.resume(co, 1)
+    assert(v == "b")
+    _, v = coroutine.resume(co, 2)
+    assert(v == "c")
+    local ok, err = coroutine.resume(co)
+    assert(not ok and string.find(err, "final", 1, true), tostring(err))
+    expect("1 2 last caught outermost", "yield while an error unwinds")
+end
+
+do
+    -- Each coroutine has its own.
+    local function worker(name)
+        return coroutine.create(function()
+            defer note(name .. " done")
+            coroutine.yield()
+            defer note(name .. " late")
+            coroutine.yield()
+        end)
+    end
+    local a, b = worker("a"), worker("b")
+    defer note("main")
+    coroutine.resume(a)
+    coroutine.resume(b)
+    coroutine.resume(a)
+    coroutine.resume(b)
+    coroutine.resume(b)
+    coroutine.resume(a)
+end
+expect("b late b done a late a done main", "interleaved coroutines")
+
+do
+    -- A comparator cannot yield, and neither can what it defers.
+    local co = coroutine.create(function()
+        table.sort({ 2, 1 }, function(a, b)
+            defer coroutine.yield()
+            error("compare")
+        end)
+    end)
+    local ok, err = coroutine.resume(co)
+    assert(not ok and string.find(err, "yield across", 1, true), tostring(err))
+end
+
+do
+    -- Closing one that is not finished runs its calls.
+    local captured = "early"
+    local co = coroutine.create(function()
+        defer note("outer")
+        do
+            local mine = "mine"
+            defer do
+                note(captured .. " " .. mine)
+            end
+            mine = "changed"
+            coroutine.yield()
+        end
+    end)
+    coroutine.resume(co)
+    captured = "late"
+    assert(coroutine.close(co) == true)
+    assert(coroutine.status(co) == "dead")
+    expect("late changed outer", "close")
+    assert(coroutine.close(co) == true)
+    expect("", "close again")
+
+    co = coroutine.create(function()
+        defer note("still runs")
+        defer error("in close")
+        coroutine.yield()
+    end)
+    coroutine.resume(co)
+    local ok, err = coroutine.close(co)
+    assert(ok == false and string.find(err, "in close", 1, true), tostring(err))
+    expect("still runs", "error in close")
+
+    co = coroutine.create(function()
+        defer note("after")
+        defer coroutine.yield()
+        coroutine.yield()
+    end)
+    coroutine.resume(co)
+    ok, err = coroutine.close(co)
+    assert(ok == false and string.find(err, "attempt to yield", 1, true), tostring(err))
+    expect("after", "yield in close")
+
+    -- Never started: nothing was deferred.
+    co = coroutine.create(function()
+        defer note("never")
+    end)
+    assert(coroutine.close(co) == true)
+    expect("", "close before the start")
+end
+
+do
+    -- Closed while a deferred call is suspended, and inside a pcall.
+    local co = coroutine.create(function()
+        defer note("outer")
+        pcall(function()
+            defer note("protected")
+            defer coroutine.yield("waiting")
+            error("lost")
+        end)
+        note("not reached")
+    end)
+    local _, v = coroutine.resume(co)
+    assert(v == "waiting")
+    assert(coroutine.close(co) == true)
+    expect("protected outer", "close during a deferred call")
+end
+
+do
+    local t = task.spawn(function()
+        defer note("cancelled")
+        task.wait(1000)
+    end)
+    task.cancel(t)
+    expect("cancelled", "task.cancel")
+
+    t = task.spawn(function()
+        defer error("cancel failed")
+        task.wait(1000)
+    end)
+    local ok, err = pcall(task.cancel, t)
+    assert(not ok and string.find(err, "cancel failed", 1, true), tostring(err))
+
+    t = task.spawn(function()
+        defer do
+            task.wait(0)
+            note("waited")
+        end
+        note("work")
+    end)
+    task.wait(0.01)
+    expect("work waited", "task.wait in a defer")
+end
+
+-- MANY -----------------------------------------------------------------------
+
+do
+    local sum = 0
+    local function add(n, extra)
+        sum += n + #extra
+    end
+    local function many()
+        for i = 1, 2000 do
+            defer add(i, { i })
+            local garbage = { i, { i } }
+        end
+        defer add(1, {})
+        collectgarbage()
+    end
+    many()
+    assert(sum == 2003001, sum)
+end
+
+-- `defer` is only a keyword where a name could not be.
+do
+    local t = { defer = 1 }
+    t.defer += 1
+    assert(t.defer == 2)
+end
+
+-- The main chunk is a block as well.
+defer do
+    expect("end of file", "main chunk")
+end
+note("end of file")

@@ -144,6 +144,8 @@ function Resolver:stmt(stmt)
         self:list(k.values)
     elseif t == "Expr" then
         self:expr(k.expr)
+    elseif t == "Defer" then
+        self:expr(k.call)
     end
 end
 

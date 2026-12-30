@@ -405,3 +405,13 @@ fn test_has_pass_through_sees_the_fallback() {
         assert!(has_pass_through(&text), "{}", text);
     }
 }
+
+#[test]
+fn test_functions_with_defer_are_listed_with_the_reason() {
+    let source = "function f() defer print(1) end\nlocal function g() return 2 end\nreturn g, f";
+    let proto = compile_program(source, "original.nyk", Options::RUN).expect("compiles");
+    let text = decompile(&proto);
+    assert!(text.contains("it uses `defer`"), "{text}");
+    assert!(text.contains("DEFERBLOCK"), "{text}");
+    assert!(text.contains("return 2"), "the other function: {text}");
+}

@@ -6,10 +6,13 @@
 -- `Jump` and `Label` hold `label` and `Line` holds `line`. Variables and
 -- labels are integers; a closure capture that is `None` in Rust is `false`.
 --
--- A spread source is `{ k = "Call", callee, args, trailing }` or
--- `{ k = "Vararg" }`; a sink is `{ k = "Call", dsts, callee, fixed_args,
--- retc }`, `{ k = "List", table }`, `{ k = "Return", values }` or
--- `{ k = "Values", dsts }`.
+-- A spread source is `{ k = "Call", callee, args, trailing }`,
+-- `{ k = "Vararg" }`, `{ k = "Deferred" }` (runs the deferred calls of the
+-- innermost block with a `defer`, then yields what a `Hold` put aside there)
+-- or `{ k = "Empty" }`; a sink is `{ k = "Call", dsts, callee, fixed_args,
+-- retc }`, `{ k = "List", table }`, `{ k = "Return", values }`,
+-- `{ k = "Values", dsts }`, `{ k = "Defer", values }` (the function and its
+-- arguments) or `{ k = "Hold", values, depth }`.
 
 local InstM = {}
 
@@ -140,7 +143,7 @@ function InstM.for_each_use(inst, f)
             end
         elseif sink.k == "List" then
             f(sink.table)
-        elseif sink.k == "Return" then
+        elseif sink.k == "Return" or sink.k == "Defer" or sink.k == "Hold" then
             for _, v in ipairs(sink.values) do
                 f(v)
             end

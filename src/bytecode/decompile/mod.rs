@@ -146,6 +146,9 @@ fn try_decompile(
     taken: &HashSet<String>,
     main: bool,
 ) -> Result<Func, String> {
+    if proto.instructions.contains(&Instruction::DeferBlock) {
+        return Err("it uses `defer`, which the decompiler cannot write yet".to_string());
+    }
     let flow = Flow::analyze(proto)?;
     let vars = Vars::build(proto, &flow);
     let names = vars.names(taken);

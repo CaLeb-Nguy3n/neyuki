@@ -76,6 +76,9 @@ local function spread_slots(src): int
         if src.trailing != nil then nested = spread_slots(src.trailing) end
         return math.min(1 + #src.args + nested, U8_MAX)
     end
+    -- A deferred call or, after the last one, a nil and the values.
+    if src.k == "Deferred" then return 2 end
+    if src.k == "Empty" then return 0 end
     return 1
 end
 
@@ -101,7 +104,18 @@ local function emit_spread_source(src, at: int, want: int, release: boolean, reg
             argc = #src.args
         end
         emit(proto, { op = "Call", callee = at, argc = argc, retc = want })
-    else
+    elseif src.k == "Deferred" then
+        -- Runs the deferred calls one by one:
+        --     next: DEFERPOP at        -- function, arguments; nil at the end
+        --           TEST at, done
+        --           CALL at
+        --           JUMP next
+        --     done:                    -- the values put aside are at `at + 1`
+        emit(proto, { op = "DeferPop", base = at })
+        emit(proto, { op = "Test", reg = at, jump_if_false = 2 })
+        emit(proto, { op = "Call", callee = at, argc = MULTRET, retc = 1 })
+        emit(proto, { op = "Jump", offset = -4 })
+    elseif src.k == "Vararg" then
         -- A count of 0 also copies every vararg.
         local count = want == MULTRET and 0 or want
         emit(proto, { op = "Vararg", dst = at, count = count })
@@ -420,7 +434,7 @@ local function emit_spread(G, inst, index: int)
     local produce_at, want
     if sink.k == "Call" then
         produce_at, want = (cw + 1 + #sink.fixed_args) & 0xFF, MULTRET
-    elseif sink.k == "Return" then
+    elseif sink.k == "Return" or sink.k == "Defer" or sink.k == "Hold" then
         produce_at, want = (cw + #sink.values) & 0xFF, MULTRET
     elseif sink.k == "List" then
         produce_at, want = cw, MULTRET
@@ -440,13 +454,20 @@ local function emit_spread(G, inst, index: int)
     elseif sink.k == "List" then
         local rt = regs:get(sink.table, proto)
         emit(proto, { op = "SetList", table = rt, base = produce_at, count = MULTRET })
-    elseif sink.k == "Return" then
+    elseif sink.k == "Return" and inst.source.k == "Deferred" then
+        emit(proto, { op = "Return", base = produce_at + 1, count = MULTRET })
+    elseif sink.k == "Return" or sink.k == "Defer" or sink.k == "Hold" then
         for i, v in ipairs(sink.values) do
             local rv = regs:get(v, proto)
             local dst = (cw + i - 1) & 0xFF
             if rv != dst then emit(proto, { op = "Move", dst = dst, src = rv }) end
         end
-        emit(proto, { op = "Return", base = cw, count = MULTRET })
+        local count = inst.source.k == "Empty" and #sink.values or MULTRET
+        if sink.k == "Hold" then
+            emit(proto, { op = "DeferHold", depth = sink.depth, base = cw, count = count })
+        else
+            emit(proto, { op = sink.k, base = cw, count = count })
+        end
     else
         emit_results(G, sink.dsts)
     end
@@ -653,6 +674,8 @@ local function emit_inst(G, inst, index: int, next_idx: int?, next_inst): string
     elseif op == "TForCall" then
         local rb = regs:get(inst.base, proto)
         emit(proto, { op = "TForCall", base = rb, retc = #inst.vars & 0xFF })
+    elseif op == "DeferBlock" then
+        emit(proto, { op = "DeferBlock" })
     elseif op == "CloseUpvals" then
         for _, v in ipairs(inst.vars) do
             emit(proto, { op = "CloseUpval", reg = regs:get(v, proto) })
@@ -803,7 +826,7 @@ local function function_to_proto(func, depth: int)
                 local consumed = 0
                 if sink.k == "Call" then
                     consumed = math.max(math.min(1 + #sink.fixed_args, U8_MAX), math.min(1 + sink.retc, U8_MAX))
-                elseif sink.k == "Return" then
+                elseif sink.k == "Return" or sink.k == "Defer" or sink.k == "Hold" then
                     consumed = #sink.values
                 end
                 slots = math.min(consumed + produced, U8_MAX)

@@ -100,7 +100,7 @@ Pauses the script for `seconds` (fractions allowed).
 
 ## os.exit(code: number | boolean?): never
 
-Flushes output and ends the process with exit code 0 (nothing or `true`), 1 (`false`) or the given integer.
+Flushes output and ends the process with exit code 0 (nothing or `true`), 1 (`false`) or the given integer. [Deferred calls](../language.md#deferred-calls) do not run.
 
 ## os.dataDir(appName: string): string
 

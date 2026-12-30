@@ -202,6 +202,8 @@ function Walker:stmt(s)
         self:exprs(s.values)
     elseif v == "Expr" then
         self:expr(s.expr)
+    elseif v == "Defer" then
+        self:expr(s.call)
     end
 end
 

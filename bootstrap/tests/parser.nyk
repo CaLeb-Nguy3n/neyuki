@@ -262,8 +262,40 @@ end
         parse("print(type(1))\nlocal type = 2\nprint(type)")
     end)
 
+    it("parses defer with a call or a block", function()
+        for _, src in ipairs({
+            "defer f()",
+            "defer a.b:c(1)",
+            "defer a?.b(1)",
+            "defer a?:b()",
+            "defer do f() end",
+            "defer { f() }",
+            "defer do { f() }",
+            "defer do for i = 1, 2 do break end end",
+            "defer do local g = function() return 1 end end",
+        }) do
+            expect(parse(src)[1].__variant):toBe("Defer")
+        end
+        for _, src in ipairs({
+            "defer x",
+            "defer (f())",
+            "defer a?.b",
+            "defer x = 1",
+            "defer if a then f() else g()",
+        }) do
+            expect(parse_err(src):find("'defer' must be followed by a function call", 1, true) != nil):toBe(true)
+        end
+        for word, src in pairs({
+            ["return"] = "defer do\n if x then return 1 end end",
+            ["break"] = "for i = 1, 2 do defer do\n break end end",
+            ["continue"] = "while x do defer do\n continue end end",
+        }) do
+            expect(parse_err(src):find(`[line 2] '{word}' cannot leave a 'defer' block`, 1, true) != nil):toBe(true)
+        end
+    end)
+
     it("reserves words for future use", function()
-        for _, word in ipairs({ "async", "await", "defer", "export", "impl", "import", "interface", "trait", "yield" }) do
+        for _, word in ipairs({ "async", "await", "export", "impl", "import", "interface", "trait", "yield" }) do
             for _, src in ipairs({
                 `local {word} = 1`,
                 `print({word})`,

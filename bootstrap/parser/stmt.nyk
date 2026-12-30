@@ -35,6 +35,9 @@ local read_type_annotation = Types.read_type_annotation
 
 local StmtP = {}
 
+-- The hidden local that holds `a?.b` in `defer a?.b:m()`.
+local DEFER_RECEIVER = "__defer_self"
+
 local parse_statement, parse_block_until_any
 
 local function is_word_token(tok, word: string): boolean
@@ -1618,6 +1621,145 @@ end
 
 -- Statements and blocks -----------------------------------------------------
 
+local LEAVES_BLOCK = { Return = "return", Break = "break", Continue = "continue" }
+
+-- The first statement in a `defer` block that would leave it. The block runs
+-- while something else already leaves the code around it, so it can only be
+-- left through its end.
+local function leaving_statement(body: {any}, loops: int): any
+    for _, stmt in ipairs(body) do
+        local v = stmt.__variant
+        local found = nil
+        if v == "Return" or (loops == 0 and LEAVES_BLOCK[v] != nil) then
+            found = stmt
+        elseif v == "While" or v == "Repeat" or v == "For" then
+            found = leaving_statement(stmt.body, loops + 1)
+        elseif v == "NumericFor" then
+            found = leaving_statement(stmt.data.body, loops + 1)
+        elseif v == "If" then
+            local data = stmt.data
+            found = leaving_statement(data.then_branch, loops)
+            for _, branch in ipairs(data.else_if_branches) do
+                found = found ?? leaving_statement(branch.body, loops)
+            end
+            if data.else_branch != nil then
+                found = found ?? leaving_statement(data.else_branch, loops)
+            end
+        end
+        if found != nil then return found end
+    end
+    return nil
+end
+
+local function leaves_defer(parser, body: {any}, defer_line: int): string?
+    local stmt = leaving_statement(body, 0)
+    if stmt == nil then return nil end
+    local line = defer_line
+    local span = parser.span_pool:get(stmt.id)
+    if span != nil then line = span.start.line end
+    return `[line {line}] '{LEAVES_BLOCK[stmt.__variant]}' cannot leave a 'defer' block`
+end
+
+-- Whether `expr` is what `parse_optional_chain` makes of `a?.b`.
+local function is_optional_chain(expr): boolean
+    if expr.__variant != "Call" or expr.callee.__variant != "Function" then return false end
+    local first = expr.callee.params[1]
+    return first != nil and first.name == ExprM.OPTIONAL_CHAIN_VALUE
+end
+
+-- Turns `a?.b(x)`, which is
+--
+--     (function(__opt)
+--         if __opt == nil then return nil end
+--         return __opt.b(x)
+--     end)(a)
+--
+-- into a call that evaluates the same parts but returns `__opt.b, x` for
+-- `defer` to call later, or a function that does nothing for a nil `a`.
+-- Returns nil when the chain does not end in a call.
+local function prepare_optional_call(chain): any
+    local guard, tail = chain.callee.body[1], chain.callee.body[2].values[1]
+    if tail.__variant == "Paren" then tail = tail.expr end
+
+    local data = guard.data
+    local nothing = Expr.Function({}, {}, NodeId.next())
+    local body = {
+        StmtM.if_stmt(
+            data.condition,
+            { Stmt.Return({ nothing }, NodeId.next()) },
+            data.else_if_branches,
+            data.else_branch,
+            guard.id
+        ),
+    }
+    local returned
+    if is_optional_chain(tail) then
+        local inner = prepare_optional_call(tail)
+        if inner == nil then return nil end
+        returned = { inner }
+    elseif tail.__variant == "Call" then
+        returned = { single_value(tail.callee) }
+        for _, arg in ipairs(tail.args) do
+            table.insert(returned, arg)
+        end
+    elseif tail.__variant == "MethodCall" then
+        local function receiver()
+            return Expr.Variable(DEFER_RECEIVER, NodeId.next())
+        end
+        table.insert(body, Stmt.Local(DEFER_RECEIVER, false, false, nil, tail.object, NodeId.next()))
+        returned = { Expr.Member(receiver(), tail.method, NodeId.next()), receiver() }
+        for _, arg in ipairs(tail.args) do
+            table.insert(returned, arg)
+        end
+    else
+        return nil
+    end
+    table.insert(body, Stmt.Return(returned, NodeId.next()))
+    local func = Expr.Function(chain.callee.params, body, chain.callee.id)
+    return Expr.Call(func, chain.args, chain.id)
+end
+
+-- The call after `defer` and whether it is `prepared`.
+local function parse_deferred_call(parser, line: int): (any, boolean)
+    -- Both start an expression that is lowered to a call, which is not the
+    -- call the source shows.
+    local is_value = parser:check_keyword("if") or StmtP.is_match_expression(parser)
+    local expr = parse_expr(parser)
+    local v = expr.__variant
+    if not is_value and (v == "Call" or v == "MethodCall") then
+        if not is_optional_chain(expr) then return expr, false end
+        local call = prepare_optional_call(expr)
+        if call != nil then return call, true end
+    end
+    parser:fail(`[line {line}] 'defer' must be followed by a function call or 'do ... end'`)
+end
+
+-- `defer f(...)`, `defer do ... end` or `defer { ... }`.
+local function parse_defer(parser)
+    local line = parser:peek().line
+    parser:expect_keyword("defer")
+    local start = parser:current_loc()
+    if not parser:check_keyword("do") and not parser:check_symbol("{") then
+        local call, prepared = parse_deferred_call(parser, line)
+        return Stmt.Defer(call, prepared, NodeId.next())
+    end
+    -- `do {` is a block too, as it is without the `defer`.
+    local opener = "do"
+    if parser:check_keyword("do") and is_symbol_token(parser.tokens[parser.pos + 1], "{") then
+        parser.pos += 1
+        opener = nil
+    end
+    local close = parser:open_block(opener)
+    local body = parse_block_until_any(parser, { close })
+    parser:close_block(close)
+    local err = leaves_defer(parser, body, line)
+    if err != nil then
+        if not parser.recovering then parser:fail(err) end
+        parser:record_error_msg(err)
+    end
+    return Stmt.Defer(call_on_the_spot(parser, body, start), false, NodeId.next())
+end
+
 parse_statement = function(parser)
     local start = parser:current_loc()
     local attrs = parse_leading_attributes(parser)
@@ -1670,6 +1812,8 @@ parse_statement = function(parser)
         stmt = parse_repeat(parser)
     elseif parser:check_keyword("return") then
         stmt = parse_return(parser)
+    elseif parser:check_keyword("defer") then
+        stmt = parse_defer(parser)
     elseif parser:check_keyword("break") then
         parser.pos += 1
         stmt = Stmt.Break(NodeId.next())

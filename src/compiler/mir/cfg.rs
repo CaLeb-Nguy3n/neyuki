@@ -105,6 +105,9 @@ pub enum MirSpreadSource {
         trailing: Option<Box<MirSpreadSource>>,
     },
     Vararg,
+    /// The values `HoldReturn` put aside in the innermost block with a
+    /// `defer`, once that block's deferred calls have run.
+    Deferred,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -158,6 +161,23 @@ pub enum StatementKind {
         value: Operand,
     },
     CloseUpvals(Vec<LocalId>),
+    /// Enters a block that has a `defer` of its own.
+    DeferBlock,
+    /// Puts off a call until the innermost such block exits. The values are
+    /// the function and its arguments.
+    Defer {
+        values: Vec<Operand>,
+        trailing: Option<MirSpreadSource>,
+    },
+    /// Puts the values of a `return f()` aside while deferred calls run, in
+    /// the `depth`th enclosing block with a `defer`, counted from 0.
+    HoldReturn {
+        values: Vec<Operand>,
+        source: MirSpreadSource,
+        depth: u8,
+    },
+    /// Leaves the innermost block with a `defer`, running its deferred calls.
+    RunDefers,
     /// Copies the first `dsts.len()` varargs into `dsts`, padding with nil.
     VarargMany(Vec<LocalId>),
     DebugLocal {

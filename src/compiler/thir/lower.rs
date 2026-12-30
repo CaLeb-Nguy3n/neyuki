@@ -332,6 +332,10 @@ impl ThirLowerer {
             HirStmtKind::Goto(lbl) => ThirStmtKind::Goto(lbl.clone()),
             HirStmtKind::Label(lbl) => ThirStmtKind::Label(lbl.clone()),
             HirStmtKind::Expr(e) => ThirStmtKind::Expr(self.lower_expr(e)),
+            HirStmtKind::Defer { call, prepared } => ThirStmtKind::Defer {
+                call: self.lower_expr(call),
+                prepared: *prepared,
+            },
         };
 
         ThirStmt {

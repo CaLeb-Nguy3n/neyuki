@@ -93,6 +93,17 @@ pub enum Stmt {
         expr: Expr,
         id: NodeId,
     },
+    /// `defer f(...)`: evaluates the callee and the arguments now and calls
+    /// it when the block around it exits. `defer do ... end` is the deferred
+    /// call of a function made from the block.
+    Defer {
+        /// An `Expr::Call` or an `Expr::MethodCall`.
+        call: Expr,
+        /// Set for `defer a?.b()`, where running `call` now gives what to
+        /// call at the exit: the function, then its arguments.
+        prepared: bool,
+        id: NodeId,
+    },
     /// `type Name = ...` or `export type Name = ...`. Erased before code
     /// generation: it exists for the checker and for tooling.
     TypeAlias {
@@ -305,6 +316,18 @@ impl PartialEq for Stmt {
             (Stmt::Label { name: na, .. }, Stmt::Label { name: nb, .. }) => na == nb,
             (Stmt::Expr { expr: ea, .. }, Stmt::Expr { expr: eb, .. }) => ea == eb,
             (
+                Stmt::Defer {
+                    call: ca,
+                    prepared: pa,
+                    ..
+                },
+                Stmt::Defer {
+                    call: cb,
+                    prepared: pb,
+                    ..
+                },
+            ) => ca == cb && pa == pb,
+            (
                 Stmt::TypeAlias {
                     name: na,
                     exported: xa,
@@ -343,6 +366,7 @@ impl Stmt {
             | Stmt::Goto { id, .. }
             | Stmt::Label { id, .. }
             | Stmt::TypeAlias { id, .. }
+            | Stmt::Defer { id, .. }
             | Stmt::Expr { id, .. } => *id,
         }
     }

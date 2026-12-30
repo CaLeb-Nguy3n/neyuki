@@ -927,6 +927,9 @@ impl Lifter<'_> {
                 n => self.define_many(pc, dst, n, Expr::Vararg, false),
             },
             I::CloseUpval { .. } => Ok(()),
+            I::DeferBlock | I::Defer { .. } | I::DeferHold { .. } | I::DeferPop { .. } => {
+                Err("a `defer` instruction is outside its block".to_string())
+            }
             I::TForCall { .. } | I::ForLoop { .. } | I::TForLoop { .. } | I::ForPrep { .. } => {
                 Err("a loop instruction is in an unexpected place".to_string())
             }

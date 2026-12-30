@@ -8,7 +8,7 @@ local Ty = require("ast/ty")
 local STOP_KEYWORDS = {
     ["end"] = true, ["do"] = true, ["then"] = true, ["else"] = true,
     ["elseif"] = true, ["until"] = true, ["return"] = true, ["local"] = true,
-    ["const"] = true, ["global"] = true, ["if"] = true, ["for"] = true,
+    ["defer"] = true, ["const"] = true, ["global"] = true, ["if"] = true, ["for"] = true,
     ["while"] = true, ["repeat"] = true,
 }
 

@@ -9,7 +9,7 @@ local IntM = require("compiler/int")
 
 local ProtoM = {}
 
-ProtoM.BYTECODE_VERSION = 9
+ProtoM.BYTECODE_VERSION = 10
 ProtoM.MAGIC = "neyuki!"
 
 local U32_MAX = 4294967295
@@ -162,6 +162,10 @@ local LAYOUT = {
     GeK = { 74, CMP_K },
     IDivK = { 75, ARITH_K },
     ModK = { 76, ARITH_K },
+    DeferBlock = { 77, {} },
+    Defer = { 78, { { "base", "u8" }, { "count", "u8" } } },
+    DeferHold = { 79, { { "depth", "u8" }, { "base", "u8" }, { "count", "u8" } } },
+    DeferPop = { 80, { { "base", "u8" } } },
 }
 
 -- A growable byte array.

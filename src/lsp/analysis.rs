@@ -1063,7 +1063,7 @@ pub fn call_context(before: &str) -> Option<CallContext> {
 /// Whether `text` begins (after whitespace) with a statement keyword.
 fn starts_statement(text: &str) -> bool {
     let text = text.trim_start();
-    ["local", "function", "if", "for", "while", "return"]
+    ["local", "function", "if", "for", "while", "return", "defer"]
         .iter()
         .any(|keyword| {
             text.strip_prefix(keyword)

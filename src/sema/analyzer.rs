@@ -505,7 +505,7 @@ impl<'a> SemanticAnalyzer<'a> {
             Stmt::TypeAlias { ty, .. } => self.check_type_names(ty),
             Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Goto { .. } | Stmt::Label { .. } => {
             }
-            Stmt::Expr { expr: e, .. } => {
+            Stmt::Expr { expr: e, .. } | Stmt::Defer { call: e, .. } => {
                 self.analyze_expr(e);
             }
         }

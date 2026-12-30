@@ -383,7 +383,9 @@ fn optimize_block(stmts: &mut Vec<HirStmt>, opt_level: OptLevel) {
                     optimize_expr(v, opt_level);
                 }
             }
-            HirStmtKind::Expr(e) => optimize_expr(e, opt_level),
+            HirStmtKind::Expr(e) | HirStmtKind::Defer { call: e, .. } => {
+                optimize_expr(e, opt_level);
+            }
             HirStmtKind::Local {
                 initializer: None, ..
             }

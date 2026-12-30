@@ -351,6 +351,29 @@ pub enum Instruction {
         reg: u8,
     },
 
+    // Enters a block with a `defer` of its own
+    DeferBlock,
+    // Defers the call of R(base) with the values after it, `count` registers
+    // in all (MULTRET: up to the stack top), to the end of the innermost
+    // such block
+    Defer {
+        base: u8,
+        count: u8,
+    },
+    // Puts R(base).. aside for a `return` in the block `depth` levels out,
+    // which its last DeferPop gives back
+    DeferHold {
+        depth: u8,
+        base: u8,
+        count: u8,
+    },
+    // Takes the next deferred call of the innermost block: the function in
+    // R(base) and its arguments after it, up to the stack top. After the last
+    // one, leaves the block: R(base) = nil and the values put aside after it
+    DeferPop {
+        base: u8,
+    },
+
     // Immediate integer arithmetic and shift operators: dst = a OP imm
     AddI {
         dst: u8,

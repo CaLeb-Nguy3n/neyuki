@@ -223,6 +223,7 @@ pub fn pretty_print_stmt(stmt: &Stmt, indent: usize) -> String {
                 format!("{}return {}", pad, es)
             }
         }
+        Stmt::Defer { call, .. } => format!("{}defer {}", pad, pretty_print_expr(call)),
         Stmt::Break { .. } => format!("{}break", pad),
         Stmt::Continue { .. } => format!("{}continue", pad),
         Stmt::Goto { label, .. } => format!("{}goto {}", pad, label),

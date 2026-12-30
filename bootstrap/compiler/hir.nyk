@@ -217,6 +217,8 @@ function Lowerer:lower_stmt(stmt)
         kind = { tag = "Goto", label = stmt.label }
     elseif v == "Label" then
         kind = { tag = "Label", label = stmt.name }
+    elseif v == "Defer" then
+        kind = { tag = "Defer", call = self:lower_expr(stmt.call), prepared = stmt.prepared }
     else
         -- Expr
         kind = { tag = "Expr", expr = self:lower_expr(stmt.expr) }
@@ -587,6 +589,8 @@ local function optimize_stmt(stmt, o1: boolean): boolean
         for _, e in ipairs(k.values) do optimize_expr(e, o1) end
     elseif t == "Expr" then
         optimize_expr(k.expr, o1)
+    elseif t == "Defer" then
+        optimize_expr(k.call, o1)
     end
     return true
 end

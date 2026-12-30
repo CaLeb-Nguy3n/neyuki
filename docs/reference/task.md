@@ -33,7 +33,7 @@ Suspends the current task for `seconds` (fractions allowed) and returns the seco
 
 ## task.cancel(thread: thread)
 
-Unschedules a task and closes its coroutine, so it never runs again. A running task cannot cancel itself.
+Unschedules a task and closes its coroutine, so it never runs again. Its pending [deferred calls](../language.md#deferred-calls) run now and cannot yield; an error in one is raised here. A running task cannot cancel itself.
 
 ## Blocking calls
 

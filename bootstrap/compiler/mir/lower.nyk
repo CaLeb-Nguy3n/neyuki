@@ -31,6 +31,10 @@ local function new_builder(keep_locals: boolean)
         loops = {},
         value_targets = {},
         named_labels = {},
+        -- How many of the blocks around the current statement have a `defer`,
+        -- and how many there were at each label seen so far.
+        defer_depth = 0,
+        label_defers = {},
         functions = {},
     }, Builder)
 end
@@ -273,6 +277,61 @@ function Builder:lower_spread_source(expr)
         return { k = "Call", callee = copy(callee), args = arg_ops, trailing = trailing }
     end
     return Mir.SPREAD_VARARG
+end
+
+local function has_defer(body: {any}): boolean
+    for _, s in ipairs(body) do
+        if s.kind.tag == "Defer" then return true end
+    end
+    return false
+end
+
+-- Lowers the statements of a block. Returns `defer_depth` around it, which
+-- the caller passes to `leave_defers` at the end of the block.
+function Builder:lower_stmts(body: {any}): int
+    local outside = self.defer_depth
+    if has_defer(body) then
+        self:push_stmt({ k = "DeferBlock" })
+        self.defer_depth += 1
+    end
+    for _, s in ipairs(body) do
+        if s.kind.tag == "Label" then self.label_defers[s.kind.label] = self.defer_depth end
+    end
+    for _, s in ipairs(body) do
+        self:lower_stmt(s)
+    end
+    return outside
+end
+
+-- Runs the deferred calls of the blocks a jump to `depth` leaves.
+function Builder:run_defers_to(depth: int)
+    for _ = depth + 1, self.defer_depth do
+        self:push_stmt({ k = "RunDefers" })
+    end
+end
+
+function Builder:leave_defers(depth: int)
+    self:run_defers_to(depth)
+    self.defer_depth = depth
+end
+
+-- `defer f(...)`: evaluates the function and its arguments now.
+function Builder:lower_defer(call, prepared: boolean)
+    if prepared and not is_multi_value(call) then
+        local func = self:lower_expr(call, nil)
+        self:push_stmt({ k = "Defer", values = { copy(func) }, trailing = nil })
+        return
+    end
+    local source = self:lower_spread_source(call)
+    if prepared then
+        self:push_stmt({ k = "Defer", values = {}, trailing = source })
+        return
+    end
+    local values = { source.callee }
+    for _, a in ipairs(source.args) do
+        table.insert(values, a)
+    end
+    self:push_stmt({ k = "Defer", values = values, trailing = source.trailing })
 end
 
 function Builder:lower_call_results(expr, count: int): {int}?
@@ -645,9 +704,8 @@ function Builder:lower_sub_function(name: string?, params: {any}, body: {any}): 
             sub:bind_local(p.name, lid)
         end
     end
-    for _, s in ipairs(body) do
-        sub:lower_stmt(s)
-    end
+    local defers = sub:lower_stmts(body)
+    sub:leave_defers(defers)
     sub:exit_scope()
 
     -- Propagate captures from further out through this function.
@@ -743,9 +801,8 @@ end
 
 function Builder:lower_body_in_scope(stmts: {any})
     self:enter_scope()
-    for _, s in ipairs(stmts) do
-        self:lower_stmt(s)
-    end
+    local defers = self:lower_stmts(stmts)
+    self:leave_defers(defers)
     self:exit_scope()
 end
 
@@ -863,7 +920,7 @@ function Builder:lower_stmt(stmt)
         local first_local = #self.locals
         local head_stmt_idx = #self:block().statements
         local head_bb_idx = self.current_bb
-        table.insert(self.loops, { break_bb = exit_bb, continue_bb = head_bb })
+        table.insert(self.loops, { break_bb = exit_bb, continue_bb = head_bb, break_defers = self.defer_depth, continue_defers = self.defer_depth })
         local cond_local = self:lower_expr(k.condition, nil)
         self:finish_and_switch({ k = "SwitchBool", cond = copy(cond_local), true_bb = body_bb, false_bb = exit_bb }, body_bb)
         self:lower_body_in_scope(k.body)
@@ -879,14 +936,20 @@ function Builder:lower_stmt(stmt)
         local first_local = #self.locals
         local start_stmt_idx = #self:block().statements
         local start_bb_idx = self.current_bb
-        table.insert(self.loops, { break_bb = exit_bb, continue_bb = cond_bb })
+        -- The condition is part of the body's scope, so the deferred calls
+        -- wait for it, also after a `continue`.
+        table.insert(self.loops, {
+            break_bb = exit_bb,
+            continue_bb = cond_bb,
+            break_defers = self.defer_depth,
+            continue_defers = self.defer_depth + (has_defer(k.body) and 1 or 0),
+        })
         self:enter_scope()
-        for _, s in ipairs(k.body) do
-            self:lower_stmt(s)
-        end
+        local defers = self:lower_stmts(k.body)
         self:goto_if_open(cond_bb)
         self:switch_to_bb(cond_bb)
         local cond_local = self:lower_expr(k.condition, nil)
+        self:leave_defers(defers)
         self:insert_loop_close(start_bb_idx, start_stmt_idx, first_local)
         self:exit_scope()
         self:finish_and_switch({ k = "SwitchBool", cond = copy(cond_local), true_bb = exit_bb, false_bb = start_bb }, exit_bb)
@@ -905,7 +968,7 @@ function Builder:lower_stmt(stmt)
         local body_bb = self:alloc_bb()
         local test_bb = self:alloc_bb()
         local exit_bb = self:alloc_bb()
-        table.insert(self.loops, { break_bb = exit_bb, continue_bb = test_bb })
+        table.insert(self.loops, { break_bb = exit_bb, continue_bb = test_bb, break_defers = self.defer_depth, continue_defers = self.defer_depth })
         self:finish_and_switch({
             k = "ForPrep",
             base = base,
@@ -966,7 +1029,7 @@ function Builder:lower_stmt(stmt)
         local call_bb = self:alloc_bb()
         local body_bb = self:alloc_bb()
         local exit_bb = self:alloc_bb()
-        table.insert(self.loops, { break_bb = exit_bb, continue_bb = call_bb })
+        table.insert(self.loops, { break_bb = exit_bb, continue_bb = call_bb, break_defers = self.defer_depth, continue_defers = self.defer_depth })
         self:finish_and_switch({ k = "Goto", target = call_bb }, call_bb)
         local call_bb_idx = self.current_bb
         local call_stmt_idx = #self:block().statements
@@ -987,10 +1050,16 @@ function Builder:lower_stmt(stmt)
         self:exit_scope()
     elseif t == "Break" then
         local lp = self.loops[#self.loops]
-        if lp != nil then self:jump_away(lp.break_bb) end
+        if lp != nil then
+            self:run_defers_to(lp.break_defers)
+            self:jump_away(lp.break_bb)
+        end
     elseif t == "Continue" then
         local lp = self.loops[#self.loops]
-        if lp != nil then self:jump_away(lp.continue_bb) end
+        if lp != nil then
+            self:run_defers_to(lp.continue_defers)
+            self:jump_away(lp.continue_bb)
+        end
     elseif t == "Return" then
         local exprs = k.values
         local n = #exprs
@@ -1007,6 +1076,13 @@ function Builder:lower_stmt(stmt)
                 values[i] = copy(self:lower_expr(exprs[i], nil))
             end
             local source = self:lower_spread_source(exprs[n])
+            if self.defer_depth > 0 then
+                -- The outermost block hands the values on once its deferred
+                -- calls have run.
+                self:push_stmt({ k = "HoldReturn", values = values, source = source, depth = self.defer_depth - 1 })
+                self:run_defers_to(1)
+                values, source = {}, { k = "Deferred" }
+            end
             local dead = self:alloc_bb()
             self:finish_and_switch({ k = "SpreadReturn", values = values, source = source }, dead)
             return
@@ -1015,12 +1091,17 @@ function Builder:lower_stmt(stmt)
         for i, e in ipairs(exprs) do
             ops[i] = copy(self:lower_expr(e, nil))
         end
+        self:run_defers_to(0)
         local dead = self:alloc_bb()
         self:finish_and_switch({ k = "Return", ops = ops }, dead)
     elseif t == "Expr" then
         self:lower_expr(k.expr, nil)
+    elseif t == "Defer" then
+        self:lower_defer(k.call, k.prepared)
     elseif t == "Goto" then
-        self:jump_away(self:get_or_alloc_label(k.label))
+        local target = self:get_or_alloc_label(k.label)
+        self:run_defers_to(self.label_defers[k.label] ?? 0)
+        self:jump_away(target)
     elseif t == "Label" then
         local target = self:get_or_alloc_label(k.label)
         self:goto_if_open(target)
@@ -1031,9 +1112,8 @@ end
 -- Lowers a module (from THIR) to a MIR program.
 function LowerM.lower_thir_to_mir(module, keep_locals: boolean)
     local b = new_builder(keep_locals)
-    for _, stmt in ipairs(module.items) do
-        b:lower_stmt(stmt)
-    end
+    local defers = b:lower_stmts(module.items)
+    b:leave_defers(defers)
     if b:is_open() then
         local locals = b.scope_locals[1]
         b.scope_locals[1] = {}

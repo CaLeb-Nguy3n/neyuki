@@ -191,6 +191,10 @@ static DISPATCH_FAST: [FastHandler; NUM_EXEC_OPS] = [
     op_end_sentinel,       // 126
     op_for_loop_count,     // 127
     op_for_loop_count1,    // 128
+    op_defer_block,        // 129
+    op_defer,              // 130
+    op_defer_hold,         // 131
+    op_defer_pop,          // 132
 ];
 
 macro_rules! dispatch {
@@ -6729,6 +6733,86 @@ fn op_tfor_loop(
         }
         copy_slot(regs.add(b as usize + 2), src);
         dispatch!(vm, regs, pc, consts, dtbl);
+    }
+}
+
+fn op_defer_block(
+    vm: &mut VM,
+    regs: *mut Value,
+    pc: *const Cell<AlignedExec>,
+    consts: *const Value,
+    dtbl: DispatchTbl,
+    _raw: AlignedExec,
+) -> u8 {
+    vm.defer_block();
+    unsafe {
+        dispatch!(vm, regs, pc, consts, dtbl);
+    }
+}
+
+fn op_defer(
+    vm: &mut VM,
+    regs: *mut Value,
+    pc: *const Cell<AlignedExec>,
+    consts: *const Value,
+    dtbl: DispatchTbl,
+    raw: AlignedExec,
+) -> u8 {
+    let inst = raw.0;
+    let ExecInst::Defer { base: first, count } = inst else {
+        unsafe { std::hint::unreachable_unchecked() }
+    };
+    let base = unsafe { base_of(vm, regs) };
+    if let Err(e) = vm.defer_call(base + first as usize, count) {
+        return fail_with(vm, pc, e);
+    }
+    unsafe {
+        dispatch!(vm, regs, pc, consts, dtbl);
+    }
+}
+
+fn op_defer_hold(
+    vm: &mut VM,
+    regs: *mut Value,
+    pc: *const Cell<AlignedExec>,
+    consts: *const Value,
+    dtbl: DispatchTbl,
+    raw: AlignedExec,
+) -> u8 {
+    let inst = raw.0;
+    let ExecInst::DeferHold {
+        depth,
+        base: first,
+        count,
+    } = inst
+    else {
+        unsafe { std::hint::unreachable_unchecked() }
+    };
+    let base = unsafe { base_of(vm, regs) };
+    vm.defer_hold(depth, base + first as usize, count);
+    unsafe {
+        dispatch!(vm, regs, pc, consts, dtbl);
+    }
+}
+
+fn op_defer_pop(
+    vm: &mut VM,
+    regs: *mut Value,
+    pc: *const Cell<AlignedExec>,
+    consts: *const Value,
+    dtbl: DispatchTbl,
+    raw: AlignedExec,
+) -> u8 {
+    let inst = raw.0;
+    let ExecInst::DeferPop { base: first } = inst else {
+        unsafe { std::hint::unreachable_unchecked() }
+    };
+    let base = unsafe { base_of(vm, regs) };
+    vm.defer_pop(base + first as usize);
+    unsafe {
+        // The arguments may have grown the stack.
+        let new_regs = vm.stack.as_mut_ptr().add(base);
+        dispatch!(vm, new_regs, pc, consts, dtbl);
     }
 }
 

@@ -3480,6 +3480,85 @@ end
 }
 
 #[test]
+fn deferred_calls_match_the_vm() {
+    check_case(
+        "defer",
+        "\
+defer print(\"main\")
+local n = 1
+local function two() return 1, 2 end
+local function fixed(...)
+    defer do n = 5 end
+    local m = n
+    defer do m = 7 end
+    return m, n
+end
+local function spread(...)
+    defer print(\"outer\", ...)
+    do
+        defer print(\"inner\", two())
+        return \"first\", fixed(...)
+    end
+end
+print(spread(1, nil, 3))
+for i = 1, 4 do
+    defer print(\"end\", i)
+    if i == 2 then continue end
+    if i == 3 then break end
+    print(i)
+end
+local i = 0
+repeat
+    i += 1
+    local done = i == 2
+    defer do print(\"repeat\", i) end
+until done
+defer do
+    defer print(\"nested\")
+    print(\"block\")
+end
+print(\"end\")
+",
+        Expect::SameAsVm,
+    );
+    // An error that ends the program runs them before it is printed.
+    check_case(
+        "defer_uncaught",
+        "\
+defer print(\"main\")
+local function f(a, b)
+    defer print(\"first\")
+    defer do
+        print(\"second\")
+    end
+    return a // b
+end
+print(f(1, 0))
+",
+        Expect::Error("division by zero"),
+    );
+    check_case(
+        "defer_replaces_the_error",
+        "\
+local function idiv(a, b) return a // b end
+local function neg(a) return -a end
+defer print(\"last\")
+defer do print(idiv(1, 0)) end
+defer print(\"middle\")
+print(neg(\"a\"))
+",
+        Expect::Error("division by zero"),
+    );
+    // Everything else: `pcall`, coroutines, tasks and method calls.
+    check_extern_case("defer_script", include_str!("defer.nyk"), Expect::SameAsVm);
+    check_extern_case(
+        "defer_nil",
+        "defer print(\"kept\")\nlocal f = nil\ndefer f()\n",
+        Expect::Error("attempt to defer a call to a nil value"),
+    );
+}
+
+#[test]
 fn coroutines_match_the_vm() {
     check_extern_case(
         "coroutines",

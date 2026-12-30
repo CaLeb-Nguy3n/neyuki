@@ -416,6 +416,22 @@ fn write_instruction(buf: &mut Vec<u8>, inst: &Instruction) {
             write_u8(buf, 54);
             write_u8(buf, *reg);
         }
+        Instruction::DeferBlock => write_u8(buf, 77),
+        Instruction::Defer { base, count } => {
+            write_u8(buf, 78);
+            write_u8(buf, *base);
+            write_u8(buf, *count);
+        }
+        Instruction::DeferHold { depth, base, count } => {
+            write_u8(buf, 79);
+            write_u8(buf, *depth);
+            write_u8(buf, *base);
+            write_u8(buf, *count);
+        }
+        Instruction::DeferPop { base } => {
+            write_u8(buf, 80);
+            write_u8(buf, *base);
+        }
         Instruction::AddI { dst, a, imm } => {
             write_u8(buf, 55);
             write_u8(buf, *dst);
@@ -682,7 +698,7 @@ mod tests {
             }
             let mut bytes = vec![tag];
             let mut fields = Vec::new();
-            for operand in operands.split(", ") {
+            for operand in operands.split(", ").filter(|o| !o.is_empty()) {
                 let (field, kind) = operand.split_once(": ").unwrap();
                 let size = match kind {
                     "u8" => 1,
@@ -702,10 +718,11 @@ mod tests {
             .unwrap_or_else(|err| panic!("{err}: {line}"));
             assert_eq!(cursor, bytes.len(), "operand sizes: {line}");
             let shown = format!("{inst:?}");
-            let (shown_name, rest) = shown.split_once(" { ").unwrap();
+            let (shown_name, rest) = shown.split_once(" { ").unwrap_or((&shown, ""));
             let shown_fields: Vec<&str> = rest
                 .trim_end_matches(" }")
                 .split(", ")
+                .filter(|f| !f.is_empty())
                 .map(|f| f.split_once(": ").unwrap().0)
                 .collect();
             assert_eq!((name, fields), (shown_name, shown_fields), "{line}");

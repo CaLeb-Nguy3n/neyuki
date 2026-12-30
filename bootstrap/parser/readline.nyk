@@ -101,12 +101,13 @@ local STATEMENT_KEYWORDS = {
     ["local"] = true, ["const"] = true, ["global"] = true, ["return"] = true,
     ["if"] = true, ["while"] = true, ["for"] = true, ["repeat"] = true,
     ["do"] = true, ["then"] = true, ["break"] = true, ["continue"] = true,
+    ["defer"] = true,
 }
 
 local TYPE_STOP_KEYWORDS = {
     ["end"] = true, ["do"] = true, ["then"] = true, ["else"] = true,
     ["elseif"] = true, ["until"] = true, ["return"] = true, ["local"] = true,
-    ["const"] = true, ["global"] = true, ["if"] = true, ["for"] = true,
+    ["defer"] = true, ["const"] = true, ["global"] = true, ["if"] = true, ["for"] = true,
     ["while"] = true, ["repeat"] = true,
 }
 
@@ -141,7 +142,7 @@ local MATCH_STOP_WORDS = {
     ["elseif"] = true, ["until"] = true, ["and"] = true, ["or"] = true,
     ["in"] = true, ["local"] = true, ["const"] = true, ["global"] = true,
     ["return"] = true, ["if"] = true, ["while"] = true, ["for"] = true,
-    ["repeat"] = true, ["break"] = true, ["continue"] = true,
+    ["repeat"] = true, ["break"] = true, ["continue"] = true, ["defer"] = true,
 }
 
 local GUARD_CONT_CHARS = {
@@ -584,6 +585,12 @@ local function on_open_brace(s)
         end
     end
 
+    if s.prev == "defer" then
+        table.insert(s.blocks, { kind = "BraceBlock", brace_depth = bd })
+        s.depths.brace += 1
+        return
+    end
+
     note_expr_if_value(s)
     table.insert(s.blocks, { kind = "TableBrace", brace_depth = bd })
     s.depths.brace += 1
@@ -907,7 +914,7 @@ local function on_word(s, word: string, word_after_member: boolean, chars, next_
             note_expr_if_value(s)
         end
     elseif word == "local" or word == "const" or word == "global"
-        or word == "return" or word == "break" or word == "continue" then
+        or word == "return" or word == "break" or word == "continue" or word == "defer" then
         pop_completed_expr_ifs(s)
     elseif word == "and" or word == "or" then
         note_expr_if_continuation(s)

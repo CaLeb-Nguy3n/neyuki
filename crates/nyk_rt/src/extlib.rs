@@ -31,7 +31,7 @@ use crate::bufferlib::new_buffer;
 use crate::tasklib;
 use crate::{
     NykVal, TAG_BIGINT, TAG_BOOL, TAG_BUFFER, TAG_BUILTIN_PRINT, TAG_FLOAT, TAG_FN, TAG_INT,
-    TAG_NATIVE, TAG_NIL, TAG_STRING, TAG_TABLE, Table, call_value, fail, set_results,
+    TAG_NATIVE, TAG_NIL, TAG_STRING, TAG_TABLE, Table, fail, set_results,
 };
 
 const ABI_VERSION: u32 = 2;
@@ -961,7 +961,7 @@ unsafe extern "C" fn api_call(func: ExtValue, argc: usize, argv: *const ExtValue
     // An error in the callee comes back as an error result, which the
     // extension usually returns to raise it again in the script; it must not
     // unwind through the extension's own frames.
-    let mut results = match crate::protect(|| call_value(f, &args)) {
+    let mut results = match crate::as_callback(|| crate::protect(|| crate::call_direct(f, &args))) {
         Ok(results) => results,
         Err(msg) => return api_value(move |_| Err(String::from_utf8_lossy(&msg).into_owned())),
     };
@@ -1193,6 +1193,7 @@ unsafe extern "C" fn api_run_tasks(budget_secs: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::call_value;
 
     /// A tiny extension: `add(a, b)`, `call(f, x)` (calls back), `pair()`
     /// (two results), `fail()` and `keep(t)` / `kept()` (a persistent

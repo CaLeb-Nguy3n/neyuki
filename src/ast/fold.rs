@@ -156,6 +156,11 @@ pub fn walk_fold_stmt<F: AstFolder + ?Sized>(folder: &mut F, stmt: Stmt) -> Stmt
             expr: folder.fold_expr(expr),
             id,
         },
+        Stmt::Defer { call, prepared, id } => Stmt::Defer {
+            call: folder.fold_expr(call),
+            prepared,
+            id,
+        },
         Stmt::Break { id } => Stmt::Break { id },
         Stmt::Continue { id } => Stmt::Continue { id },
         Stmt::Goto { label, id } => Stmt::Goto { label, id },

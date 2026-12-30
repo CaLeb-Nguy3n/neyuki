@@ -59,7 +59,7 @@ function Conv:write_place(place, val: int)
 end
 
 function Conv:spread_source(src)
-    if src.k == "Vararg" then return { k = "Vararg" } end
+    if src.k == "Vararg" or src.k == "Deferred" then return { k = src.k } end
     local callee = self:materialize(src.callee)
     local args = {}
     for i, a in ipairs(src.args) do
@@ -147,6 +147,23 @@ function Conv:lower_statement(s)
         self:emit({ op = "AppendArray", table = s.table, src = src })
     elseif k == "CloseUpvals" then
         self:emit({ op = "CloseUpvals", vars = copy_list(s.vars) })
+    elseif k == "DeferBlock" then
+        self:emit({ op = "DeferBlock" })
+    elseif k == "Defer" or k == "HoldReturn" then
+        local values = {}
+        for i, v in ipairs(s.values) do
+            values[i] = self:materialize(v)
+        end
+        if k == "Defer" then
+            local source = { k = "Empty" }
+            if s.trailing != nil then source = self:spread_source(s.trailing) end
+            self:emit({ op = "Spread", source = source, sink = { k = "Defer", values = values } })
+        else
+            local source = self:spread_source(s.source)
+            self:emit({ op = "Spread", source = source, sink = { k = "Hold", values = values, depth = s.depth } })
+        end
+    elseif k == "RunDefers" then
+        self:emit({ op = "Spread", source = { k = "Deferred" }, sink = { k = "Values", dsts = {} } })
     elseif k == "VarargMany" then
         self:emit({ op = "Spread", source = { k = "Vararg" }, sink = { k = "Values", dsts = copy_list(s.dsts) } })
     elseif k == "DebugLocal" then

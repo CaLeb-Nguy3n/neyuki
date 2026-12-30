@@ -765,7 +765,50 @@ impl<'a> FunctionEmitter<'a> {
                 in_args: true,
                 count: "%va_n".to_string(),
             },
+            MirSpreadSource::Deferred => Spread {
+                in_args: false,
+                count: self.run_defers(),
+            },
         }
+    }
+
+    /// Runs the deferred calls of the innermost block that has some and
+    /// returns how many values it leaves in the return area.
+    fn run_defers(&mut self) -> String {
+        let count = self.tmp();
+        let _ = writeln!(self.out, "  {} = call i32 @__nyk_run_defers()", count);
+        count
+    }
+
+    /// Passes `values`, then those of `trailing`, to the runtime function
+    /// `func` as two counts and arrays, after `first`.
+    fn emit_deferred_values(
+        &mut self,
+        func: &str,
+        first: &str,
+        values: &[Operand],
+        trailing: Option<&MirSpreadSource>,
+    ) {
+        let vals: Vec<String> = values.iter().map(|v| self.eval_operand(v)).collect();
+        let (more_n, more) = match trailing {
+            Some(source) => {
+                let spread = self.eval_spread(source);
+                let ptr = self.spread_ptr(&spread);
+                (spread.count, ptr)
+            }
+            None => ("0".to_string(), "null".to_string()),
+        };
+        let argv = self.emit_argv(&vals);
+        let _ = writeln!(
+            self.out,
+            "  call void @{}({}i32 {}, ptr {}, i32 {}, ptr {})",
+            func,
+            first,
+            vals.len(),
+            argv,
+            more_n,
+            more
+        );
     }
 
     /// A pointer to the values of `spread`, valid until the next call.
@@ -1488,6 +1531,21 @@ impl<'a> FunctionEmitter<'a> {
                             bump(&mut total_reads, v);
                         }
                     }
+                    StatementKind::Defer { values, trailing } => {
+                        for v in values {
+                            mark_op(v, &mut total_reads);
+                        }
+                        if let Some(source) = trailing {
+                            mark_spread(source, &mut total_reads);
+                        }
+                    }
+                    StatementKind::HoldReturn { values, source, .. } => {
+                        for v in values {
+                            mark_op(v, &mut total_reads);
+                        }
+                        mark_spread(source, &mut total_reads);
+                    }
+                    StatementKind::DeferBlock | StatementKind::RunDefers => {}
                     StatementKind::VarargMany(dsts) => {
                         for &d in dsts {
                             if let Some(flag) = pure_only.get_mut(d.0 as usize) {
@@ -1805,6 +1863,23 @@ impl<'a> FunctionEmitter<'a> {
                         let t = self.eval_place(&Place::local(*table));
                         let v = self.eval_operand(value);
                         self.rt_call_void("__nyk_table_append", &[RtArg::Val(&t), RtArg::Val(&v)]);
+                    }
+                    StatementKind::DeferBlock => self.rt_call_void("__nyk_defer_block", &[]),
+                    StatementKind::Defer { values, trailing } => {
+                        self.emit_deferred_values("__nyk_defer", "", values, trailing.as_ref());
+                    }
+                    StatementKind::HoldReturn {
+                        values,
+                        source,
+                        depth,
+                    } => self.emit_deferred_values(
+                        "__nyk_defer_hold",
+                        &format!("i32 {}, ", depth),
+                        values,
+                        Some(source),
+                    ),
+                    StatementKind::RunDefers => {
+                        self.run_defers();
                     }
                     StatementKind::VarargMany(dsts) => {
                         let vals: Vec<String> = (0..dsts.len())

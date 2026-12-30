@@ -6,7 +6,11 @@ use super::expr::{parse_expr, parse_header_expr};
 use super::tokenizer::WordEngine;
 use super::types::{read_alias_type, read_field_type, read_type_annotation};
 use super::{BlockMark, Parser, is_reserved_name, reserved_word_error};
+use crate::ast::expr::OPTIONAL_CHAIN_VALUE;
 use crate::ast::*;
+
+/// The hidden local that holds `a?.b` in `defer a?.b:m()`.
+const DEFER_RECEIVER: &str = "__defer_self";
 
 pub fn parse_statement(parser: &mut Parser) -> Result<Stmt, String> {
     let start = parser.current_loc();
@@ -379,6 +383,9 @@ pub fn parse_statement_inner(parser: &mut Parser) -> Result<Stmt, String> {
     if parser.check_keyword("return") {
         return parse_return(parser);
     }
+    if parser.check_keyword("defer") {
+        return parse_defer(parser);
+    }
     if parser.check_keyword("break") {
         parser.pos += 1;
         return Ok(Stmt::Break { id: NodeId::next() });
@@ -421,6 +428,209 @@ fn parse_return(parser: &mut Parser) -> Result<Stmt, String> {
     Ok(Stmt::Return {
         id: NodeId::next(),
         values: expr,
+    })
+}
+
+/// `defer f(...)`, `defer do ... end` or `defer { ... }`.
+#[inline(never)]
+fn parse_defer(parser: &mut Parser) -> Result<Stmt, String> {
+    let line = parser.peek().line;
+    parser.expect_keyword("defer")?;
+    let start = parser.current_loc();
+    let is_block = parser.check_keyword("do") || parser.check_symbol("{");
+    let (call, prepared) = if is_block {
+        // `do {` is a block too, as it is without the `defer`.
+        let braces_follow = parser.check_keyword("do")
+            && parser
+                .tokens
+                .get(parser.pos + 1)
+                .is_some_and(|t| t.kind == "symbol" && t.value == "{");
+        parser.pos += usize::from(braces_follow);
+        let body = parse_body(parser, (!braces_follow).then_some("do"))?;
+        if let Some(err) = leaves_defer(parser, &body, line) {
+            if !parser.recovering {
+                return Err(err);
+            }
+            parser.record_error_msg(&err);
+        }
+        (call_on_the_spot(parser, body, start), false)
+    } else {
+        // Both start an expression that is lowered to a call, which is not
+        // the call the source shows.
+        let is_value = parser.check_keyword("if") || is_match_expression(parser);
+        let expr = parse_expr(parser)?;
+        let is_call = matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. });
+        let deferred = if is_value || !is_call {
+            None
+        } else if is_optional_chain(&expr) {
+            prepare_optional_call(expr).map(|call| (call, true))
+        } else {
+            Some((expr, false))
+        };
+        deferred.ok_or_else(|| {
+            format!("[line {line}] 'defer' must be followed by a function call or 'do ... end'")
+        })?
+    };
+    Ok(Stmt::Defer {
+        id: NodeId::next(),
+        call,
+        prepared,
+    })
+}
+
+/// The first statement of a `defer` block that would leave it. The block
+/// runs while something else already leaves the code around it, so it can
+/// only be left through its end.
+struct LeavesDefer {
+    loops: usize,
+    found: Option<(&'static str, NodeId)>,
+}
+
+impl AstVisitor for LeavesDefer {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if self.found.is_some() {
+            return;
+        }
+        match stmt {
+            Stmt::Return { id, .. } => self.found = Some(("return", *id)),
+            Stmt::Break { id } if self.loops == 0 => self.found = Some(("break", *id)),
+            Stmt::Continue { id } if self.loops == 0 => self.found = Some(("continue", *id)),
+            Stmt::Function { .. } => {}
+            Stmt::While { .. }
+            | Stmt::Repeat { .. }
+            | Stmt::For { .. }
+            | Stmt::NumericFor { .. } => {
+                self.loops += 1;
+                walk_stmt(self, stmt);
+                self.loops -= 1;
+            }
+            _ => walk_stmt(self, stmt),
+        }
+    }
+
+    // Statements in an expression belong to a function in it.
+    fn visit_expr(&mut self, _expr: &Expr) {}
+}
+
+fn leaves_defer(parser: &Parser, body: &[Stmt], defer_line: usize) -> Option<String> {
+    let mut probe = LeavesDefer {
+        loops: 0,
+        found: None,
+    };
+    for stmt in body {
+        probe.visit_stmt(stmt);
+    }
+    let (word, id) = probe.found?;
+    let line = parser
+        .span_pool
+        .get(id)
+        .map_or(defer_line, |span| span.start.line as usize);
+    Some(format!(
+        "[line {line}] '{word}' cannot leave a 'defer' block"
+    ))
+}
+
+/// Whether `expr` is what `parse_optional_chain` makes of `a?.b`.
+fn is_optional_chain(expr: &Expr) -> bool {
+    matches!(expr, Expr::Call { callee, .. }
+        if matches!(callee.as_ref(), Expr::Function { params, .. }
+            if params.first().is_some_and(|p| p.name == OPTIONAL_CHAIN_VALUE)))
+}
+
+/// Turns `a?.b(x)`, which is
+///
+/// ```text
+/// (function(__opt)
+///     if __opt == nil then return nil end
+///     return __opt.b(x)
+/// end)(a)
+/// ```
+///
+/// into a call that evaluates the same parts but returns `__opt.b, x` for
+/// `defer` to call later, or a function that does nothing for a nil `a`.
+/// Returns `None` when the chain does not end in a call.
+fn prepare_optional_call(chain: Expr) -> Option<Expr> {
+    let Expr::Call { callee, args, id } = chain else {
+        return None;
+    };
+    let Expr::Function {
+        params,
+        mut body,
+        id: function_id,
+    } = *callee
+    else {
+        return None;
+    };
+    let Some(Stmt::Return { mut values, .. }) = body.pop() else {
+        return None;
+    };
+    let tail = match values.pop()? {
+        Expr::Paren { expr, .. } => *expr,
+        other => other,
+    };
+    let returned = if is_optional_chain(&tail) {
+        vec![prepare_optional_call(tail)?]
+    } else {
+        match tail {
+            Expr::Call { callee, args, .. } => {
+                let mut values = vec![single_value(*callee)];
+                values.extend(args);
+                values
+            }
+            Expr::MethodCall {
+                object,
+                method,
+                args,
+                ..
+            } => {
+                let receiver = || Expr::Variable {
+                    id: NodeId::next(),
+                    name: DEFER_RECEIVER.to_string(),
+                };
+                body.push(Stmt::Local {
+                    id: NodeId::next(),
+                    name: DEFER_RECEIVER.to_string(),
+                    is_const: false,
+                    is_global: false,
+                    type_name: None,
+                    initializer: Some(*object),
+                });
+                let mut values = vec![
+                    Expr::Member {
+                        id: NodeId::next(),
+                        object: Box::new(receiver()),
+                        field: method,
+                    },
+                    receiver(),
+                ];
+                values.extend(args);
+                values
+            }
+            _ => return None,
+        }
+    };
+    if let Some(Stmt::If { data, .. }) = body.first_mut() {
+        data.then_branch = vec![Stmt::Return {
+            id: NodeId::next(),
+            values: vec![Expr::Function {
+                id: NodeId::next(),
+                params: Vec::new(),
+                body: Vec::new(),
+            }],
+        }];
+    }
+    body.push(Stmt::Return {
+        id: NodeId::next(),
+        values: returned,
+    });
+    Some(Expr::Call {
+        id,
+        callee: Box::new(Expr::Function {
+            id: function_id,
+            params,
+            body,
+        }),
+        args,
     })
 }
 

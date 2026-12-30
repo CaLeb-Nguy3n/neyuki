@@ -35,7 +35,7 @@ Language features and APIs are organized into three distinct stability tiers:
 
 Bytecode artifacts (`.nykb`) carry an explicit version byte in the 12-byte header (`BYTECODE_VERSION`):
 
-1. **Current Version**: Bytecode version 9. Versions 7, 8 and 9 each only added instructions (tags 55 to 65, 66 to 74, and 75 and 76), so the VM still decodes version 6, 7 and 8 files directly (`MIN_SUPPORTED_BYTECODE_VERSION = 6`). The loader rejects an instruction newer than the file's declared version. [bytecode_v4.md](bytecode_v4.md) specifies the format.
+1. **Current Version**: Bytecode version 10. Versions 7 to 10 each only added instructions (tags 55 to 65, 66 to 74, 75 and 76, and 77 to 80), so the VM still decodes version 6 to 9 files directly (`MIN_SUPPORTED_BYTECODE_VERSION = 6`). The loader rejects an instruction newer than the file's declared version. [bytecode_v4.md](bytecode_v4.md) specifies the format.
 2. **Newer and older files**: A file outside the supported versions is rejected with an error that names its version and the supported ones and asks to recompile the source with `neyuki compile`. When `require` loads such a `.nykb` and its `.nyk` source sits next to it, the source is compiled instead.
 3. **Backward Compatibility**: Every release of the VM decodes at least the immediately preceding bytecode version.
 4. **Bytecode Freeze**: Once Version 1.0 of Neyuki is tagged, the current bytecode format enters Long-Term Support (LTS) status.

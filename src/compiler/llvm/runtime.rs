@@ -53,6 +53,17 @@
 //! A function that returns without values (a bare `return`, or the end of the
 //! function) returns one nil, as the VM's bytecode does.
 //!
+//! # Deferred calls
+//!
+//! The runtime keeps the calls that `defer` puts off. `__nyk_defer_block()`
+//! enters a block that has some, `__nyk_defer(n, vals, more_n, more)` adds one
+//! (the function and its arguments, in two arrays so that the results of a
+//! call can be the second), and `__nyk_run_defers()` runs a block's own when it
+//! exits. A `return f()` hands its values to
+//! `__nyk_defer_hold(depth, n, vals, more_n, more)` first, and the
+//! `__nyk_run_defers` of the block `depth` levels out returns their number and
+//! leaves them in the return area. The runtime runs what an error skips.
+//!
 //! # Closures
 //!
 //! A function value (tag 6) points to a closure object, an array of
@@ -107,7 +118,7 @@ const ERROR_MESSAGES: &[(&str, &str)] = &[
 /// Raise the number, here and in `crates/nyk_rt/src/lib.rs`, with every change
 /// that makes the two sides incompatible: a runtime function added, removed
 /// or changed, but also another value, closure or return area layout.
-pub const ABI_SYMBOL: &str = "__nyk_abi_5";
+pub const ABI_SYMBOL: &str = "__nyk_abi_6";
 
 /// The runtime functions, as an external runtime must provide them (see the
 /// ABI notes above). [`BUILTIN_RUNTIME`] defines the same signatures.
@@ -147,7 +158,11 @@ declare i32 @__nyk_compare_mm(i32, i8 zeroext, i64, i8 zeroext, i64)
 declare void @__nyk_bigint(ptr, ptr, ptr)
 declare void @__nyk_finish()
 declare void @__nyk_gc_init(ptr)
-declare void @__nyk_abi_5()
+declare void @__nyk_defer_block()
+declare void @__nyk_defer(i32, ptr, i32, ptr)
+declare void @__nyk_defer_hold(i32, i32, ptr, i32, ptr)
+declare i32 @__nyk_run_defers()
+declare void @__nyk_abi_6()
 
 "#;
 
@@ -257,6 +272,7 @@ const BUILTIN_RUNTIME: &str = r#"; Built-in fallback runtime implementations (se
 @.fmt_error = private unnamed_addr constant [19 x i8] c"runtime error: %s\0A\00"
 
 define internal void @__nyk_error(ptr %msg) noreturn cold {
+  call void @__nyk_unwind_defers()
   call i32 @fflush(ptr null)
   call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @.fmt_error, ptr %msg)
   call void @exit(i32 1)
@@ -656,7 +672,162 @@ define internal void @__nyk_finish() {
   ret void
 }
 
-define internal void @__nyk_abi_5() {
+define internal void @__nyk_abi_6() {
+  ret void
+}
+
+; Deferred calls: a list, newest first, of entries that hold the next entry,
+; whether they are a call (rather than the start of a block), their number of
+; values and the values.
+%NykDefer = type { ptr, i32, i32, [0 x %NykVal] }
+@__nyk_defers = internal global ptr null
+
+define internal ptr @__nyk_defer_entry(ptr %next, i32 %is_call, i32 %n, ptr %vals, i32 %more_n, ptr %more) {
+entry:
+  %count = add i32 %n, %more_n
+  %end = getelementptr %NykDefer, ptr null, i64 0, i32 3, i32 %count
+  %size = ptrtoint ptr %end to i64
+  %e = call ptr @malloc(i64 %size)
+  store ptr %next, ptr %e
+  %call_p = getelementptr %NykDefer, ptr %e, i64 0, i32 1
+  store i32 %is_call, ptr %call_p
+  %count_p = getelementptr %NykDefer, ptr %e, i64 0, i32 2
+  store i32 %count, ptr %count_p
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i1, %copy ]
+  %go = icmp ult i32 %i, %count
+  br i1 %go, label %pick, label %done
+pick:
+  %fixed = icmp ult i32 %i, %n
+  %base = select i1 %fixed, ptr %vals, ptr %more
+  %rest = sub i32 %i, %n
+  %at = select i1 %fixed, i32 %i, i32 %rest
+  br label %copy
+copy:
+  %src = getelementptr %NykVal, ptr %base, i32 %at
+  %v = load %NykVal, ptr %src
+  %dst = getelementptr %NykDefer, ptr %e, i64 0, i32 3, i32 %i
+  store %NykVal %v, ptr %dst
+  %i1 = add i32 %i, 1
+  br label %loop
+done:
+  ret ptr %e
+}
+
+define internal void @__nyk_defer_block() {
+  %next = load ptr, ptr @__nyk_defers
+  %e = call ptr @__nyk_defer_entry(ptr %next, i32 0, i32 0, ptr null, i32 0, ptr null)
+  store ptr %e, ptr @__nyk_defers
+  ret void
+}
+
+@.err_defer = private unnamed_addr constant [42 x i8] c"attempt to defer a call to a non-function\00"
+
+define internal void @__nyk_defer(i32 %n, ptr %vals, i32 %more_n, ptr %more) {
+  %next = load ptr, ptr @__nyk_defers
+  %e = call ptr @__nyk_defer_entry(ptr %next, i32 1, i32 %n, ptr %vals, i32 %more_n, ptr %more)
+  %f_p = getelementptr %NykDefer, ptr %e, i64 0, i32 3, i64 0
+  %tag = load i8, ptr %f_p
+  %is_fn = icmp eq i8 %tag, 6
+  %is_print = icmp eq i8 %tag, 7
+  %ok = or i1 %is_fn, %is_print
+  br i1 %ok, label %push, label %bad
+bad:
+  call void @__nyk_error(ptr @.err_defer)
+  unreachable
+push:
+  store ptr %e, ptr @__nyk_defers
+  ret void
+}
+
+define internal void @__nyk_defer_hold(i32 %depth, i32 %n, ptr %vals, i32 %more_n, ptr %more) {
+entry:
+  br label %loop
+loop:
+  %link = phi ptr [ @__nyk_defers, %entry ], [ %e, %skip ]
+  %left = phi i32 [ %depth, %entry ], [ %left1, %skip ]
+  %e = load ptr, ptr %link
+  %none = icmp eq ptr %e, null
+  br i1 %none, label %done, label %look
+look:
+  %call_p = getelementptr %NykDefer, ptr %e, i64 0, i32 1
+  %is_call = load i32, ptr %call_p
+  %is_block = icmp eq i32 %is_call, 0
+  %last = icmp eq i32 %left, 0
+  %found = and i1 %is_block, %last
+  br i1 %found, label %hold, label %skip
+skip:
+  %step = zext i1 %is_block to i32
+  %left1 = sub i32 %left, %step
+  br label %loop
+hold:
+  %next = load ptr, ptr %e
+  %new = call ptr @__nyk_defer_entry(ptr %next, i32 0, i32 %n, ptr %vals, i32 %more_n, ptr %more)
+  store ptr %new, ptr %link
+  br label %done
+done:
+  ret void
+}
+
+define internal i32 @__nyk_run_defers() {
+entry:
+  br label %loop
+loop:
+  %e = load ptr, ptr @__nyk_defers
+  %none = icmp eq ptr %e, null
+  br i1 %none, label %empty, label %pop
+empty:
+  ret i32 0
+pop:
+  %next = load ptr, ptr %e
+  store ptr %next, ptr @__nyk_defers
+  %call_p = getelementptr %NykDefer, ptr %e, i64 0, i32 1
+  %is_call = load i32, ptr %call_p
+  %count_p = getelementptr %NykDefer, ptr %e, i64 0, i32 2
+  %count = load i32, ptr %count_p
+  %vals = getelementptr %NykDefer, ptr %e, i64 0, i32 3
+  %is_block = icmp eq i32 %is_call, 0
+  br i1 %is_block, label %held, label %run
+run:
+  %f = load %NykVal, ptr %vals
+  %tag = extractvalue %NykVal %f, 0
+  %raw = extractvalue %NykVal %f, 1
+  %argv = getelementptr %NykVal, ptr %vals, i64 1
+  %argc = sub i32 %count, 1
+  %is_print = icmp eq i8 %tag, 7
+  br i1 %is_print, label %show, label %invoke
+show:
+  call void @__nyk_print_list(ptr %argv, i32 %argc)
+  br label %loop
+invoke:
+  %env = inttoptr i64 %raw to ptr
+  %code = load ptr, ptr %env
+  %ignored = call i32 %code(ptr %env, ptr %argv, i32 %argc)
+  br label %loop
+held:
+  %area = call ptr @__nyk_ret_buf(i32 %count)
+  %val_end = getelementptr %NykVal, ptr null, i64 1
+  %val_size = ptrtoint ptr %val_end to i64
+  %count_z = zext i32 %count to i64
+  %bytes = mul i64 %count_z, %val_size
+  call void @llvm.memcpy.p0.p0.i64(ptr %area, ptr %vals, i64 %bytes, i1 false)
+  ret i32 %count
+}
+
+; Runs every pending deferred call when an error ends the program. One that
+; fails comes back here for the rest, and its error is the one reported.
+define internal void @__nyk_unwind_defers() {
+entry:
+  br label %loop
+loop:
+  %e = load ptr, ptr @__nyk_defers
+  %none = icmp eq ptr %e, null
+  br i1 %none, label %done, label %run
+run:
+  %n = call i32 @__nyk_run_defers()
+  br label %loop
+done:
   ret void
 }
 

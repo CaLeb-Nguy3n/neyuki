@@ -101,6 +101,8 @@ local function depth_stmt(stmt): int
         inner = depth_list(stmt.values)
     elseif v == "Expr" then
         inner = depth_expr(stmt.expr)
+    elseif v == "Defer" then
+        inner = depth_expr(stmt.call)
     end
     return inner + 1
 end
@@ -237,6 +239,8 @@ local function norm_stmt(stmt)
         return Stmt.Return(norm_list(stmt.values), stmt.id)
     elseif v == "Expr" then
         return Stmt.Expr(norm_expr(stmt.expr), stmt.id)
+    elseif v == "Defer" then
+        return Stmt.Defer(norm_expr(stmt.call), stmt.prepared, stmt.id)
     end
     return stmt
 end

@@ -674,6 +674,8 @@ local function fold_stmt(stmt, shadowed)
         return Stmt.Return(fold_list(stmt.values, shadowed), stmt.id)
     elseif v == "Expr" then
         return Stmt.Expr(fold_expr(stmt.expr, shadowed), stmt.id)
+    elseif v == "Defer" then
+        return Stmt.Defer(fold_expr(stmt.call, shadowed), stmt.prepared, stmt.id)
     elseif v == "AssignMany" then
         local targets = {}
         for i, t in ipairs(stmt.targets) do

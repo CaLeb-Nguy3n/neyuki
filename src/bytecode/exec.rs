@@ -566,6 +566,19 @@ pub enum ExecInst {
     CloseUpval {
         reg: u8,
     },
+    DeferBlock,
+    Defer {
+        base: u8,
+        count: u8,
+    },
+    DeferHold {
+        depth: u8,
+        base: u8,
+        count: u8,
+    },
+    DeferPop {
+        base: u8,
+    },
 
     AddI {
         dst: u8,
@@ -692,7 +705,7 @@ pub enum ExecInst {
 
 const _: () = assert!(std::mem::size_of::<ExecInst>() == 8);
 
-pub const NUM_EXEC_OPS: usize = 129;
+pub const NUM_EXEC_OPS: usize = 133;
 
 impl ExecInst {
     #[inline(always)]
@@ -827,6 +840,10 @@ impl ExecInst {
             ExecInst::EndSentinel => 126,
             ExecInst::ForLoopCount { .. } => 127,
             ExecInst::ForLoopCount1 { .. } => 128,
+            ExecInst::DeferBlock => 129,
+            ExecInst::Defer { .. } => 130,
+            ExecInst::DeferHold { .. } => 131,
+            ExecInst::DeferPop { .. } => 132,
         }
     }
 }
@@ -1094,6 +1111,12 @@ impl ExecProgram {
                 Instruction::TForCall { base, retc } => ExecInst::TForCall { base, retc },
                 Instruction::TForLoop { base, jump } => ExecInst::TForLoop { base, jump },
                 Instruction::CloseUpval { reg } => ExecInst::CloseUpval { reg },
+                Instruction::DeferBlock => ExecInst::DeferBlock,
+                Instruction::Defer { base, count } => ExecInst::Defer { base, count },
+                Instruction::DeferHold { depth, base, count } => {
+                    ExecInst::DeferHold { depth, base, count }
+                }
+                Instruction::DeferPop { base } => ExecInst::DeferPop { base },
                 Instruction::AddI { dst, a, imm } => ExecInst::AddI { dst, a, imm },
                 Instruction::SubI { dst, a, imm } => ExecInst::SubI { dst, a, imm },
                 Instruction::MulI { dst, a, imm } => ExecInst::MulI { dst, a, imm },

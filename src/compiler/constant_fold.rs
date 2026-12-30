@@ -886,6 +886,11 @@ fn fold_stmt_scoped(stmt: Stmt, shadowed: &mut HashSet<String>) -> Option<Stmt> 
             expr: fold_expr_scoped(expr, shadowed),
             id,
         }),
+        Stmt::Defer { call, prepared, id } => Some(Stmt::Defer {
+            call: fold_expr_scoped(call, shadowed),
+            prepared,
+            id,
+        }),
         Stmt::Break { id } => Some(Stmt::Break { id }),
         Stmt::Continue { id } => Some(Stmt::Continue { id }),
         Stmt::Goto { label, id } => Some(Stmt::Goto { label, id }),

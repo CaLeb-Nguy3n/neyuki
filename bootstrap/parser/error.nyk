@@ -178,12 +178,10 @@ end
 
 -- Words reserved for features to come. The tokenizer reads them as names,
 -- so they stay usable as field, method and key names (`coroutine.yield`,
--- `{ import = i }`), but they cannot name a variable. `defer` is also a
--- keyword already.
+-- `{ import = i }`), but they cannot name a variable.
 local FUTURE_KEYWORDS = {
     async = true,
     await = true,
-    defer = true,
     export = true,
     impl = true,
     import = true,

@@ -29,6 +29,7 @@ use corosensei::stack::{DefaultStack, Stack};
 use corosensei::{Coroutine, CoroutineResult, Yielder};
 
 use crate::args::{set_field, table_of};
+use crate::defer::{self, Deferred};
 use crate::{NykVal, TAG_TABLE, Table, gc, is_callable, protect, raise, stack_state, tasklib};
 
 /// The stack of each coroutine. Native code runs on it, the program's and
@@ -82,6 +83,8 @@ struct Co {
     yielder: *const Yielder<Vec<NykVal>, Vec<NykVal>>,
     /// Its stack's state while another stack runs.
     saved: StackState,
+    /// Its pending deferred calls while it is suspended.
+    defers: Vec<Deferred>,
     handle: NykVal,
     /// What it runs, which is only on its stack once it has started.
     func: NykVal,
@@ -143,6 +146,7 @@ pub(crate) fn new_coroutine(func: NykVal) -> NykVal {
         body: Some(body),
         yielder: std::ptr::null(),
         saved: StackState::default(),
+        defers: Vec::new(),
         handle,
         func,
         base,
@@ -192,11 +196,16 @@ pub(crate) fn resume(handle: NykVal, args: Vec<NykVal>) -> Result<Vec<NykVal>, V
         id: usize,
         caller: Option<usize>,
         outer: StackState,
+        outer_defers: usize,
     }
     impl Drop for Switch {
         fn drop(&mut self) {
             let inner = stack_state();
-            with_co(self.id, |co| co.saved = inner);
+            let defers = defer::suspend(self.outer_defers);
+            with_co(self.id, |co| {
+                co.saved = inner;
+                co.defers = defers;
+            });
             if let Some(caller) = self.caller {
                 set_status(caller, Status::Running);
             }
@@ -212,15 +221,16 @@ pub(crate) fn resume(handle: NykVal, args: Vec<NykVal>) -> Result<Vec<NykVal>, V
         }),
         None => MAIN_STATE.set(stack_state()),
     }
-    let saved = with_co(id, |co| {
+    let (saved, defers) = with_co(id, |co| {
         co.status = Status::Running;
         co.caller = caller;
-        co.saved
+        (co.saved, std::mem::take(&mut co.defers))
     });
     let switch = Switch {
         id,
         caller,
         outer: stack_state(),
+        outer_defers: defer::resume(defers),
     };
     crate::set_stack_state(saved);
     let result = gc::with_stack_low(|low| {
@@ -318,30 +328,32 @@ pub(crate) fn isyieldable(_args: &[NykVal]) -> Res {
 }
 
 /// `coroutine.close(co)`: kills a suspended or finished coroutine, unwinding
-/// its stack. `true`, or `false` and a message for one that is running.
+/// its stack and running its pending deferred calls, which cannot yield.
+/// `true`, or `false` and a message for one that is running or when a
+/// deferred call failed.
 pub(crate) fn close(args: &[NykVal]) -> Res {
     let Some(id) = coroutine_id(args.first(), "coroutine.close")? else {
         return Ok(vec![NykVal::bool(true)]);
     };
     Ok(match close_id(id) {
         Ok(()) => vec![NykVal::bool(true)],
-        Err(msg) => vec![NykVal::bool(false), NykVal::string(msg.as_bytes())],
+        Err(msg) => vec![NykVal::bool(false), NykVal::string(&msg)],
     })
 }
 
 /// Closes coroutine `id` if it is suspended or dead (see [`close`]).
-fn close_id(id: usize) -> Result<(), String> {
+fn close_id(id: usize) -> Result<(), Vec<u8>> {
     let status = status_of(id);
     if status != Status::Suspended && status != Status::Dead {
-        return Err(format!("cannot close a {} coroutine", status.name()));
+        return Err(format!("cannot close a {} coroutine", status.name()).into_bytes());
     }
-    let (body, saved) = with_co(id, |co| {
+    let (body, saved, defers) = with_co(id, |co| {
         co.status = Status::Dead;
         co.func = NykVal::NIL;
-        (co.body.take(), co.saved)
+        (co.body.take(), co.saved, std::mem::take(&mut co.defers))
     });
     unwind(body, saved);
-    Ok(())
+    defer::run_closed(defers)
 }
 
 /// Drops the stack of a coroutine that will not run again.
@@ -387,6 +399,7 @@ pub(crate) fn mark_resumed(marker: &mut gc::Marker) -> Option<RunningStack> {
 /// those that are not suspended are roots already.
 pub(crate) fn mark_coroutine(marker: &mut gc::Marker, id: usize) {
     let (func, suspended, stack) = with_co(id, |co| {
+        defer::mark(marker, &co.defers);
         (co.func, co.status == Status::Suspended, co.parked())
     });
     marker.mark(func);
@@ -395,7 +408,8 @@ pub(crate) fn mark_coroutine(marker: &mut gc::Marker, id: usize) {
     }
 }
 
-/// Closes the coroutines whose handle is not marked, and forgets them.
+/// Closes the coroutines whose handle is not marked, and forgets them. Their
+/// deferred calls do not run.
 pub(crate) fn close_unreachable(marker: &gc::Marker) {
     let garbage: Vec<(usize, Co)> = COROUTINES
         .with_borrow_mut(|cos| cos.extract_if(|_, co| !marker.is_live(co.handle)).collect());
@@ -418,7 +432,7 @@ impl Co {
 
 /// Closes the coroutine of `handle` (see [`close`]); a value that is not a
 /// handle is left alone.
-pub(crate) fn close_handle(handle: NykVal) -> Result<(), String> {
+pub(crate) fn close_handle(handle: NykVal) -> Result<(), Vec<u8>> {
     handle_id(handle).map_or(Ok(()), close_id)
 }
 

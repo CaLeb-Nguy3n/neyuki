@@ -200,6 +200,12 @@ pub(super) fn read_instruction(
     version: u8,
 ) -> Result<Instruction, String> {
     let tag = read_u8(bytes, cursor)?;
+    if tag >= 77 && version < 10 {
+        return Err(format!(
+            "instruction tag {} requires bytecode format 10 (file is format {})",
+            tag, version
+        ));
+    }
     if tag >= 75 && version < 9 {
         return Err(format!(
             "instruction tag {} requires bytecode format 9 (file is format {})",
@@ -462,6 +468,19 @@ pub(super) fn read_instruction(
         }),
         54 => Ok(Instruction::CloseUpval {
             reg: read_u8(bytes, cursor)?,
+        }),
+        77 => Ok(Instruction::DeferBlock),
+        78 => Ok(Instruction::Defer {
+            base: read_u8(bytes, cursor)?,
+            count: read_u8(bytes, cursor)?,
+        }),
+        79 => Ok(Instruction::DeferHold {
+            depth: read_u8(bytes, cursor)?,
+            base: read_u8(bytes, cursor)?,
+            count: read_u8(bytes, cursor)?,
+        }),
+        80 => Ok(Instruction::DeferPop {
+            base: read_u8(bytes, cursor)?,
         }),
         55 => Ok(Instruction::AddI {
             dst: read_u8(bytes, cursor)?,

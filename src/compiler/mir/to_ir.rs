@@ -180,6 +180,7 @@ impl MirToIr {
     fn convert_spread_source(&mut self, src: &MirSpreadSource) -> SpreadSource {
         match src {
             MirSpreadSource::Vararg => SpreadSource::Vararg,
+            MirSpreadSource::Deferred => SpreadSource::Deferred,
             MirSpreadSource::Call {
                 callee,
                 args,
@@ -324,6 +325,41 @@ impl MirToIr {
                     StatementKind::CloseUpvals(vars) => {
                         self.instructions.push(IrInst::CloseUpvals {
                             vars: vars.iter().copied().map(Self::var).collect(),
+                        });
+                    }
+                    StatementKind::DeferBlock => {
+                        self.instructions.push(IrInst::DeferBlock);
+                    }
+                    StatementKind::Defer { values, trailing } => {
+                        let values = values.iter().map(|v| self.materialize_operand(v)).collect();
+                        let source = match trailing {
+                            Some(source) => self.convert_spread_source(source),
+                            None => SpreadSource::Empty,
+                        };
+                        self.instructions.push(IrInst::Spread {
+                            source,
+                            sink: SpreadSink::Defer { values },
+                        });
+                    }
+                    StatementKind::HoldReturn {
+                        values,
+                        source,
+                        depth,
+                    } => {
+                        let values = values.iter().map(|v| self.materialize_operand(v)).collect();
+                        let source = self.convert_spread_source(source);
+                        self.instructions.push(IrInst::Spread {
+                            source,
+                            sink: SpreadSink::Hold {
+                                values,
+                                depth: *depth,
+                            },
+                        });
+                    }
+                    StatementKind::RunDefers => {
+                        self.instructions.push(IrInst::Spread {
+                            source: SpreadSource::Deferred,
+                            sink: SpreadSink::Values { dsts: Vec::new() },
                         });
                     }
                     StatementKind::VarargMany(dsts) => {

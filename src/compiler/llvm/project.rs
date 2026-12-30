@@ -326,6 +326,20 @@ impl Locals {
 fn scan_requires(body: &MirBody, out: &mut Vec<Required>) {
     let locals = Locals::of(body);
     for bb in &body.blocks {
+        for stmt in &bb.statements {
+            match &stmt.kind {
+                StatementKind::Defer { values, trailing } => {
+                    if let Some((callee, args)) = values.split_first() {
+                        out.extend(locals.required(callee, args, trailing.is_some()));
+                    }
+                    if let Some(trailing) = trailing {
+                        locals.spread(trailing, out);
+                    }
+                }
+                StatementKind::HoldReturn { source, .. } => locals.spread(source, out),
+                _ => {}
+            }
+        }
         match &bb.terminator {
             TerminatorKind::Call { callee, args, .. } => {
                 out.extend(locals.required(callee, args, false));

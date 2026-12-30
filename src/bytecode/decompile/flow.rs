@@ -155,6 +155,8 @@ pub(super) fn access(inst: &Instruction, proto: &Proto, open: Option<Reg>) -> Ac
         | I::GeI { a, .. } => acc.reads.push(a),
         I::Test { reg, .. } => acc.reads.push(reg),
         I::Jump { .. } | I::TForLoop { .. } | I::CloseUpval { .. } => {}
+        // `try_decompile` rejects these.
+        I::DeferBlock | I::Defer { .. } | I::DeferHold { .. } | I::DeferPop { .. } => {}
         I::Call { callee, argc, retc } => {
             let first = usize::from(callee) + 1;
             let end = if argc == MULTRET {

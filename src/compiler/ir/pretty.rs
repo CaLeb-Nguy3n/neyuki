@@ -158,6 +158,8 @@ pub fn format_inst(inst: &IrInst) -> String {
                     format!("v{}({})...", callee.0, args_str.join(", "))
                 }
                 crate::compiler::ir::inst::SpreadSource::Vararg => "...".to_string(),
+                crate::compiler::ir::inst::SpreadSource::Deferred => "run_defers".to_string(),
+                crate::compiler::ir::inst::SpreadSource::Empty => "()".to_string(),
             };
             match sink {
                 crate::compiler::ir::inst::SpreadSink::Call {
@@ -186,6 +188,17 @@ pub fn format_inst(inst: &IrInst) -> String {
                     all.push(src);
                     format!("return {}", all.join(", "))
                 }
+                crate::compiler::ir::inst::SpreadSink::Defer { values } => {
+                    let mut all: Vec<String> = values.iter().map(|v| format!("v{}", v.0)).collect();
+                    all.push(src);
+                    format!("defer {}", all.join(", "))
+                }
+                crate::compiler::ir::inst::SpreadSink::Hold { values, depth } => {
+                    let mut all: Vec<String> = values.iter().map(|v| format!("v{}", v.0)).collect();
+                    all.push(src);
+                    format!("hold[{}] {}", depth, all.join(", "))
+                }
+                crate::compiler::ir::inst::SpreadSink::Values { dsts } if dsts.is_empty() => src,
                 crate::compiler::ir::inst::SpreadSink::Values { dsts } => {
                     let dsts_str: Vec<String> = dsts.iter().map(|d| format!("v{}", d.0)).collect();
                     format!("{} = {}", dsts_str.join(", "), src)
@@ -233,6 +246,7 @@ pub fn format_inst(inst: &IrInst) -> String {
             let vars_str: Vec<String> = vars.iter().map(|v| format!("v{}", v.0)).collect();
             format!("close_upvals [{}]", vars_str.join(", "))
         }
+        IrInst::DeferBlock => "defer_block".to_string(),
         IrInst::Jump(lbl) => format!("jump L{}", lbl.0),
         IrInst::JumpIfFalse { cond, target } => format!("jump_if_false v{}, L{}", cond.0, target.0),
         IrInst::Label(lbl) => format!("label L{}:", lbl.0),

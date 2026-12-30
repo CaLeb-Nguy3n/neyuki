@@ -20,6 +20,12 @@ enum Stmt
     Goto(label, id),
     Label(name, id),
     Expr(expr, id),
+    -- `defer f(...)`: evaluates the callee and the arguments now and calls it
+    -- when the block around it exits. `defer do ... end` is the deferred call
+    -- of a function made from the block. `prepared` is set for
+    -- `defer a?.b()`, where running `call` now gives what to call at the
+    -- exit: the function, then its arguments.
+    Defer(call, prepared, id),
     -- `type Name = ...` or `export type Name = ...`. Erased before code
     -- generation: it exists for the checker and for tooling. `ty` is the
     -- aliased type as source text, like every other annotation, and

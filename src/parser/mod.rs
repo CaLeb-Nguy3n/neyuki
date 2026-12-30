@@ -126,12 +126,10 @@ pub struct Parser {
 
 /// Words reserved for features to come. The tokenizer reads them as names,
 /// so they stay usable as field, method and key names (`coroutine.yield`,
-/// `{ import = i }`), but they cannot name a variable. `defer` is also a
-/// keyword already.
+/// `{ import = i }`), but they cannot name a variable.
 pub(crate) const FUTURE_KEYWORDS: &[&str] = &[
     "async",
     "await",
-    "defer",
     "export",
     "impl",
     "import",
@@ -1038,6 +1036,8 @@ mod tests {
             "local { end } = t",
             "local { a as for } = t",
             "local nil = 1",
+            "local defer = 1",
+            "print(defer)",
         ] {
             let err = Parser::new(src).parse_program().unwrap_err();
             assert!(err.contains("is a reserved word"), "{src}: {err}");
@@ -1051,6 +1051,53 @@ mod tests {
             "print(type(1))\nlocal type = 2\nprint(type)",
         ] {
             assert!(Parser::new(src).parse_program().is_ok(), "{src}");
+        }
+    }
+
+    #[test]
+    fn test_defer_takes_a_call_or_a_block() {
+        for src in [
+            "defer f()",
+            "defer a.b:c(1)",
+            "defer a?.b(1)",
+            "defer a?:b()",
+            "defer f { x = 1 }",
+            "defer (function() end)()",
+            "defer do f() end",
+            "defer { f() }",
+            "defer do { f() }",
+            "defer do for i = 1, 2 do break end end",
+            "defer do while true do if x then continue end end end",
+            "defer do local g = function() return 1 end end",
+            "local t = { defer = 1 }\nt.defer = 2",
+        ] {
+            let parsed = Parser::new(src).parse_program();
+            assert!(parsed.is_ok(), "{src}: {parsed:?}");
+        }
+        for src in [
+            "defer x",
+            "defer 1 + f()",
+            "defer (f())",
+            "defer a?.b",
+            "defer x = 1",
+            "defer if a then f() else g()",
+            "defer match a { case 1: f() default: g() }",
+        ] {
+            let err = Parser::new(src).parse_program().unwrap_err();
+            assert!(
+                err.contains("'defer' must be followed by a function call"),
+                "{src}: {err}"
+            );
+        }
+        for (src, word) in [
+            ("defer do\n return end", "return"),
+            ("defer do\n if x then return 1 end end", "return"),
+            ("for i = 1, 2 do defer {\n break } end", "break"),
+            ("while x do defer do\n do continue end end end", "continue"),
+        ] {
+            let err = Parser::new(src).parse_program().unwrap_err();
+            let want = format!("[line 2] '{word}' cannot leave a 'defer' block");
+            assert!(err.contains(&want), "{src}: {err}");
         }
     }
 

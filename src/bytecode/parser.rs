@@ -169,6 +169,18 @@ pub fn parse_assembly(text: &str) -> Result<Proto, String> {
     Ok(proto)
 }
 
+/// `count N`, or just `N`.
+fn parse_count(parts: &[&str], op: &str) -> Result<u8, String> {
+    let token = match parts {
+        ["count", count, ..] | [count, ..] => count,
+        [] => return Err(format!("{} missing count", op)),
+    };
+    token
+        .trim_end_matches(',')
+        .parse::<u8>()
+        .map_err(|e| e.to_string())
+}
+
 fn parse_reg(token: &str) -> Result<u8, String> {
     let clean = token.trim().trim_end_matches(',');
     if let Some(reg_num) = clean.strip_prefix('R') {
@@ -685,6 +697,27 @@ fn parse_instruction_line(line: &str) -> Result<Option<Instruction>, String> {
             let reg = parse_reg(parts.get(1).ok_or("CLOSEUPVAL missing reg")?)?;
             Ok(Some(Instruction::CloseUpval { reg }))
         }
+        "DEFERBLOCK" => Ok(Some(Instruction::DeferBlock)),
+        "DEFER" => {
+            let base = parse_reg(parts.get(1).ok_or("DEFER missing base")?)?;
+            let count = parse_count(&parts[2..], "DEFER")?;
+            Ok(Some(Instruction::Defer { base, count }))
+        }
+        "DEFERHOLD" => {
+            let depth = parts
+                .get(1)
+                .ok_or("DEFERHOLD missing depth")?
+                .trim_end_matches(',')
+                .parse::<u8>()
+                .map_err(|e| e.to_string())?;
+            let base = parse_reg(parts.get(2).ok_or("DEFERHOLD missing base")?)?;
+            let count = parse_count(&parts[3..], "DEFERHOLD")?;
+            Ok(Some(Instruction::DeferHold { depth, base, count }))
+        }
+        "DEFERPOP" => {
+            let base = parse_reg(parts.get(1).ok_or("DEFERPOP missing base")?)?;
+            Ok(Some(Instruction::DeferPop { base }))
+        }
         "ADDK" | "SUBK" | "MULK" | "IDIVK" | "MODK" => {
             let dst = parse_reg(parts.get(1).ok_or_else(|| format!("{} missing dst", op))?)?;
             let a = parse_reg(parts.get(2).ok_or_else(|| format!("{} missing a", op))?)?;
@@ -1082,6 +1115,16 @@ mod tests {
             .instructions
             .push(Instruction::TForLoop { base: 0, jump: 5 });
         proto.instructions.push(Instruction::CloseUpval { reg: 4 });
+        proto.instructions.push(Instruction::DeferBlock);
+        proto
+            .instructions
+            .push(Instruction::Defer { base: 1, count: 2 });
+        proto.instructions.push(Instruction::DeferHold {
+            depth: 1,
+            base: 2,
+            count: 255,
+        });
+        proto.instructions.push(Instruction::DeferPop { base: 3 });
         proto.instructions.push(Instruction::AddI {
             dst: 0,
             a: 1,

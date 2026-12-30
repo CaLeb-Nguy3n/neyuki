@@ -101,7 +101,7 @@ pub fn walk_stmt<V: AstVisitor + ?Sized>(visitor: &mut V, stmt: &Stmt) {
                 visitor.visit_expr(e);
             }
         }
-        Stmt::Expr { expr, .. } => {
+        Stmt::Expr { expr, .. } | Stmt::Defer { call: expr, .. } => {
             visitor.visit_expr(expr);
         }
         Stmt::Break { .. }

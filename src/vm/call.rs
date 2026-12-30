@@ -39,13 +39,19 @@ impl VM {
             self.stack.resize(needed + 1, Value::NIL);
         }
         self.frames.push(CallFrame::new(closure, base));
+        let defers = self.defers.len();
         let result = self.run_to_depth(depth);
         self.frames.truncate(depth);
         // Upvalues captured by the module's closures live on in the closures
         // themselves; closing them here just moves the values across.
         self.close_upvalues(prev_stack_len);
         self.stack.truncate(prev_stack_len);
-        result
+        if self.is_yielding {
+            // The yield fails: a module's frames cannot be resumed.
+            self.defers.truncate(defers);
+            return result;
+        }
+        result.map_err(|err| self.unwind_defers(defers, err))
     }
 
     /// Writes the results of a native (or `__call`) invocation back into the
@@ -162,6 +168,7 @@ impl VM {
                     return Err(err);
                 }
                 self.returned.clear();
+                let defers = self.defers.len();
                 match self.run_to_depth(depth) {
                     Ok(res) => {
                         // No return hook here: the callee reports its own
@@ -181,12 +188,13 @@ impl VM {
                         }
                     }
                     Err(err) => {
-                        if !self.is_yielding {
-                            self.frames.truncate(depth);
-                            self.close_upvalues(prev_stack_len);
-                            self.stack.truncate(prev_stack_len);
+                        if self.is_yielding {
+                            return Err(err);
                         }
-                        Err(err)
+                        self.frames.truncate(depth);
+                        self.close_upvalues(prev_stack_len);
+                        self.stack.truncate(prev_stack_len);
+                        Err(self.unwind_defers(defers, err))
                     }
                 }
             }

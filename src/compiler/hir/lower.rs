@@ -244,6 +244,10 @@ impl<'a> HirLowerer<'a> {
             Stmt::Goto { label, .. } => HirStmtKind::Goto(label.clone()),
             Stmt::Label { name, .. } => HirStmtKind::Label(name.clone()),
             Stmt::Expr { expr, .. } => HirStmtKind::Expr(self.lower_expr(expr)),
+            Stmt::Defer { call, prepared, .. } => HirStmtKind::Defer {
+                call: self.lower_expr(call),
+                prepared: *prepared,
+            },
         };
 
         Some(HirStmt {

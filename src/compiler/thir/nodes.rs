@@ -111,6 +111,11 @@ pub enum ThirStmtKind {
     Goto(String),
     Label(String),
     Expr(ThirExpr),
+    /// See `ast::Stmt::Defer`.
+    Defer {
+        call: ThirExpr,
+        prepared: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

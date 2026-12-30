@@ -827,7 +827,10 @@ pub fn format_source(source: &str) -> Result<String, String> {
                         || (has_word(&stripped, "while")
                             && has_word(&stripped, "do")
                             && !has_word(&stripped, "end"))
-                        || (starts_with_keyword(trimmed, "do")
+                        || ((starts_with_keyword(trimmed, "do")
+                            || trimmed
+                                .strip_prefix("defer")
+                                .is_some_and(|rest| starts_with_keyword(rest.trim_start(), "do")))
                             && !has_block_brace
                             && !has_word(&stripped, "end"))
                         || (starts_with_keyword(trimmed, "repeat")
@@ -1259,6 +1262,18 @@ mod tests {
         let input = "local function abc(a) {\nif a > 1 {\nreturn a\n} elseif a == 1 {\nreturn 1\n} else {\nreturn 0\n}\n}\n";
         let expected = "local function abc(a) {\n    if a > 1 {\n        return a\n    } elseif a == 1 {\n        return 1\n    } else {\n        return 0\n    }\n}\n";
         assert_eq!(format_source(input).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_format_source_defer_in_both_styles() {
+        let ends = "do\n    defer f(1)\n    defer do\n        g()\n    end\nend\n";
+        let braces = "do {\n    defer f(1)\n    defer {\n        g()\n    }\n}\n";
+        let messy = "do\ndefer f(1)\ndefer do\ng()\nend\nend\n";
+        assert_eq!(format_source(messy).unwrap(), ends);
+        let to = |src: &str, style| format_source_styled(src, style).unwrap();
+        assert_eq!(to(ends, BlockStyle::Braces), braces);
+        assert_eq!(to(braces, BlockStyle::ThenEnd), ends);
+        assert_eq!(to(braces, BlockStyle::Braces), braces);
     }
 
     #[test]

@@ -20,9 +20,16 @@ pub enum SpreadSink {
     Return { values: Vec<IrVar> },
     /// Cut to exactly `dsts.len()` values, padded with nil, and copied out.
     Values { dsts: Vec<IrVar> },
+    /// Deferred until the innermost block with a `defer` exits: the function
+    /// and its arguments, after the fixed `values`.
+    Defer { values: Vec<IrVar> },
+    /// Put aside, after the fixed `values`, for a `return` that leaves
+    /// `depth` more blocks with a `defer` before the one that returns them.
+    Hold { values: Vec<IrVar>, depth: u8 },
 }
 
-/// What produces a run of values: a call keeping all its results, or `...`.
+/// What produces a run of values: a call keeping all its results, `...`, or
+/// the end of a block with a `defer`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SpreadSource {
     Call {
@@ -33,6 +40,11 @@ pub enum SpreadSource {
         trailing: Option<Box<SpreadSource>>,
     },
     Vararg,
+    /// Runs the deferred calls of the innermost block with a `defer`, then
+    /// yields what a `Hold` put aside there.
+    Deferred,
+    /// No values, for a sink that has only fixed ones.
+    Empty,
 }
 
 impl SpreadSource {
@@ -63,6 +75,9 @@ impl SpreadSource {
                 1 + args.len() + nested
             }
             Self::Vararg => 1,
+            // A deferred call or, after the last one, a nil and the values.
+            Self::Deferred => 2,
+            Self::Empty => 0,
         }
     }
 }
@@ -180,6 +195,8 @@ pub enum IrInst {
     CloseUpvals {
         vars: Vec<IrVar>,
     },
+    /// Enters a block that has a `defer` of its own.
+    DeferBlock,
     Jump(IrLabel),
     JumpIfFalse {
         cond: IrVar,
@@ -367,7 +384,9 @@ impl IrInst {
                         }
                     }
                     SpreadSink::List { table } => f(*table),
-                    SpreadSink::Return { values } => {
+                    SpreadSink::Return { values }
+                    | SpreadSink::Defer { values }
+                    | SpreadSink::Hold { values, .. } => {
                         for &v in values {
                             f(v);
                         }

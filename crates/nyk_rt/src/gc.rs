@@ -1039,7 +1039,8 @@ fn finalize(garbage: &[NykVal]) -> Result<(), Vec<u8>> {
     with_roots(garbage, || {
         for &table in garbage {
             if let Some(handler) = metamethod(table, c"__gc").filter(|&h| is_callable(h)) {
-                let ran = crate::protect(|| crate::call_value(handler, &[table]));
+                let ran =
+                    crate::as_callback(|| crate::protect(|| crate::call_direct(handler, &[table])));
                 if first_error.is_ok() {
                     first_error = ran.map(|_| ());
                 }

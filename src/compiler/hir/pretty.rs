@@ -204,6 +204,11 @@ fn write_stmt(out: &mut String, stmt: &HirStmt, depth: usize) {
             write_expr(out, expr);
             out.push('\n');
         }
+        HirStmtKind::Defer { call, .. } => {
+            out.push_str("defer ");
+            write_expr(out, call);
+            out.push('\n');
+        }
     }
 }
 

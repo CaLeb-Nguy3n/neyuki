@@ -280,6 +280,12 @@ local function eliminate_dead_temps(body): boolean
                 for _, v in ipairs(s.vars) do
                     read(reads, v)
                 end
+            elseif k == "Defer" or k == "HoldReturn" then
+                for _, v in ipairs(s.values) do
+                    mark_operand(v, reads)
+                end
+                local source = k == "Defer" and s.trailing or s.source
+                if source != nil then mark_spread(source, reads) end
             end
         end
         local t = bb.terminator

@@ -152,7 +152,7 @@ fn parse_primary_inner(parser: &mut Parser) -> Result<Pat, String> {
 
     let name_start = parser.current_loc();
     let line = parser.peek().line;
-    // `defer` is a keyword already, so test the word and not its kind.
+    // The words reserved for the future are read as names.
     if is_reserved_name("name", &parser.peek().value) {
         return Err(reserved_word_error(line, &parser.peek().value));
     }

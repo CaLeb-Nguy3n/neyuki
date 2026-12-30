@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use crate::vm::builtins::global::finish_protected;
 use crate::vm::call::MAX_CALL_CHAIN;
+use crate::vm::defer::Unwinding;
 use crate::vm::frame::CallFrame;
 use crate::vm::machine::{
     CoroutineState, HookEvent, ProtectRequest, ProtectedCall, SavedCaller, VM,
@@ -77,6 +78,7 @@ pub(crate) fn new_coroutine(vm: &mut VM, func: Value) -> Value {
         open_upvalues: Vec::new(),
         resume_error: None,
         protected: Vec::new(),
+        defers: Vec::new(),
     };
     let state_rc = Rc::new(RefCell::new(state));
     // The map holds only a WEAK reference: the handle owns the state
@@ -146,9 +148,12 @@ pub(crate) fn coroutine_resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>
     }
     let saved_floor = std::mem::replace(&mut vm.yield_floor, vm.native_calls);
     let saved_protected = std::mem::replace(&mut vm.protected_floor, vm.protected.len());
+    let saved_defers = std::mem::replace(&mut vm.defer_floor, vm.defers.len());
     let saved_below = vm.frames_below;
     vm.frames_below += vm.frames.len();
     let res = resume(vm, args);
+    vm.defers.truncate(vm.defer_floor);
+    vm.defer_floor = saved_defers;
     vm.frames_below = saved_below;
     vm.yield_floor = saved_floor;
     vm.protected_floor = saved_protected;
@@ -233,6 +238,7 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
             vm.frames_below += call.frames.len();
             vm.protected.push(call);
         }
+        vm.defers.append(&mut co_state.defers);
         drop(co_state);
         vm.unpark_upvalues(parked);
         let mut co_state = co_rc.borrow_mut();
@@ -306,6 +312,7 @@ fn resume(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
             cs.frames = std::mem::take(&mut vm.frames);
             cs.open_upvalues = parked;
             cs.protected = vm.protected.split_off(vm.protected_floor);
+            cs.defers = vm.defers.split_off(vm.defer_floor);
             cs.status = "suspended".to_string();
             let yielded = std::mem::take(&mut cs.yield_values);
             drop(cs);
@@ -399,11 +406,23 @@ fn run_coroutine(
                 callee,
                 retc,
                 handler: request.handler,
+                defers: vm.defers.len() - vm.defer_floor,
+                unwinding: None,
             };
             vm.protected.push(call);
             step = start_protected(vm, request.func, request.args);
             continue;
         }
+        let outcome = match outcome {
+            Err(err) if !vm.must_unwind() => match start_deferred(vm, err) {
+                Ok(started) => {
+                    step = started;
+                    continue;
+                }
+                Err(err) => Err(err),
+            },
+            outcome => outcome,
+        };
         if vm.protected.len() <= vm.protected_floor {
             return outcome;
         }
@@ -413,11 +432,55 @@ fn run_coroutine(
         vm.stack = call.stack;
         vm.frames = call.frames;
         vm.unpark_upvalues(call.open_upvalues);
+        if let Some(Unwinding { err, trace }) = call.unwinding {
+            step = Step::Done(Err(match outcome {
+                Ok(_) => {
+                    vm.error_trace = trace;
+                    err
+                }
+                // A deferred call that fails replaces the error.
+                Err(newer) => newer,
+            }));
+            continue;
+        }
         step = match finish_protected(vm, outcome, call.handler.as_ref()) {
             Ok(results) => deliver(vm, call.callee, call.retc, results),
             Err(err) => Step::Done(Err(err)),
         };
     }
+}
+
+/// Starts the newest deferred call the error `err` skipped on its way to the
+/// innermost protected call, or gives the error back when there is none. The
+/// call runs like the body of a protected one, so it may yield.
+fn start_deferred(vm: &mut VM, err: String) -> Result<Step, String> {
+    let base = match vm.protected[vm.protected_floor..].last() {
+        Some(call) => vm.defer_floor + call.defers,
+        None => vm.defer_floor,
+    };
+    let Some((func, args)) = vm.next_deferred(base) else {
+        return Err(err);
+    };
+    vm.note_error_here();
+    // The frames the error came through are gone.
+    vm.close_upvalues(0);
+    vm.stack.clear();
+    vm.frames.clear();
+    let call = ProtectedCall {
+        stack: Vec::new(),
+        frames: Vec::new(),
+        open_upvalues: Vec::new(),
+        callee: 0,
+        retc: 0,
+        handler: None,
+        defers: vm.defers.len() - vm.defer_floor,
+        unwinding: Some(Unwinding {
+            err,
+            trace: vm.error_trace.take(),
+        }),
+    };
+    vm.protected.push(call);
+    Ok(start_protected(vm, func, args))
 }
 
 /// Starts the body of a protected call on the empty stack.
@@ -612,7 +675,9 @@ fn coroutine_isyieldable(vm: &mut VM, _args: &[Value]) -> Result<Vec<Value>, Str
 }
 
 /// `coroutine.close(co)`: kills a suspended or finished coroutine, freeing
-/// its stack. Returns true, or false and a message for one still running.
+/// its stack and running its pending deferred calls, which cannot yield.
+/// Returns true, or false and a message for one still running or when a
+/// deferred call failed.
 pub(crate) fn coroutine_close(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>, String> {
     let Some(co_id) = live_coroutine(vm, args.first(), "coroutine.close")? else {
         return Ok(vec![Value::TRUE]);
@@ -631,7 +696,25 @@ pub(crate) fn coroutine_close(vm: &mut VM, args: &[Value]) -> Result<Vec<Value>,
     state.frames = Vec::new();
     state.open_upvalues = Vec::new();
     state.protected = Vec::new();
+    let defers = std::mem::take(&mut state.defers);
     drop(state);
     vm.co_states.remove(&co_id);
-    Ok(vec![Value::TRUE])
+
+    let base = vm.defers.len();
+    vm.defers.extend(defers);
+    let mut failed = None;
+    while let Some((func, deferred_args)) = vm.next_deferred(base) {
+        if let Err(err) = vm.call_function(func, &deferred_args) {
+            if vm.must_unwind() {
+                vm.defers.truncate(base);
+                return Err(err);
+            }
+            vm.error_trace = None;
+            failed = Some(err);
+        }
+    }
+    Ok(match failed {
+        Some(err) => vec![Value::FALSE, Value::string(err)],
+        None => vec![Value::TRUE],
+    })
 }

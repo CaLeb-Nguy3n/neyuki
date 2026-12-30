@@ -93,6 +93,7 @@ mod bufferlib;
 mod corolib;
 mod cryptolib;
 mod csvlib;
+mod defer;
 mod extlib;
 mod ffilib;
 mod fields;
@@ -124,7 +125,7 @@ mod yamllib;
 /// when they differ. Raise it together with `ABI_SYMBOL` in
 /// `src/compiler/llvm/runtime.rs`, where the rules for that are.
 #[unsafe(no_mangle)]
-pub extern "C-unwind" fn __nyk_abi_5() {}
+pub extern "C-unwind" fn __nyk_abi_6() {}
 
 /// Set in the `raw` of a string value that points to a plain C string, one of
 /// this library's own names. Every other string value points to bytes with
@@ -299,8 +300,9 @@ fn fail(msg: &str) -> ! {
 // extension's `api->call`) unwinds to it as a Rust panic carrying a
 // [`Raised`]: through this runtime's functions, which are `extern
 // "C-unwind"`, and through the generated code, which LLVM gives unwind
-// tables because nothing in it is `nounwind`. Nothing needs cleaning up on
-// the way, since the collector frees the values. An error that nothing catches
+// tables because nothing in it is `nounwind`. All there is to clean up are
+// the deferred calls it skipped (`defer.rs`), which run where it is caught,
+// since the collector frees the values. An error that nothing catches
 // prints and exits right where it is raised, as it did before `pcall`
 // existed, so the generated `main` never sees an unwind.
 
@@ -309,6 +311,9 @@ thread_local! {
     static CATCHERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// How many native callbacks ([`call_value`]) this stack is inside.
     static CALLBACKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Set while the program ends with an error and its deferred calls run:
+    /// where the last of them failed (see [`trace::describe`]).
+    static LAST_TRACE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// The state of the running stack that a coroutine switch swaps.
@@ -334,21 +339,34 @@ struct Raised(Vec<u8>);
 /// with status 1, as the VM does.
 fn raise(msg: Vec<u8>) -> ! {
     if CATCHERS.get() > 0 {
+        LAST_TRACE.with_borrow_mut(|last| {
+            if let Some(last) = last {
+                *last = trace::describe();
+            }
+        });
         // `resume_unwind` skips the panic hook, so nothing is printed.
         std::panic::resume_unwind(Box::new(Raised(msg)));
+    }
+    let mut msg = msg;
+    let mut place = trace::describe();
+    LAST_TRACE.set(Some(String::new()));
+    if let Some(newer) = defer::unwind(0) {
+        msg = newer;
+        place = LAST_TRACE.take().unwrap_or_default();
     }
     // Flushed so the output comes before the error, as it would on the VM.
     flush_all();
     eprint!(
         "runtime error: {}\n{}",
         String::from_utf8_lossy(&msg),
-        trace::describe()
+        place
     );
     std::process::exit(1)
 }
 
 /// Runs `f`, returning the message of a runtime error it raises instead of
-/// letting the error end the program. A Rust panic that is not a runtime
+/// letting the error end the program, once the calls that `f` deferred and
+/// the error skipped have run. A Rust panic that is not a runtime
 /// error (a bug in this runtime) keeps unwinding.
 fn protect<T>(f: impl FnOnce() -> T) -> Result<T, Vec<u8>> {
     /// Leaves the catcher count as it was, however `f` ends.
@@ -358,13 +376,14 @@ fn protect<T>(f: impl FnOnce() -> T) -> Result<T, Vec<u8>> {
             CATCHERS.set(CATCHERS.get() - 1);
         }
     }
+    let defers = defer::height();
     CATCHERS.set(CATCHERS.get() + 1);
     let caught = {
         let _catching = Catching;
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
     };
     caught.map_err(|payload| match payload.downcast::<Raised>() {
-        Ok(raised) => raised.0,
+        Ok(raised) => defer::unwind(defers).unwrap_or(raised.0),
         Err(other) => std::panic::resume_unwind(other),
     })
 }
@@ -2118,7 +2137,7 @@ fn native_xpcall(args: &[NykVal]) -> Cow<'_, [NykVal]> {
         }
         Err(msg) => {
             let err = NykVal::string(&msg);
-            match protect(|| call_value(handler, &[err])) {
+            match as_callback(|| protect(|| call_direct(handler, &[err]))) {
                 Ok(results) => vec![NykVal::bool(false), results.first().copied().unwrap_or(err)],
                 Err(inner) => {
                     let mut text = b"error in error handling: ".to_vec();
@@ -2441,6 +2460,27 @@ unsafe fn call_dyn(tag: u8, raw: i64, argc: u32, argv: *const NykVal, owned: boo
 /// comparator, `string.gsub`'s replacement function, a metamethod). The
 /// callee cannot yield (see `corolib.rs`).
 fn call_value(f: NykVal, call_args: &[NykVal]) -> Vec<NykVal> {
+    as_callback(|| {
+        let defers = defer::height();
+        let call = std::panic::AssertUnwindSafe(|| call_direct(f, call_args));
+        std::panic::catch_unwind(call).unwrap_or_else(|payload| {
+            // What the callee deferred is part of the callback, so it runs
+            // before the native sees the error, and cannot yield either.
+            let payload = match payload.downcast::<Raised>() {
+                Ok(raised) => match defer::unwind(defers) {
+                    Some(newer) => Box::new(Raised(newer)),
+                    None => raised,
+                },
+                Err(other) => other,
+            };
+            std::panic::resume_unwind(payload)
+        })
+    })
+}
+
+/// Runs `f`, which calls back into the program from a native, so that the
+/// program cannot yield in it.
+fn as_callback<T>(f: impl FnOnce() -> T) -> T {
     /// Leaves the callback count as it was, however the call ends.
     struct Callback;
     impl Drop for Callback {
@@ -2450,7 +2490,7 @@ fn call_value(f: NykVal, call_args: &[NykVal]) -> Vec<NykVal> {
     }
     CALLBACKS.set(CALLBACKS.get() + 1);
     let _callback = Callback;
-    call_direct(f, call_args)
+    f()
 }
 
 /// Calls `f` like [`call_value`], but as part of the program rather than a
@@ -2684,6 +2724,7 @@ fn mark_roots(marker: &mut gc::Marker) {
     jsonlib::mark_roots(marker);
     extlib::mark_roots(marker);
     tasklib::mark_roots(marker);
+    defer::mark_roots(marker);
 }
 
 #[cfg(test)]

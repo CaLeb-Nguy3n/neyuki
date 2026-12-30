@@ -19,11 +19,10 @@ This document defines the formal grammar, lexical structure, type system, and ev
   or        repeat    return    then      true      until
   while
   ```
-  `defer` has no meaning yet; it is reserved for a statement to come.
 - Words reserved for future use. They are names to the tokenizer, but cannot name a variable:
   ```text
-  async     await     defer     export    impl
-  import    interface trait     yield
+  async     await     export    impl      import
+  interface trait     yield
   ```
 - Contextual words are ordinary names except in one position, so they can name variables too:
   - `type`: at the start of `type Name =` or `type Name<` (a type alias). `type(x)` is the builtin function, and `local type = 1` declares a local.
@@ -74,6 +73,7 @@ Statement       ::= BindingStmt
                   | ReturnStmt
                   | BreakStmt
                   | ContinueStmt
+                  | DeferStmt
                   | TypeAliasStmt
                   | ExprStmt
 
@@ -191,6 +191,10 @@ EnumFieldList   ::= IDENTIFIER { "," IDENTIFIER }
 ReturnStmt      ::= "return" [ ExprList ]
 BreakStmt       ::= "break"
 ContinueStmt    ::= "continue"
+DeferStmt       ::= "defer" ( CallExpr | "do" StatementList "end" | [ "do" ] BraceBlock )
+                    (* CallExpr: an Expr that is a function or method call, with "?." or "?:"
+                       steps in it or not. "return", and "break" or "continue" of a loop
+                       outside, are errors in the block. *)
 ExprStmt        ::= Expr
 
 ExprList        ::= Expr { "," Expr }
@@ -306,3 +310,11 @@ A `TypeAliasStmt` names a type for its scope (blocks scope aliases like locals; 
 - Exceptions are raised via `error(msg)` or runtime violations (division by zero, assertion failures).
 - Protected execution using `try(f, ...)` or `pcall(f, ...)`.
 - Uncaught exceptions produce structured diagnostics conforming to compiler diagnostics standard `runtime error[E0200]` with file, line, column, source gutter context, and stack backtrace.
+
+### 5.4 Deferred Calls
+- `defer f(args)` evaluates `f` and `args`, checks that `f` can be called, and adds the call to the innermost enclosing block. `defer do ... end` adds a call of a function made from the block.
+- When control leaves a block, by its end, `return`, `break`, `continue` or an error, its deferred calls run in reverse order. Leaving several blocks at once runs those of the inner ones first. The values of a `return` are evaluated before.
+- An error runs the deferred calls of every block between it and the `pcall`, `try`, `xpcall` or coroutine that catches it, or all of them when nothing does, before it is handled or printed. An error in a deferred call replaces the current one; the remaining calls still run.
+- A deferred call may yield wherever its block could. `coroutine.close` runs the pending calls of the coroutine, where a yield is an error. Coroutines that are collected or still suspended when the program ends do not run theirs, nor does anything after `os.exit` or an exceeded limit.
+- A `return f()` in a block with a deferred call is not a proper tail call.
+

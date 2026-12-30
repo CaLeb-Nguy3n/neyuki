@@ -107,6 +107,22 @@ fn write_stmt(out: &mut String, stmt: &Statement, depth: usize) {
             let ids: Vec<String> = vars.iter().map(|v| format!("_{}", v.0)).collect();
             let _ = writeln!(out, "close_upvals [{}]", ids.join(", "));
         }
+        StatementKind::DeferBlock => out.push_str("defer_block\n"),
+        StatementKind::Defer { values, trailing } => {
+            out.push_str("defer ");
+            write_values(out, values, trailing.as_ref());
+            out.push('\n');
+        }
+        StatementKind::HoldReturn {
+            values,
+            source,
+            depth,
+        } => {
+            let _ = write!(out, "hold_return[{}] ", depth);
+            write_values(out, values, Some(source));
+            out.push('\n');
+        }
+        StatementKind::RunDefers => out.push_str("run_defers\n"),
         StatementKind::VarargMany(dsts) => {
             let ids: Vec<String> = dsts.iter().map(|v| format!("_{}", v.0)).collect();
             let _ = writeln!(out, "{} = vararg", ids.join(", "));
@@ -215,9 +231,25 @@ fn write_rvalue(out: &mut String, rv: &Rvalue) {
     }
 }
 
+fn write_values(out: &mut String, values: &[Operand], trailing: Option<&MirSpreadSource>) {
+    for (i, v) in values.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_operand(out, v);
+    }
+    if let Some(source) = trailing {
+        if !values.is_empty() {
+            out.push_str(", ");
+        }
+        write_spread(out, source);
+    }
+}
+
 fn write_spread(out: &mut String, src: &MirSpreadSource) {
     match src {
         MirSpreadSource::Vararg => out.push_str("..."),
+        MirSpreadSource::Deferred => out.push_str("run_defers"),
         MirSpreadSource::Call {
             callee,
             args,

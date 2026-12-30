@@ -157,6 +157,32 @@ fn emit_spread_source(
                 1,
             );
         }
+        // Runs the deferred calls one by one:
+        //     next: DEFERPOP at        -- function, arguments; nil at the end
+        //           TEST at, done
+        //           CALL at
+        //           JUMP next
+        //     done:                    -- the values put aside are at `at + 1`
+        SpreadSource::Deferred => {
+            proto.emit(Instruction::DeferPop { base: at }, 1);
+            proto.emit(
+                Instruction::Test {
+                    reg: at,
+                    jump_if_false: 2,
+                },
+                1,
+            );
+            proto.emit(
+                Instruction::Call {
+                    callee: at,
+                    argc: MULTRET,
+                    retc: 1,
+                },
+                1,
+            );
+            proto.emit(Instruction::Jump { offset: -4 }, 1);
+        }
+        SpreadSource::Empty => {}
         SpreadSource::Vararg => {
             // A count of 0 also copies every vararg.
             let count = if want == MULTRET { 0 } else { want };
@@ -588,7 +614,9 @@ fn ir_function_to_proto(func: &IrFunction, depth: usize) -> Result<Proto, String
                     SpreadSink::Call {
                         fixed_args, retc, ..
                     } => 1 + fixed_args.len().max(*retc as usize),
-                    SpreadSink::Return { values } => values.len(),
+                    SpreadSink::Return { values }
+                    | SpreadSink::Defer { values }
+                    | SpreadSink::Hold { values, .. } => values.len(),
                     SpreadSink::List { .. } => 0,
                     // The values land where the producer starts.
                     SpreadSink::Values { dsts } => {
@@ -1405,7 +1433,9 @@ fn ir_function_to_proto(func: &IrFunction, depth: usize) -> Result<Proto, String
                     SpreadSink::Call { fixed_args, .. } => {
                         (cw + 1 + fixed_args.len() as u8, MULTRET)
                     }
-                    SpreadSink::Return { values } => (cw + values.len() as u8, MULTRET),
+                    SpreadSink::Return { values }
+                    | SpreadSink::Defer { values }
+                    | SpreadSink::Hold { values, .. } => (cw + values.len() as u8, MULTRET),
                     SpreadSink::List { .. } => (cw, MULTRET),
                     SpreadSink::Values { dsts } => (cw, dsts.len() as u8),
                 };
@@ -1466,6 +1496,38 @@ fn ir_function_to_proto(func: &IrFunction, depth: usize) -> Result<Proto, String
                             },
                             1,
                         );
+                    }
+                    SpreadSink::Return { .. } if matches!(source, SpreadSource::Deferred) => {
+                        proto.emit(
+                            Instruction::Return {
+                                base: produce_at + 1,
+                                count: MULTRET,
+                            },
+                            1,
+                        );
+                    }
+                    SpreadSink::Defer { values } | SpreadSink::Hold { values, .. } => {
+                        for (i, v) in values.iter().enumerate() {
+                            let src = regs.get(*v, &mut proto);
+                            let dst = cw + i as u8;
+                            if src != dst {
+                                proto.emit(Instruction::Move { dst, src }, 1);
+                            }
+                        }
+                        let count = if matches!(source, SpreadSource::Empty) {
+                            values.len() as u8
+                        } else {
+                            MULTRET
+                        };
+                        let inst = match sink {
+                            SpreadSink::Hold { depth, .. } => Instruction::DeferHold {
+                                depth: *depth,
+                                base: cw,
+                                count,
+                            },
+                            _ => Instruction::Defer { base: cw, count },
+                        };
+                        proto.emit(inst, 1);
                     }
                     SpreadSink::Return { values } => {
                         // The fixed values go just below the produced ones.
@@ -1553,6 +1615,9 @@ fn ir_function_to_proto(func: &IrFunction, depth: usize) -> Result<Proto, String
                 let rb = regs.get(*base, &mut proto);
                 let ip = proto.emit(Instruction::TForLoop { base: rb, jump: 0 }, 1);
                 jump_patches.push((ip, *jump));
+            }
+            IrInst::DeferBlock => {
+                proto.emit(Instruction::DeferBlock, 1);
             }
             IrInst::CloseUpvals { vars } => {
                 for var in vars {

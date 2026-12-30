@@ -101,6 +101,11 @@ pub enum HirStmtKind {
     Goto(String),
     Label(String),
     Expr(HirExpr),
+    /// See `ast::Stmt::Defer`.
+    Defer {
+        call: HirExpr,
+        prepared: bool,
+    },
 }
 
 /// An HIR expression node.

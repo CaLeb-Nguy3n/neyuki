@@ -348,7 +348,9 @@ pub(crate) fn cancel(args: &[NykVal]) -> Res {
         return Err("bad argument #1 to 'task.cancel' (thread expected)".to_string());
     };
     SCHEDULER.with_borrow_mut(|s| s.forget(thread));
-    corolib::close_handle(thread)?;
+    if let Err(msg) = corolib::close_handle(thread) {
+        crate::raise(msg);
+    }
     Ok(Vec::new())
 }
 

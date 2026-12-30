@@ -940,6 +940,18 @@ impl VM {
                         self.close_upvalue_at(base + reg as usize);
                     }
                 }
+                ExecInst::DeferBlock => self.defer_block(),
+                ExecInst::Defer { base: first, count } => {
+                    if let Err(err) = self.defer_call(base + first as usize, count) {
+                        throw!("{}", err);
+                    }
+                }
+                ExecInst::DeferHold {
+                    depth,
+                    base: first,
+                    count,
+                } => self.defer_hold(depth, base + first as usize, count),
+                ExecInst::DeferPop { base: first } => self.defer_pop(base + first as usize),
                 ExecInst::AddInt { dst, a, b } => {
                     let ra = &reg!(a);
                     let rb = &reg!(b);

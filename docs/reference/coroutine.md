@@ -41,4 +41,4 @@ Whether `yield` would succeed here.
 
 ## coroutine.close(co: thread): (boolean, string?)
 
-Kills a suspended or finished coroutine and frees its stack. Returns `true`, or `false` and a message for one that is still running.
+Kills a suspended or finished coroutine and frees its stack, after running its pending [deferred calls](../language.md#deferred-calls), which cannot yield. Returns `true`, or `false` and a message for one that is still running or when a deferred call failed.

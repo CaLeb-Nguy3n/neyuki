@@ -190,6 +190,12 @@ fn format_instruction(inst: &Instruction) -> String {
         Instruction::TForCall { base, retc } => format!("TFORCALL     R{}, {}", base, retc),
         Instruction::TForLoop { base, jump } => format!("TFORLOOP     R{}, {}", base, jump),
         Instruction::CloseUpval { reg } => format!("CLOSEUPVAL   R{}", reg),
+        Instruction::DeferBlock => "DEFERBLOCK".to_string(),
+        Instruction::Defer { base, count } => format!("DEFER        R{}, count {}", base, count),
+        Instruction::DeferHold { depth, base, count } => {
+            format!("DEFERHOLD    {}, R{}, count {}", depth, base, count)
+        }
+        Instruction::DeferPop { base } => format!("DEFERPOP     R{}", base),
         Instruction::AddK { dst, a, k } => format!("ADDK         R{}, R{}, K{}", dst, a, k),
         Instruction::SubK { dst, a, k } => format!("SUBK         R{}, R{}, K{}", dst, a, k),
         Instruction::MulK { dst, a, k } => format!("MULK         R{}, R{}, K{}", dst, a, k),

@@ -158,7 +158,7 @@ The directives are `importall`, `strict` and `nonstrict`. An unknown directive i
 
 `type` is only a keyword at the start of a declaration, `type <Name> =` or `export type <Name> =`. Everywhere else it is an ordinary name: `type(x)` is still the builtin, and `local type = 1` means what it always did. `struct`, `enum`, `match`, `case`, `default` and `as` are contextual in the same way.
 
-The other keywords (`and`, `break`, `const`, `continue`, `defer`, `do`, `else`, `elseif`, `end`, `false`, `for`, `function`, `global`, `if`, `in`, `local`, `nil`, `not`, `or`, `repeat`, `return`, `then`, `true`, `until`, `while`) are reserved: they cannot name a variable, parameter or loop variable, and `local end = 1` or `print(end)` is a syntax error saying so. `async`, `await`, `defer`, `export`, `impl`, `import`, `interface`, `trait` and `yield` are reserved for future use the same way (`local async = 1` is an error), though `export` still starts `export type`, `export struct` and `export enum`. All of them may still be field, method and key names: `t.end`, `coroutine.yield`, `obj:end()`, `function t:await() ... end`, `{ end = 1, yield = 2 }`, and `local { end as finish } = t` in a destructuring pattern, which needs the `as` because the field's name would otherwise become the local's. Keywords added after 1.0 will be contextual, so they never break a working program (see [the specification](spec.md#12-identifiers-and-keywords)).
+The other keywords (`and`, `break`, `const`, `continue`, `defer`, `do`, `else`, `elseif`, `end`, `false`, `for`, `function`, `global`, `if`, `in`, `local`, `nil`, `not`, `or`, `repeat`, `return`, `then`, `true`, `until`, `while`) are reserved: they cannot name a variable, parameter or loop variable, and `local end = 1` or `print(end)` is a syntax error saying so. `async`, `await`, `export`, `impl`, `import`, `interface`, `trait` and `yield` are reserved for future use the same way (`local async = 1` is an error), though `export` still starts `export type`, `export struct` and `export enum`. All of them may still be field, method and key names: `t.end`, `coroutine.yield`, `obj:end()`, `function t:await() ... end`, `{ end = 1, yield = 2 }`, and `local { end as finish } = t` in a destructuring pattern, which needs the `as` because the field's name would otherwise become the local's. Keywords added after 1.0 will be contextual, so they never break a working program (see [the specification](spec.md#12-identifiers-and-keywords)).
 
 ## Values
 
@@ -537,6 +537,40 @@ end
 ```
 
 `assert(condition, message)` raises `message` when the condition is false or nil.
+
+## Deferred calls
+
+`defer` puts a call off until the block around it exits, however it exits: at its end, by `return`, `break` or `continue`, or by an error. It keeps the cleanup next to what it cleans up:
+
+```lua
+local function firstLine(path: string): string?
+    local file = io.open(path, "r")
+    defer file:close()
+    return file:read()
+end
+```
+
+- Several deferred calls run in reverse order, the last one first. One that was never reached does not run.
+- The block is the innermost one around the `defer`: a function body, a branch of an `if`, a loop's body (so once per iteration) or a `do` block. The file itself is one too. The condition of `repeat ... until` runs before the calls of its body.
+- The function and its arguments are evaluated at the `defer`; only the call waits. `defer print(n)` prints what `n` was then. Deferring something that cannot be called is an error at the `defer`.
+- `defer do ... end` (or `defer { ... }`) defers a block, which sees the variables as they are when it runs. It cannot be left with `return`, or with a `break` or `continue` for a loop outside it.
+- `return f()` calls `f` first. The values to return are fixed before the deferred calls run, and what a deferred call returns is dropped.
+- `defer a?.close()` does nothing when `a` is nil.
+
+```lua
+do
+    local n = 1
+    defer print("argument", n)
+    defer do print("block", n) end
+    n = 2
+end
+-- block     2
+-- argument  1
+```
+
+After an error the calls run before `pcall` or `try` returns, before the handler of `xpcall` is called, and before an uncaught error is printed. An error in a deferred call takes the place of the first one, and the remaining calls still run.
+
+A deferred call may yield in a coroutine, also while an error is on its way. `coroutine.close` and `task.cancel` run the pending calls of the coroutine they end, which cannot yield there. A coroutine that is never finished or closed does not run them, and neither does a script that ends with `os.exit` or is stopped by a [limit](#limits).
 
 ## Modules
 

@@ -519,6 +519,21 @@ fn verify_proto_depth(proto: &Proto, depth: usize) -> Result<(), BytecodeVerifyE
             Instruction::CloseUpval { reg } => {
                 check_reg(*reg, pc)?;
             }
+            Instruction::DeferBlock => {}
+            Instruction::Defer { base, count } => {
+                check_reg(*base, pc)?;
+                if *count != MULTRET {
+                    // There is always a function to call.
+                    check_reg_range(*base, (*count).max(1) as usize, pc)?;
+                }
+            }
+            Instruction::DeferHold { base, count, .. } => {
+                check_reg(*base, pc)?;
+                if *count > 0 && *count != MULTRET {
+                    check_reg_range(*base, *count as usize, pc)?;
+                }
+            }
+            Instruction::DeferPop { base } => check_reg(*base, pc)?,
             Instruction::AddI { dst, a, .. }
             | Instruction::SubI { dst, a, .. }
             | Instruction::MulI { dst, a, .. }

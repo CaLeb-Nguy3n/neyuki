@@ -1,6 +1,6 @@
 # Neyuki Bytecode Specification
 
-This document specifies `.nykb` files of format 9, the one this version writes (`BYTECODE_VERSION`). The loader also reads formats 6 to 8 (`MIN_SUPPORTED_BYTECODE_VERSION`); they differ only in which instructions they may contain. A test (`documentation_matches_the_format` in `src/bytecode/serialize.rs`) decodes every row of the tables below, so they cannot drift from the implementation.
+This document specifies `.nykb` files of format 10, the one this version writes (`BYTECODE_VERSION`). The loader also reads formats 6 to 9 (`MIN_SUPPORTED_BYTECODE_VERSION`); they differ only in which instructions they may contain. A test (`documentation_matches_the_format` in `src/bytecode/serialize.rs`) decodes every row of the tables below, so they cannot drift from the implementation.
 
 ## 1. File header
 
@@ -60,7 +60,7 @@ Neyuki is a register-based virtual machine:
 
 ## 4. Instructions
 
-An instruction is a `u8` tag followed by its operands in the order listed. `R(x)` is a register and jumps are relative to the next instruction. An instruction whose tag is newer than the file's format (55 and up need format 7, 66 and up format 8, 75 and up format 9) is rejected. The immediate and constant forms behave exactly like the general ones, metamethods included.
+An instruction is a `u8` tag followed by its operands in the order listed. `R(x)` is a register and jumps are relative to the next instruction. An instruction whose tag is newer than the file's format (55 and up need format 7, 66 and up format 8, 75 and up format 9, 77 and up format 10) is rejected. The immediate and constant forms behave exactly like the general ones, metamethods included.
 
 ### 4.1 Data transfer and constants
 
@@ -177,6 +177,17 @@ An instruction is a `u8` tag followed by its operands in the order listed. `R(x)
 | `74` | `GeK` | `a: u8, k: u16, jump_if_false: i16` | If not `R(a) >= Constants[k]` jump `ip += jump_if_false` |
 | `75` | `IDivK` | `dst: u8, a: u8, k: u16` | `R(dst) = R(a) // Constants[k]` |
 | `76` | `ModK` | `dst: u8, a: u8, k: u16` | `R(dst) = R(a) % Constants[k]` |
+
+### 4.9 Deferred calls (format 10)
+
+A block that contains a `defer` starts with `DeferBlock`. Each way out of it runs its deferred calls with a loop of `DeferPop`, `Test`, `Call` and `Jump`. When an error skips that loop, the VM runs the calls while the error unwinds. `neyuki decompile` lists a function with these instructions instead of writing it as source.
+
+| Tag | Mnemonic | Operands | Meaning |
+|:---|:---|:---|:---|
+| `77` | `DeferBlock` |  | Enters a block with deferred calls |
+| `78` | `Defer` | `base: u8, count: u8` | Defers the call of `R(base)` with the arguments after it to the end of the innermost such block. `count` includes the function; `MULTRET` takes everything up to the stack top. Fails if `R(base)` cannot be called |
+| `79` | `DeferHold` | `depth: u8, base: u8, count: u8` | Puts `count` registers from `R(base)` (`MULTRET`: up to the stack top) aside for a `return`, in the block `depth` levels out |
+| `80` | `DeferPop` | `base: u8` | Takes the newest deferred call of the innermost block: `R(base)` is the function and its arguments follow, up to the stack top. When there is none left, leaves the block: `R(base) = nil`, and the values `DeferHold` put aside follow |
 
 ---
 

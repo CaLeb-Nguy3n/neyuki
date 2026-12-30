@@ -965,7 +965,7 @@ impl Resolver<'_> {
                     self.expr(value);
                 }
             }
-            Stmt::Expr { expr, .. } => self.expr(expr),
+            Stmt::Expr { expr, .. } | Stmt::Defer { call: expr, .. } => self.expr(expr),
             Stmt::TypeAlias {
                 ty,
                 name,
@@ -1381,6 +1381,22 @@ mod tests {
         assert_eq!(shadow.occurrences.len(), 2);
         let var = symbol(text, "i", 0);
         assert_eq!(var.occurrences.len(), 2);
+    }
+
+    #[test]
+    fn test_references_in_deferred_calls_and_blocks() {
+        let text = "local f = open()\nlocal n = 1\ndefer f:close(n)\ndefer f?:flush(n)\ndefer do\n    local n = 2\n    print(f, n)\nend\nprint(n)\n";
+        let file = symbol(text, "f", 0);
+        let uses: Vec<usize> = (0..4).map(|i| at(text, "f", i)).collect();
+        assert_eq!(starts(&file), uses);
+        assert!(file.renamable);
+        // The block has a scope of its own.
+        let outer: Vec<usize> = [0, 1, 2, 5].map(|i| at(text, "n", i)).to_vec();
+        assert_eq!(starts(&symbol(text, "n", 0)), outer);
+        assert_eq!(
+            starts(&symbol(text, "n", 3)),
+            vec![at(text, "n", 3), at(text, "n", 4)]
+        );
     }
 
     #[test]

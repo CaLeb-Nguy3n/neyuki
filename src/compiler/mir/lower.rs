@@ -21,6 +21,9 @@ use crate::sema::types::NeyukiType;
 struct LoopContext {
     break_bb: BasicBlockId,
     continue_bb: BasicBlockId,
+    /// `MirBuilder::defer_depth` where each of them continues.
+    break_defers: usize,
+    continue_defers: usize,
 }
 
 /// `(function(params) body end)(args)` where the body only picks a value: what
@@ -121,6 +124,10 @@ struct MirBuilder<'a> {
     loops: Vec<LoopContext>,
     value_targets: Vec<ValueTarget>,
     named_labels: HashMap<String, BasicBlockId>,
+    /// How many of the blocks around the current statement have a `defer`.
+    defer_depth: usize,
+    /// `defer_depth` at each label seen so far.
+    label_defers: HashMap<String, usize>,
     functions: Vec<MirBody>,
 }
 
@@ -145,6 +152,8 @@ impl<'a> MirBuilder<'a> {
             loops: Vec::new(),
             value_targets: Vec::new(),
             named_labels: HashMap::new(),
+            defer_depth: 0,
+            label_defers: HashMap::new(),
             functions: Vec::new(),
         }
     }
@@ -224,6 +233,74 @@ impl<'a> MirBuilder<'a> {
                 keep_alive: self.keep_locals,
             });
         }
+    }
+
+    /// Lowers the statements of a block in a scope of their own.
+    fn lower_block(&mut self, body: &[ThirStmt]) {
+        self.enter_scope();
+        let defers = self.lower_stmts(body);
+        self.leave_defers(defers);
+        self.exit_scope();
+    }
+
+    /// Lowers the statements of a block. Returns `defer_depth` around it,
+    /// which the caller passes to `leave_defers` at the end of the block.
+    fn lower_stmts(&mut self, body: &[ThirStmt]) -> usize {
+        let outside = self.defer_depth;
+        if body
+            .iter()
+            .any(|s| matches!(s.kind, ThirStmtKind::Defer { .. }))
+        {
+            self.push_stmt(StatementKind::DeferBlock);
+            self.defer_depth += 1;
+        }
+        for s in body {
+            if let ThirStmtKind::Label(name) = &s.kind {
+                self.label_defers.insert(name.clone(), self.defer_depth);
+            }
+        }
+        for s in body {
+            self.lower_stmt(s);
+        }
+        outside
+    }
+
+    /// Runs the deferred calls of the blocks a jump to `depth` leaves.
+    fn run_defers_to(&mut self, depth: usize) {
+        for _ in depth..self.defer_depth {
+            self.push_stmt(StatementKind::RunDefers);
+        }
+    }
+
+    fn leave_defers(&mut self, depth: usize) {
+        self.run_defers_to(depth);
+        self.defer_depth = depth;
+    }
+
+    /// `defer f(...)`: evaluates the function and its arguments now.
+    fn lower_defer(&mut self, call: &ThirExpr, prepared: bool) {
+        let source = if prepared && !Self::is_multi_value(call) {
+            let function = self.lower_expr(call, None);
+            self.push_stmt(StatementKind::Defer {
+                values: vec![Operand::Copy(Place::local(function))],
+                trailing: None,
+            });
+            return;
+        } else {
+            self.lower_spread_source(call)
+        };
+        let (values, trailing) = match source {
+            MirSpreadSource::Call {
+                callee,
+                args,
+                trailing,
+            } if !prepared => {
+                let values = std::iter::once(callee).chain(args).collect();
+                (values, trailing.map(|t| *t))
+            }
+            source => (Vec::new(), Some(source)),
+        };
+        self.push_stmt(StatementKind::Defer { values, trailing });
     }
 
     fn bind_local(&mut self, name: String, local: LocalId) {
@@ -992,9 +1069,8 @@ impl<'a> MirBuilder<'a> {
                 sub.bind_local(p.name.clone(), lid);
             }
         }
-        for s in body {
-            sub.lower_stmt(s);
-        }
+        let defers = sub.lower_stmts(body);
+        sub.leave_defers(defers);
         sub.exit_scope();
 
         // Propagate transitive captures through enclosing functions.
@@ -1310,11 +1386,7 @@ impl<'a> MirBuilder<'a> {
                 }
             }
             ThirStmtKind::Block(body) => {
-                self.enter_scope();
-                for s in body {
-                    self.lower_stmt(s);
-                }
-                self.exit_scope();
+                self.lower_block(body);
             }
             ThirStmtKind::If {
                 condition,
@@ -1335,11 +1407,7 @@ impl<'a> MirBuilder<'a> {
                     then_bb,
                 );
 
-                self.enter_scope();
-                for s in then_branch {
-                    self.lower_stmt(s);
-                }
-                self.exit_scope();
+                self.lower_block(then_branch);
                 if matches!(
                     self.blocks[self.current_bb].terminator,
                     TerminatorKind::Unreachable
@@ -1349,11 +1417,7 @@ impl<'a> MirBuilder<'a> {
 
                 self.switch_to_bb(else_bb);
                 if let Some(else_stmts) = else_branch {
-                    self.enter_scope();
-                    for s in else_stmts {
-                        self.lower_stmt(s);
-                    }
-                    self.exit_scope();
+                    self.lower_block(else_stmts);
                 }
                 if matches!(
                     self.blocks[self.current_bb].terminator,
@@ -1376,6 +1440,8 @@ impl<'a> MirBuilder<'a> {
                 self.loops.push(LoopContext {
                     break_bb: exit_bb,
                     continue_bb: head_bb,
+                    break_defers: self.defer_depth,
+                    continue_defers: self.defer_depth,
                 });
 
                 let cond_local = self.lower_expr(condition, None);
@@ -1388,11 +1454,7 @@ impl<'a> MirBuilder<'a> {
                     body_bb,
                 );
 
-                self.enter_scope();
-                for s in body {
-                    self.lower_stmt(s);
-                }
-                self.exit_scope();
+                self.lower_block(body);
                 if matches!(
                     self.blocks[self.current_bb].terminator,
                     TerminatorKind::Unreachable
@@ -1413,15 +1475,20 @@ impl<'a> MirBuilder<'a> {
                 let start_stmt_idx = self.blocks[self.current_bb].statements.len();
                 let start_bb_idx = self.current_bb;
 
+                // The condition is part of the body's scope, so the deferred
+                // calls wait for it, also after a `continue`.
+                let has_defer = body
+                    .iter()
+                    .any(|s| matches!(s.kind, ThirStmtKind::Defer { .. }));
                 self.loops.push(LoopContext {
                     break_bb: exit_bb,
                     continue_bb: cond_bb,
+                    break_defers: self.defer_depth,
+                    continue_defers: self.defer_depth + usize::from(has_defer),
                 });
 
                 self.enter_scope();
-                for s in body {
-                    self.lower_stmt(s);
-                }
+                let defers = self.lower_stmts(body);
                 if matches!(
                     self.blocks[self.current_bb].terminator,
                     TerminatorKind::Unreachable
@@ -1430,6 +1497,7 @@ impl<'a> MirBuilder<'a> {
                 }
                 self.switch_to_bb(cond_bb);
                 let cond_local = self.lower_expr(condition, None);
+                self.leave_defers(defers);
                 self.insert_loop_close(start_bb_idx, start_stmt_idx, first_local);
                 self.exit_scope();
                 self.finish_and_switch(
@@ -1468,6 +1536,8 @@ impl<'a> MirBuilder<'a> {
                 self.loops.push(LoopContext {
                     break_bb: exit_bb,
                     continue_bb: test_bb,
+                    break_defers: self.defer_depth,
+                    continue_defers: self.defer_depth,
                 });
 
                 self.finish_and_switch(
@@ -1484,11 +1554,7 @@ impl<'a> MirBuilder<'a> {
 
                 let body_bb_idx = self.current_bb;
                 let body_stmt_idx = self.blocks[self.current_bb].statements.len();
-                self.enter_scope();
-                for s in &data.body {
-                    self.lower_stmt(s);
-                }
-                self.exit_scope();
+                self.lower_block(&data.body);
                 if matches!(
                     self.blocks[self.current_bb].terminator,
                     TerminatorKind::Unreachable
@@ -1569,6 +1635,8 @@ impl<'a> MirBuilder<'a> {
                 self.loops.push(LoopContext {
                     break_bb: exit_bb,
                     continue_bb: call_bb,
+                    break_defers: self.defer_depth,
+                    continue_defers: self.defer_depth,
                 });
 
                 self.finish_and_switch(TerminatorKind::Goto(call_bb), call_bb);
@@ -1586,11 +1654,7 @@ impl<'a> MirBuilder<'a> {
                     body_bb,
                 );
 
-                self.enter_scope();
-                for s in body {
-                    self.lower_stmt(s);
-                }
-                self.exit_scope();
+                self.lower_block(body);
                 if matches!(
                     self.blocks[self.current_bb].terminator,
                     TerminatorKind::Unreachable
@@ -1604,13 +1668,21 @@ impl<'a> MirBuilder<'a> {
                 self.exit_scope();
             }
             ThirStmtKind::Break => {
-                if let Some(target) = self.loops.last().map(|lp| lp.break_bb) {
+                if let Some((target, defers)) =
+                    self.loops.last().map(|lp| (lp.break_bb, lp.break_defers))
+                {
+                    self.run_defers_to(defers);
                     let dead = self.alloc_bb();
                     self.finish_and_switch(TerminatorKind::Goto(target), dead);
                 }
             }
             ThirStmtKind::Continue => {
-                if let Some(target) = self.loops.last().map(|lp| lp.continue_bb) {
+                if let Some((target, defers)) = self
+                    .loops
+                    .last()
+                    .map(|lp| (lp.continue_bb, lp.continue_defers))
+                {
+                    self.run_defers_to(defers);
                     let dead = self.alloc_bb();
                     self.finish_and_switch(TerminatorKind::Goto(target), dead);
                 }
@@ -1629,7 +1701,19 @@ impl<'a> MirBuilder<'a> {
                         .iter()
                         .map(|e| Operand::Copy(Place::local(self.lower_expr(e, None))))
                         .collect();
-                    let source = self.lower_spread_source(last);
+                    let mut source = self.lower_spread_source(last);
+                    let mut values: Vec<Operand> = values;
+                    if self.defer_depth > 0 {
+                        // The outermost block hands the values on once its
+                        // deferred calls have run.
+                        self.push_stmt(StatementKind::HoldReturn {
+                            values: std::mem::take(&mut values),
+                            source,
+                            depth: (self.defer_depth - 1) as u8,
+                        });
+                        self.run_defers_to(1);
+                        source = MirSpreadSource::Deferred;
+                    }
                     let dead = self.alloc_bb();
                     self.finish_and_switch(TerminatorKind::SpreadReturn { values, source }, dead);
                     return;
@@ -1638,14 +1722,17 @@ impl<'a> MirBuilder<'a> {
                     .iter()
                     .map(|e| Operand::Copy(Place::local(self.lower_expr(e, None))))
                     .collect();
+                self.run_defers_to(0);
                 let dead = self.alloc_bb();
                 self.finish_and_switch(TerminatorKind::Return(ret_ops), dead);
             }
             ThirStmtKind::Expr(e) => {
                 self.lower_expr(e, None);
             }
+            ThirStmtKind::Defer { call, prepared } => self.lower_defer(call, *prepared),
             ThirStmtKind::Goto(lbl) => {
                 let target = self.get_or_alloc_label(lbl);
+                self.run_defers_to(self.label_defers.get(lbl).copied().unwrap_or(0));
                 let dead = self.alloc_bb();
                 self.finish_and_switch(TerminatorKind::Goto(target), dead);
             }
@@ -1666,9 +1753,8 @@ impl<'a> MirBuilder<'a> {
 /// Lowers a typed [`ThirModule`] into a CFG-based [`MirProgram`].
 pub fn lower_thir_to_mir(thir: &ThirModule, keep_locals: bool) -> MirProgram {
     let mut builder = MirBuilder::new(thir, keep_locals);
-    for stmt in &thir.items {
-        builder.lower_stmt(stmt);
-    }
+    let defers = builder.lower_stmts(&thir.items);
+    builder.leave_defers(defers);
 
     if matches!(
         builder.blocks[builder.current_bb].terminator,

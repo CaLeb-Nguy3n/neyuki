@@ -107,6 +107,7 @@ impl TypeParserEngine {
                         | "elseif"
                         | "until"
                         | "return"
+                        | "defer"
                         | "local"
                         | "const"
                         | "global"

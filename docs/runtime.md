@@ -48,7 +48,7 @@ warning[W0001]: unused variable 'total'
 
 The bytecode format changes between Neyuki versions. A `.nykb` written by another version is rejected with an error naming both formats; recompile it with `neyuki compile`. When `require` meets such a file and the `.nyk` source sits next to it, it compiles the source instead.
 
-`neyuki decompile app.nykb` prints the bytecode as Neyuki source (or writes it to `[out]`). Bytecode keeps the names of locals, parameters and upvalues, but not comments, formatting, type annotations or the names of temporaries, so the result is equivalent source rather than the original text: temporaries are named `t1`, `t2`, ..., and loops come back as `while`, `for` or `while true` with `break` and `continue`. A function whose control flow does not fit those shapes, such as hand-written bytecode, keeps its signature and its disassembly in a comment, and calls `error` if it runs. Given a `.nyk` file, `decompile` compiles it first, which shows what the decompiler makes of the compiler's output.
+`neyuki decompile app.nykb` prints the bytecode as Neyuki source (or writes it to `[out]`). Bytecode keeps the names of locals, parameters and upvalues, but not comments, formatting, type annotations or the names of temporaries, so the result is equivalent source rather than the original text: temporaries are named `t1`, `t2`, ..., and loops come back as `while`, `for` or `while true` with `break` and `continue`. A function that uses `defer`, or whose control flow does not fit those shapes, such as hand-written bytecode, keeps its signature and its disassembly in a comment, and calls `error` if it runs. Given a `.nyk` file, `decompile` compiles it first, which shows what the decompiler makes of the compiler's output.
 
 ### LLVM IR
 
@@ -126,7 +126,7 @@ Within what it supports, a program prints what it prints on the VM, with these d
 - `"step"` does a whole collection, so it always returns `false`, and `"count"` includes garbage that has not been collected yet.
 - An entry of a weak table is removed before the finalizer of the table it refers to runs, not after.
 - The collector finds the values in use by scanning the machine stack and registers, where the generated code leaves them, and takes every word that looks like the address of a value for one. A leftover word can keep a value, and what it refers to, alive for longer than the program needs it. Programs should not count on one particular value being gone after `collectgarbage()`.
-- A coroutine that is suspended and unreachable is closed by the next collection.
+- A coroutine that is suspended and unreachable is closed by the next collection. Its [deferred calls](language.md#deferred-calls) do not run, as on the VM.
 
 The `--runtime=builtin` runtime never frees anything. On processors other than x86-64 and AArch64, native builds do not collect either.
 
