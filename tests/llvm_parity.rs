@@ -3361,6 +3361,57 @@ print(pcall(error, a))
 }
 
 #[test]
+fn string_pack_matches_the_vm() {
+    check_extern_case(
+        "string_pack",
+        r#"
+local function hex(s) return (s:gsub(".", function(c) return string.format("%02x", utf8.codepoint(c)) end)) end
+for _, f in ipairs({ "<", ">", "=" }) do
+    print(hex(string.pack(f .. "bBhHi3I3lLjJ", -1, 255, -2, 65535, -3, 9, -4, 5, -6, 7)))
+    print(string.unpack(f .. "bBhHi3I3lLjJ", string.pack(f .. "bBhHi3I3lLjJ", -1, 255, -2, 65535, -3, 9, -4, 5, -6, 7)))
+    print(hex(string.pack(f .. "fdn", 1.5, -0.1, 3)))
+    print(string.unpack(f .. "fdn", string.pack(f .. "fdn", 1.5, -0.1, 3)))
+    print(string.unpack(f .. "zs1s4c6", string.pack(f .. "zs1s4c6", "h\u{e9}", 12, "", "abc")))
+    print(string.unpack(f .. "i16I16", string.pack(f .. "i16I16", -(2 ^ 1) * 1 // 1, 1 << 100)))
+end
+print(string.unpack("J", string.pack("j", -1)))
+print(hex(string.pack("!4 b i4 x b Xi4", 1, 2, 3)), string.packsize("!4 b i4 x b Xi4"), string.packsize("!i1i8"))
+print(string.unpack("b", string.pack("bbb", 1, 2, 3), 2), string.unpack("b", string.pack("bbb", 1, 2, 3), -1))
+for _, f in ipairs({
+    function() return string.pack("b", 200) end,
+    function() return string.pack("B", 256) end,
+    function() return string.pack("i17", 1) end,
+    function() return string.pack("i4", 1.5) end,
+    function() return string.pack("i4", "x") end,
+    function() return string.pack("i4") end,
+    function() return string.pack("d", {}) end,
+    function() return string.pack("d", 1 << 2000) end,
+    function() return string.pack("z", {}) end,
+    function() return string.pack("z", "a\0b") end,
+    function() return string.pack("c2", "abc") end,
+    function() return string.pack("c", "abc") end,
+    function() return string.pack("s1", ("x"):rep(300)) end,
+    function() return string.pack("c44609609668", "x") end,
+    function() return string.pack("q", 1) end,
+    function() return string.pack("X") end,
+    function() return string.pack("!3 i3", 1) end,
+    function() return string.pack({}) end,
+    function() return string.packsize("z") end,
+    function() return string.unpack("i4", "abc") end,
+    function() return string.unpack("z", "abc") end,
+    function() return string.unpack("s1", string.pack("b", 9)) end,
+    function() return string.unpack("b", "a", 5) end,
+    function() return string.unpack("b", "\u{20ac}") end,
+    function() return string.unpack("b") end,
+}) do
+    print(pcall(f))
+end
+"#,
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
 fn coroutines_match_the_vm() {
     check_extern_case(
         "coroutines",

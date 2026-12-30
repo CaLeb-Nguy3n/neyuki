@@ -1,13 +1,12 @@
 //! The `string` library, ported from the VM's `src/vm/libs/strlib.rs`:
 //! the same Lua patterns (a port of `lstrlib.c`), `string.format` and the
-//! conveniences (`split`, `trim`, ...). `pack`, `unpack` and `packsize` are
-//! not in native builds yet.
+//! conveniences (`split`, `trim`, ...).
 
 use num_bigint::BigInt;
-use num_traits::{FromPrimitive, Signed, Zero};
+use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 
 use crate::args::{arg, array, bytes_of, int_arg, number, opt_int_arg, string_arg, table_of, text};
-use crate::bigint::Num;
+use crate::bigint::{self, Num};
 use crate::{
     NykVal, TAG_BIGINT, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STRING, TAG_TABLE, Table,
     call_value, stdlib, to_text,
@@ -1300,4 +1299,439 @@ pub(crate) fn format(args: &[NykVal]) -> Res {
     }
     out.push_str(&lossy(&fmt[literal_start..]));
     Ok(vec![NykVal::string(out.as_bytes())])
+}
+// ---- pack, unpack and packsize -----------------------------------------------
+
+/// The bytes of a string, or of a number as it prints.
+fn string_or_number(value: NykVal) -> Result<Vec<u8>, String> {
+    match value.tag {
+        TAG_STRING | TAG_INT | TAG_FLOAT | TAG_BIGINT => Ok(to_text(value)),
+        _ => Err("expected a string or number".to_string()),
+    }
+}
+
+/// The value for a float option, with the VM's error messages.
+fn float_operand(value: NykVal) -> Result<f64, String> {
+    number(value).ok_or_else(|| match value.tag {
+        TAG_BIGINT => "integer is too large for floating-point conversion".to_string(),
+        _ => "expected a number".to_string(),
+    })
+}
+
+const NATIVE_INT_SIZE: usize = 4;
+const NATIVE_LONG_SIZE: usize = 8;
+const NATIVE_MAX_ALIGN: usize = 8;
+const MAX_INT_SIZE: usize = 16;
+/// The largest string `string.pack` builds.
+const MAX_PACK_OUTPUT: usize = 100 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq)]
+enum PackKind {
+    Int,
+    Uint,
+    Float,
+    Double,
+    Char,
+    String,
+    Zstr,
+    Padding,
+    PaddAlign,
+    NoOp,
+}
+
+struct PackState {
+    little: bool,
+    max_align: usize,
+}
+
+impl PackState {
+    fn new() -> Self {
+        Self {
+            little: true,
+            max_align: 1,
+        }
+    }
+}
+
+fn read_size_opt(fmt: &[u8], i: &mut usize) -> Result<Option<usize>, String> {
+    let mut size = 0usize;
+    let mut digits = 0;
+    while *i < fmt.len() && fmt[*i].is_ascii_digit() {
+        size = size
+            .checked_mul(10)
+            .and_then(|s| s.checked_add((fmt[*i] - b'0') as usize))
+            .ok_or_else(|| "format size is too large".to_string())?;
+        digits += 1;
+        *i += 1;
+    }
+    Ok(if digits == 0 { None } else { Some(size) })
+}
+
+fn int_size(fmt: &[u8], i: &mut usize, default: usize) -> Result<usize, String> {
+    let size = read_size_opt(fmt, i)?.unwrap_or(default);
+    if !(1..=MAX_INT_SIZE).contains(&size) {
+        return Err(format!(
+            "integral size ({}) out of limits [1,{}]",
+            size, MAX_INT_SIZE
+        ));
+    }
+    Ok(size)
+}
+
+fn ensure_pack_capacity(out: &mut Vec<u8>, extra: usize) -> Result<(), String> {
+    let next = out
+        .len()
+        .checked_add(extra)
+        .ok_or_else(|| "packed result is too large".to_string())?;
+    if next > MAX_PACK_OUTPUT {
+        return Err("packed result is too large".to_string());
+    }
+    out.try_reserve(extra)
+        .map_err(|_| "packed result is too large".to_string())
+}
+
+/// Read one option, returning its kind and size (0 for variable-size options).
+fn read_option(
+    state: &mut PackState,
+    fmt: &[u8],
+    i: &mut usize,
+) -> Result<(PackKind, usize), String> {
+    let opt = fmt[*i];
+    *i += 1;
+    Ok(match opt {
+        b'b' => (PackKind::Int, 1),
+        b'B' => (PackKind::Uint, 1),
+        b'h' => (PackKind::Int, 2),
+        b'H' => (PackKind::Uint, 2),
+        b'l' => (PackKind::Int, NATIVE_LONG_SIZE),
+        b'L' => (PackKind::Uint, NATIVE_LONG_SIZE),
+        b'j' => (PackKind::Int, 8),
+        b'J' => (PackKind::Uint, 8),
+        b'T' => (PackKind::Uint, 8),
+        b'f' => (PackKind::Float, 4),
+        b'd' | b'n' => (PackKind::Double, 8),
+        b'i' => (PackKind::Int, int_size(fmt, i, NATIVE_INT_SIZE)?),
+        b'I' => (PackKind::Uint, int_size(fmt, i, NATIVE_INT_SIZE)?),
+        b's' => (PackKind::String, int_size(fmt, i, 8)?),
+        b'c' => {
+            let size = read_size_opt(fmt, i)?
+                .ok_or_else(|| "missing size for format option 'c'".to_string())?;
+            (PackKind::Char, size)
+        }
+        b'z' => (PackKind::Zstr, 0),
+        b'x' => (PackKind::Padding, 1),
+        b'X' => (PackKind::PaddAlign, 0),
+        b' ' => (PackKind::NoOp, 0),
+        b'<' => {
+            state.little = true;
+            (PackKind::NoOp, 0)
+        }
+        b'>' => {
+            state.little = false;
+            (PackKind::NoOp, 0)
+        }
+        b'=' => {
+            state.little = true;
+            (PackKind::NoOp, 0)
+        }
+        b'!' => {
+            state.max_align = int_size(fmt, i, NATIVE_MAX_ALIGN)?;
+            (PackKind::NoOp, 0)
+        }
+        other => return Err(format!("invalid format option '{}'", other as char)),
+    })
+}
+
+/// Read an option plus the padding needed to align it at `total`.
+fn read_option_aligned(
+    state: &mut PackState,
+    fmt: &[u8],
+    i: &mut usize,
+    total: usize,
+) -> Result<(PackKind, usize, usize), String> {
+    let (mut kind, mut size) = read_option(state, fmt, i)?;
+    let mut align = size;
+    if kind == PackKind::PaddAlign {
+        if *i >= fmt.len() {
+            return Err("invalid next option for option 'X'".to_string());
+        }
+        let (next_kind, next_size) = read_option(state, fmt, i)?;
+        align = next_size;
+        if next_kind == PackKind::Char || align == 0 {
+            return Err("invalid next option for option 'X'".to_string());
+        }
+        kind = PackKind::PaddAlign;
+        size = 0;
+    }
+    let padding = if align <= 1
+        || matches!(
+            kind,
+            PackKind::Char | PackKind::String | PackKind::Zstr | PackKind::Padding | PackKind::NoOp
+        ) {
+        0
+    } else {
+        let align = align.min(state.max_align);
+        if !align.is_power_of_two() {
+            return Err("format asks for alignment not power of 2".to_string());
+        }
+        (align - (total & (align - 1))) & (align - 1)
+    };
+    Ok((kind, size, padding))
+}
+
+fn pack_int(
+    out: &mut Vec<u8>,
+    value: &BigInt,
+    size: usize,
+    little: bool,
+    signed: bool,
+) -> Result<(), String> {
+    let bytes = value.to_signed_bytes_le();
+    let negative = value.sign() == num_bigint::Sign::Minus;
+    if signed {
+        let bits = size * 8;
+        let min = -(BigInt::from(1) << (bits - 1));
+        let max = (BigInt::from(1) << (bits - 1)) - 1;
+        if *value < min || *value > max {
+            return Err(format!(
+                "integer overflow packing {} into {} byte(s)",
+                value, size
+            ));
+        }
+    } else {
+        let max = (BigInt::from(1) << (size * 8)) - 1;
+        if (negative && *value < -(BigInt::from(1) << (size * 8 - 1))) || *value > max {
+            return Err(format!(
+                "unsigned overflow packing {} into {} byte(s)",
+                value, size
+            ));
+        }
+    }
+    let fill = if negative { 0xff } else { 0x00 };
+    let mut buffer: Vec<u8> = bytes.iter().copied().take(size).collect();
+    while buffer.len() < size {
+        buffer.push(fill);
+    }
+    if !little {
+        buffer.reverse();
+    }
+    out.extend(buffer);
+    Ok(())
+}
+
+fn unpack_int(bytes: &[u8], little: bool, signed: bool) -> BigInt {
+    let mut buffer = bytes.to_vec();
+    if !little {
+        buffer.reverse();
+    }
+    if signed {
+        BigInt::from_signed_bytes_le(&buffer)
+    } else {
+        BigInt::from_bytes_le(num_bigint::Sign::Plus, &buffer)
+    }
+}
+
+fn bytes_to_latin1(bytes: &[u8]) -> NykVal {
+    let packed: String = bytes.iter().map(|b| *b as char).collect();
+    NykVal::string(packed.as_bytes())
+}
+
+fn latin1_to_bytes(s: &[u8]) -> Result<Vec<u8>, String> {
+    String::from_utf8_lossy(s)
+        .chars()
+        .map(|c| {
+            u8::try_from(c as u32)
+                .map_err(|_| "packed data must only contain byte characters (0-255)".to_string())
+        })
+        .collect()
+}
+
+pub(crate) fn pack(args: &[NykVal]) -> Res {
+    let fmt = string_arg(args, 0, "format")?;
+    let mut state = PackState::new();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut arg_index = 1usize;
+    while i < fmt.len() {
+        let (kind, size, padding) = read_option_aligned(&mut state, fmt, &mut i, out.len())?;
+        ensure_pack_capacity(&mut out, padding)?;
+        out.extend(std::iter::repeat_n(0u8, padding));
+        let next = |index: &mut usize| -> Result<NykVal, String> {
+            let value = args
+                .get(*index)
+                .copied()
+                .ok_or_else(|| format!("bad argument #{} to 'pack' (no value)", *index))?;
+            *index += 1;
+            Ok(value)
+        };
+        match kind {
+            PackKind::Int | PackKind::Uint => {
+                let value = format_integer_arg(next(&mut arg_index)?)?;
+                ensure_pack_capacity(&mut out, size)?;
+                pack_int(&mut out, &value, size, state.little, kind == PackKind::Int)?;
+            }
+            PackKind::Float => {
+                let value = float_operand(next(&mut arg_index)?)? as f32;
+                let bytes = if state.little {
+                    value.to_le_bytes()
+                } else {
+                    value.to_be_bytes()
+                };
+                ensure_pack_capacity(&mut out, bytes.len())?;
+                out.extend(bytes);
+            }
+            PackKind::Double => {
+                let value = float_operand(next(&mut arg_index)?)?;
+                let bytes = if state.little {
+                    value.to_le_bytes()
+                } else {
+                    value.to_be_bytes()
+                };
+                ensure_pack_capacity(&mut out, bytes.len())?;
+                out.extend(bytes);
+            }
+            PackKind::Char => {
+                let value = next(&mut arg_index)?;
+                let value = string_or_number(value)?;
+                if value.len() > size {
+                    return Err("string longer than given size".to_string());
+                }
+                // `c` takes any size, so cap what the zero padding can
+                // allocate (the same limit as `string.rep`).
+                ensure_pack_capacity(&mut out, size)?;
+                out.extend_from_slice(&value);
+                out.extend(std::iter::repeat_n(0u8, size - value.len()));
+            }
+            PackKind::String => {
+                let value = next(&mut arg_index)?;
+                let value = string_or_number(value)?;
+                if size < 8 && value.len() >= 1usize << (size * 8) {
+                    return Err("string length does not fit in given size".to_string());
+                }
+                let extra = size
+                    .checked_add(value.len())
+                    .ok_or_else(|| "packed result is too large".to_string())?;
+                ensure_pack_capacity(&mut out, extra)?;
+                pack_int(
+                    &mut out,
+                    &BigInt::from(value.len()),
+                    size,
+                    state.little,
+                    false,
+                )?;
+                out.extend_from_slice(&value);
+            }
+            PackKind::Zstr => {
+                let value = next(&mut arg_index)?;
+                let value = string_or_number(value)?;
+                if value.contains(&0) {
+                    return Err("string contains zeros".to_string());
+                }
+                let extra = value
+                    .len()
+                    .checked_add(1)
+                    .ok_or_else(|| "packed result is too large".to_string())?;
+                ensure_pack_capacity(&mut out, extra)?;
+                out.extend_from_slice(&value);
+                out.push(0);
+            }
+            PackKind::Padding => {
+                ensure_pack_capacity(&mut out, 1)?;
+                out.push(0);
+            }
+            PackKind::PaddAlign | PackKind::NoOp => {}
+        }
+    }
+    Ok(vec![bytes_to_latin1(&out)])
+}
+
+pub(crate) fn packsize(args: &[NykVal]) -> Res {
+    let fmt = string_arg(args, 0, "format")?;
+    let mut state = PackState::new();
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i < fmt.len() {
+        let (kind, size, padding) = read_option_aligned(&mut state, fmt, &mut i, total)?;
+        if matches!(kind, PackKind::String | PackKind::Zstr) {
+            return Err("variable-length format".to_string());
+        }
+        total = total
+            .checked_add(padding)
+            .and_then(|t| t.checked_add(size))
+            .ok_or_else(|| "format result too large".to_string())?;
+    }
+    let total = i64::try_from(total).map_err(|_| "format result too large".to_string())?;
+    Ok(vec![NykVal::int(total)])
+}
+
+pub(crate) fn unpack(args: &[NykVal]) -> Res {
+    let fmt = string_arg(args, 0, "format")?;
+    let data = latin1_to_bytes(string_arg(args, 1, "data")?)?;
+    let mut pos = pos_relat_start(opt_int_arg(args, 2, "readStart", 1)?, data.len()) - 1;
+    if pos > data.len() {
+        return Err("initial position out of string".to_string());
+    }
+    let mut state = PackState::new();
+    let mut values = Vec::new();
+    let mut i = 0usize;
+    while i < fmt.len() {
+        let (kind, size, padding) = read_option_aligned(&mut state, fmt, &mut i, pos)?;
+        let needed = padding
+            .checked_add(size)
+            .ok_or_else(|| "data string too short".to_string())?;
+        if needed > data.len() - pos {
+            return Err("data string too short".to_string());
+        }
+        pos += padding;
+        match kind {
+            PackKind::Int | PackKind::Uint => {
+                values.push(bigint::value(unpack_int(
+                    &data[pos..pos + size],
+                    state.little,
+                    kind == PackKind::Int,
+                )));
+            }
+            PackKind::Float => {
+                let bytes: [u8; 4] = data[pos..pos + 4].try_into().expect("slice is 4 bytes");
+                let value = if state.little {
+                    f32::from_le_bytes(bytes)
+                } else {
+                    f32::from_be_bytes(bytes)
+                };
+                values.push(NykVal::float(value as f64));
+            }
+            PackKind::Double => {
+                let bytes: [u8; 8] = data[pos..pos + 8].try_into().expect("slice is 8 bytes");
+                let value = if state.little {
+                    f64::from_le_bytes(bytes)
+                } else {
+                    f64::from_be_bytes(bytes)
+                };
+                values.push(NykVal::float(value));
+            }
+            PackKind::Char => values.push(text(&data[pos..pos + size])),
+            PackKind::String => {
+                let len = unpack_int(&data[pos..pos + size], state.little, false)
+                    .to_usize()
+                    .ok_or_else(|| "data string too short".to_string())?;
+                if len > data.len() - pos - size {
+                    return Err("data string too short".to_string());
+                }
+                values.push(text(&data[pos + size..pos + size + len]));
+                pos += len;
+            }
+            PackKind::Zstr => {
+                let len = data[pos..]
+                    .iter()
+                    .position(|b| *b == 0)
+                    .ok_or_else(|| "unfinished string for format 'z'".to_string())?;
+                values.push(text(&data[pos..pos + len]));
+                pos += len + 1;
+            }
+            PackKind::Padding | PackKind::PaddAlign | PackKind::NoOp => {}
+        }
+        pos += size;
+    }
+    values.push(NykVal::int(pos as i64 + 1));
+    Ok(values)
 }

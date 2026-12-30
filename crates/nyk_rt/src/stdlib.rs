@@ -144,6 +144,8 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     lib!("string.lower", strlib::lower),
     lib!("string.ltrim", strlib::ltrim),
     lib!("string.match", strlib::match_),
+    lib!("string.pack", strlib::pack),
+    lib!("string.packsize", strlib::packsize),
     lib!("string.rep", strlib::rep),
     lib!("string.reverse", strlib::reverse),
     lib!("string.rtrim", strlib::rtrim),
@@ -151,6 +153,7 @@ pub(crate) static LIB_NATIVES: &[NativeEntry] = &[
     lib!("string.startswith", strlib::startswith),
     lib!("string.sub", strlib::sub),
     lib!("string.trim", strlib::trim),
+    lib!("string.unpack", strlib::unpack),
     lib!("string.upper", strlib::upper),
     lib!("gmatch iterator", strlib::gmatch_step),
     // table
