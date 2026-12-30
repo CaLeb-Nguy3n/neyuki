@@ -16,7 +16,7 @@
 //!   [`Fields::find_name`] otherwise.
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
-use std::ffi::{c_char, c_int};
+
 use std::hash::Hasher;
 use std::ptr::NonNull;
 
@@ -130,10 +130,6 @@ fn layout(cap: u32) -> Layout {
         .unwrap_or_else(|_| crate::fail("memory allocation failed: object too large"))
 }
 
-unsafe extern "C" {
-    fn strcmp(a: *const c_char, b: *const c_char) -> c_int;
-}
-
 /// Whether two keys are the same one: strings by content, the rest by value
 /// or identity.
 #[inline]
@@ -143,24 +139,8 @@ fn is_same(a: NykVal, b: NykVal) -> bool {
 
 #[inline]
 fn is_same_text(a: NykVal, b: NykVal) -> bool {
-    let (a, b) = (
-        a.raw as usize as *const c_char,
-        b.raw as usize as *const c_char,
-    );
-    // Most names differ in, or end within, the first few bytes.
-    // SAFETY: string values point to NUL-terminated strings, and no byte
-    // after a NUL is read.
-    unsafe {
-        for i in 0..8 {
-            if *a.add(i) != *b.add(i) {
-                return false;
-            }
-            if *a.add(i) == 0 {
-                return true;
-            }
-        }
-        strcmp(a.add(8), b.add(8)) == 0
-    }
+    // SAFETY: string values come from the program or this runtime.
+    unsafe { a.str_bytes() == b.str_bytes() }
 }
 
 fn hash_of(key: NykVal) -> u32 {

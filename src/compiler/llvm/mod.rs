@@ -64,7 +64,7 @@ print(\"sum\", sum)";
         optimize_mir(&mut mir, OptLevel::O1);
 
         let ll = emit_llvm_ir(&mir, OptLevel::O1);
-        assert!(ll.contains("@.str.0 = private unnamed_addr constant [4 x i8] c\"sum\\00\""));
+        assert!(ll.contains("@.str.0 = private unnamed_addr constant <{ i64, [4 x i8] }> <{ i64 3, [4 x i8] c\"sum\\00\" }>, align 8"));
         assert!(ll.contains("call %NykVal @__nyk_add("));
         assert!(ll.contains("call %NykVal @__nyk_le("));
     }
@@ -136,6 +136,8 @@ print(y, v, bump(), va(1))";
             "table_append",
             "concat",
             "len",
+            "str_same",
+            "str_cmp",
             "closure",
             "call_dyn",
             "call_owned",
@@ -153,7 +155,7 @@ print(y, v, bump(), va(1))";
             "bigint",
             "finish",
             "gc_init",
-            "abi_4",
+            "abi_5",
         ] {
             assert!(declared.iter().any(|d| d == name), "{} not declared", name);
             assert!(
@@ -163,7 +165,7 @@ print(y, v, bump(), va(1))";
                 name
             );
         }
-        assert_eq!(declared.len(), 34, "{:?}", declared);
+        assert_eq!(declared.len(), 36, "{:?}", declared);
         // The small helpers stay defined, so they still inline.
         for helper in ["mk_int", "truthy", "as_f64", "add", "idiv", "eq", "lt"] {
             assert!(
@@ -192,7 +194,7 @@ print(y, v, bump(), va(1))";
         assert!(nyk_rt.contains(&format!("fn {}()", ABI_SYMBOL)));
         assert_eq!(
             crate::pkg::sha256_hex(EXTERN_DECLS.as_bytes()),
-            "fa6d354ccbeec67f53e17f0d6a64bbe9ccca5f4edbe91688244f7aa9a027e0c5",
+            "eb8d8611de3cc00284391af64ec830ff0968d2a9500d76b97e9eacf06fce2aaf",
             "the runtime functions changed: raise the number in {} (runtime.rs, \
              nyk_rt's lib.rs and the tests here), then update this checksum",
             ABI_SYMBOL

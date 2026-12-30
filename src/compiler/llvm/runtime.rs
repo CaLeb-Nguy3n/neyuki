@@ -107,7 +107,7 @@ const ERROR_MESSAGES: &[(&str, &str)] = &[
 /// Raise the number, here and in `crates/nyk_rt/src/lib.rs`, with every change
 /// that makes the two sides incompatible: a runtime function added, removed
 /// or changed, but also another value, closure or return area layout.
-pub const ABI_SYMBOL: &str = "__nyk_abi_4";
+pub const ABI_SYMBOL: &str = "__nyk_abi_5";
 
 /// The runtime functions, as an external runtime must provide them (see the
 /// ABI notes above). [`BUILTIN_RUNTIME`] defines the same signatures.
@@ -128,6 +128,8 @@ declare void @__nyk_field_set(i8 zeroext, i64, ptr, ptr, i8 zeroext, i64)
 declare void @__nyk_table_append(i8 zeroext, i64, i8 zeroext, i64)
 declare void @__nyk_concat(ptr, i8 zeroext, i64, i8 zeroext, i64)
 declare void @__nyk_len(ptr, i8 zeroext, i64)
+declare i32 @__nyk_str_same(ptr, ptr)
+declare i32 @__nyk_str_cmp(ptr, ptr)
 declare void @__nyk_closure(ptr, ptr, i32, ptr)
 declare ptr @__nyk_ret_buf(i32)
 declare i32 @__nyk_call_dyn(i8 zeroext, i64, i32, ptr)
@@ -145,7 +147,7 @@ declare i32 @__nyk_compare_mm(i32, i8 zeroext, i64, i8 zeroext, i64)
 declare void @__nyk_bigint(ptr, ptr, ptr)
 declare void @__nyk_finish()
 declare void @__nyk_gc_init(ptr)
-declare void @__nyk_abi_4()
+declare void @__nyk_abi_5()
 
 "#;
 
@@ -396,6 +398,20 @@ define internal void @__nyk_concat(ptr %out, i8 zeroext %a_tag, i64 %a_raw, i8 z
   ret void
 }
 
+; Strings end at their first NUL here: their length is only stored for
+; libnyk_rt.
+define internal i32 @__nyk_str_same(ptr %a, ptr %b) alwaysinline {
+  %c = call i32 @strcmp(ptr %a, ptr %b)
+  %eq = icmp eq i32 %c, 0
+  %r = zext i1 %eq to i32
+  ret i32 %r
+}
+
+define internal i32 @__nyk_str_cmp(ptr %a, ptr %b) alwaysinline {
+  %c = call i32 @strcmp(ptr %a, ptr %b)
+  ret i32 %c
+}
+
 ; `#v`: the byte length of a string, 0 for a (stub) table.
 define internal void @__nyk_len(ptr %out, i8 zeroext %tag, i64 %raw) {
   switch i8 %tag, label %bad [
@@ -640,7 +656,7 @@ define internal void @__nyk_finish() {
   ret void
 }
 
-define internal void @__nyk_abi_4() {
+define internal void @__nyk_abi_5() {
   ret void
 }
 
@@ -1386,15 +1402,15 @@ slow_path:
   ret %NykVal %mr
 }
 
-; Strings are NUL-terminated byte strings and compare by content (with libc
-; `strcmp`, after a pointer check), so a string built at run time equals a
-; literal with the same bytes. Tables and functions compare by identity.
+; Strings compare by content, after a pointer check, so a string built at run
+; time equals a literal with the same bytes. Tables and functions compare by
+; identity.
 define internal i1 @__nyk_str_eq(ptr %a, ptr %b) alwaysinline {
   %same = icmp eq ptr %a, %b
   br i1 %same, label %yes, label %cmp
 cmp:
-  %c = call i32 @strcmp(ptr %a, ptr %b)
-  %eq = icmp eq i32 %c, 0
+  %c = call i32 @__nyk_str_same(ptr %a, ptr %b)
+  %eq = icmp ne i32 %c, 0
   ret i1 %eq
 yes:
   ret i1 true
@@ -1506,7 +1522,7 @@ define internal i1 @__nyk_exact_f64(%NykVal %v) alwaysinline {
 }
 
 ; Ordering: two integers compare as integers, two strings byte by byte
-; (`strcmp`), and floats as floats, also with an integer that a float holds
+; (`__nyk_str_cmp`), and floats as floats, also with an integer that a float holds
 ; exactly. The rest is for __nyk_compare_mm. `%strict` picks `<` (true) or
 ; `<=` (false).
 define internal i1 @__nyk_order(%NykVal %a, %NykVal %b, i1 %strict) alwaysinline {
@@ -1533,7 +1549,7 @@ str_path:
   %rb = extractvalue %NykVal %b, 1
   %pa = inttoptr i64 %ra to ptr
   %pb = inttoptr i64 %rb to ptr
-  %c = call i32 @strcmp(ptr %pa, ptr %pb)
+  %c = call i32 @__nyk_str_cmp(ptr %pa, ptr %pb)
   %slt = icmp slt i32 %c, 0
   %sle = icmp sle i32 %c, 0
   %scmp = select i1 %strict, i1 %slt, i1 %sle

@@ -3330,6 +3330,37 @@ end
 }
 
 #[test]
+fn zero_bytes_in_strings_match_the_vm() {
+    check_extern_case(
+        "zero_bytes",
+        r#"
+local a, b = "x\0y", "x\0z"
+local built = "x" .. string.char(0) .. "y"
+print(#a, #built, a == built, a == b, a < b, b <= a, a ~= "x", "x" < a, a == "x", "" == "\0")
+print((a .. b):byte(1, -1))
+local io = require("@neyuki/io")
+io.write(a, "|", built, "\n")
+print(a, built)
+local t = { [a] = 1, x = 2, ["\0"] = 3 }
+print(t[built], t["x\0z"], t.x, t["\0"], t[""])
+t[built] = nil
+print(t[a], t.x)
+local names = { "b\0b", "b", "b\0a", "", "\0" }
+table.sort(names)
+for i, s in ipairs(names) do print(i, #s, s:byte(1, -1)) end
+print(#table.concat({ a, b }, "\0"), a:find("\0", 1, true), a:upper():byte(1, -1))
+print(a:rep(2, "\0"):byte(1, -1))
+print(#string.format("%s|%s", a, "y"), a:reverse():byte(1, -1))
+print(tostring(a) == built, tonumber("1\0"), #tostring(a))
+print(type(1) == "number", type(a) == "string", type(1) < "string")
+print(#buffer.readstring(buffer.fromstring(a), 0, 3), buffer.tohex(buffer.fromstring(built)))
+print(pcall(error, a))
+"#,
+        Expect::SameAsVm,
+    );
+}
+
+#[test]
 fn coroutines_match_the_vm() {
     check_extern_case(
         "coroutines",

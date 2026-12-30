@@ -520,10 +520,18 @@ fn new_object(size: usize, kind: u8) -> (*mut u8, usize) {
     (ptr, size)
 }
 
-/// A new NUL-terminated string holding `bytes`.
+/// A new string holding `bytes`: their number, then the bytes, where the
+/// value points, and a NUL.
 pub(crate) fn new_string(bytes: &[u8]) -> NykVal {
-    let (ptr, _) = new_object(bytes.len() + 1, STRING);
-    // SAFETY: there is room for the bytes and the NUL.
+    const LENGTH: usize = std::mem::size_of::<u64>();
+    let (object, _) = new_object(LENGTH + bytes.len() + 1, STRING);
+    // SAFETY: there is room for the length, the bytes and the NUL, and
+    // objects are aligned to 16.
+    let ptr = unsafe {
+        object.cast::<u64>().write(bytes.len() as u64);
+        object.add(LENGTH)
+    };
+    // SAFETY: as above.
     unsafe {
         ptr.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
         ptr.add(bytes.len()).write(0);

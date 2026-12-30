@@ -106,6 +106,8 @@ impl LlvmModuleCollector {
         }
     }
 
+    /// The symbol of the constant for `s` (see [`emit_string_constants`]) and
+    /// the size of its bytes with the NUL.
     pub fn intern_string(&mut self, s: &str) -> (String, usize) {
         if let Some(&idx) = self.string_map.get(s) {
             let entry = &self.string_literals[idx];
@@ -117,6 +119,13 @@ impl LlvmModuleCollector {
         self.string_literals.push((sym.clone(), escaped, len));
         self.string_map.insert(s.to_string(), idx);
         (sym, len)
+    }
+
+    /// A pointer to the NUL-terminated bytes of the constant for `s`, for the
+    /// runtime functions that take a C string.
+    pub fn intern_name(&mut self, s: &str) -> String {
+        let (sym, _) = self.intern_string(s);
+        format!("getelementptr inbounds (i8, ptr {sym}, i64 8)")
     }
 
     /// The variable of one more place that reads or writes a field by name,
@@ -949,7 +958,7 @@ impl<'a> FunctionEmitter<'a> {
         let p = self.tmp();
         let _ = writeln!(
             self.out,
-            "  {} = getelementptr inbounds [{} x i8], ptr {}, i64 0, i64 0",
+            "  {} = getelementptr inbounds <{{ i64, [{} x i8] }}>, ptr {}, i32 0, i32 1, i64 0",
             p, len, sym
         );
         p
@@ -2354,6 +2363,8 @@ pub fn emit_field_sites(count: usize) -> String {
     out
 }
 
+/// The string constants, each after its length, where `libnyk_rt` looks for it
+/// (see `NykVal::str_bytes`). They are aligned like its own strings are.
 pub fn emit_string_constants(strings: &[(String, String, usize)]) -> String {
     let mut out = String::new();
     let mut ordered: BTreeMap<&str, (&str, usize)> = BTreeMap::new();
@@ -2363,8 +2374,12 @@ pub fn emit_string_constants(strings: &[(String, String, usize)]) -> String {
     for (sym, (escaped, len)) in ordered {
         let _ = writeln!(
             out,
-            "{} = private unnamed_addr constant [{} x i8] {}",
-            sym, len, escaped
+            "{} = private unnamed_addr constant <{{ i64, [{} x i8] }}> <{{ i64 {}, [{} x i8] {} }}>, align 8",
+            sym,
+            len,
+            len - 1,
+            len,
+            escaped
         );
     }
     if !strings.is_empty() {

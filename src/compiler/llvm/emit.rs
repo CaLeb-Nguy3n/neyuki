@@ -139,7 +139,7 @@ pub fn emit_llvm_program(
     let (init_net, init_http) = tls_modules(units);
     for (module, unit) in units.iter().enumerate().skip(1) {
         for name in unit.names {
-            let (sym, _) = collector.intern_string(name);
+            let sym = collector.intern_name(name);
             registrations.push_str(&format!(
                 "  call void @__nyk_module(ptr {}, ptr @{}.closure)\n",
                 sym,
@@ -147,7 +147,7 @@ pub fn emit_llvm_program(
             ));
         }
         for (path, root) in unit.paths {
-            let (sym, _) = collector.intern_string(path);
+            let sym = collector.intern_name(path);
             registrations.push_str(&format!(
                 "  call void @__nyk_module_path(ptr {}, i32 {}, ptr @{}.closure)\n",
                 sym,
@@ -165,7 +165,7 @@ pub fn emit_llvm_program(
 
     let mut asset_data = String::new();
     for (i, asset) in assets.iter().enumerate() {
-        let (name, _) = collector.intern_string(&asset.path);
+        let name = collector.intern_name(&asset.path);
         asset_data.push_str(&format!(
             "@.asset.{} = private unnamed_addr constant [{} x i8] {}, align 16\n",
             i,
@@ -186,10 +186,10 @@ pub fn emit_llvm_program(
             native.data.len(),
             llvm_bytes(native.data)
         ));
-        let (package, _) = collector.intern_string(native.package);
-        let (file_name, _) = collector.intern_string(native.file_name);
+        let package = collector.intern_name(native.package);
+        let file_name = collector.intern_name(native.file_name);
         for name in native.names {
-            let (sym, _) = collector.intern_string(name);
+            let sym = collector.intern_name(name);
             registrations.push_str(&format!(
                 "  call void @__nyk_native_module(ptr {}, ptr {}, ptr {}, ptr @.native.{}, i64 {})\n",
                 sym,

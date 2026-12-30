@@ -123,7 +123,15 @@ mod yamllib;
 /// when they differ. Raise it together with `ABI_SYMBOL` in
 /// `src/compiler/llvm/runtime.rs`, where the rules for that are.
 #[unsafe(no_mangle)]
-pub extern "C-unwind" fn __nyk_abi_4() {}
+pub extern "C-unwind" fn __nyk_abi_5() {}
+
+/// Set in the `raw` of a string value that points to a plain C string, one of
+/// this library's own names. Every other string value points to bytes with
+/// their number in the 8 bytes before them (so they may contain zero bytes) and
+/// a NUL after them: the program's constants (`emit_string_constants` in
+/// `src/compiler/llvm/codegen.rs`) and what [`gc::new_string`] makes. No
+/// address has this bit.
+const STATIC_STR: i64 = i64::MIN;
 
 pub const TAG_NIL: u8 = 0;
 pub const TAG_BOOL: u8 = 1;
@@ -181,9 +189,10 @@ impl NykVal {
         NykVal::new(TAG_NATIVE, idx as i64)
     }
 
-    /// A string value backed by a static NUL-terminated C string.
+    /// A string value backed by a static NUL-terminated C string, which has
+    /// no length before it (see [`STATIC_STR`]).
     fn static_str(s: &'static CStr) -> Self {
-        NykVal::new(TAG_STRING, s.as_ptr() as usize as i64)
+        NykVal::new(TAG_STRING, s.as_ptr() as usize as i64 | STATIC_STR)
     }
 
     fn is_truthy(self) -> bool {
@@ -200,13 +209,19 @@ impl NykVal {
     ///
     /// # Safety
     ///
-    /// `self` must be a string value whose `raw` points to a NUL-terminated
-    /// string, and the result must not be used once the string is garbage:
+    /// `self` must be a string value (see [`STATIC_STR`] for what its `raw`
+    /// points to), and the result must not be used once the string is garbage:
     /// it does not keep the string alive in a place the collector does not
     /// look, such as a `Vec`.
     unsafe fn str_bytes(&self) -> &'static [u8] {
-        // SAFETY: guaranteed by the caller.
-        unsafe { CStr::from_ptr(self.raw as usize as *const c_char) }.to_bytes()
+        if self.raw & STATIC_STR != 0 {
+            let text = (self.raw & !STATIC_STR) as usize as *const c_char;
+            // SAFETY: `static_str` made it from a C string.
+            return unsafe { CStr::from_ptr(text) }.to_bytes();
+        }
+        let bytes = self.raw as usize as *const u8;
+        // SAFETY: guaranteed by the caller; the length is before the bytes.
+        unsafe { std::slice::from_raw_parts(bytes, bytes.cast::<u64>().sub(1).read() as usize) }
     }
 
     fn type_name(&self) -> &'static str {
@@ -1603,6 +1618,31 @@ pub unsafe extern "C-unwind" fn __nyk_len(out: *mut NykVal, tag: u8, raw: i64) {
     };
     // SAFETY: guaranteed by the caller.
     unsafe { put(out, NykVal::int(len)) }
+}
+
+/// Whether two strings, given as the `raw` of their values, have the same
+/// bytes: 1 or 0.
+///
+/// # Safety
+///
+/// Both must be strings of the program or this runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn __nyk_str_same(a: *const c_char, b: *const c_char) -> c_int {
+    let [a, b] = [a, b].map(|s| NykVal::new(TAG_STRING, s as usize as i64));
+    // SAFETY: guaranteed by the caller.
+    c_int::from(unsafe { a.str_bytes() == b.str_bytes() })
+}
+
+/// The order of two strings by their bytes: negative, 0 or positive.
+///
+/// # Safety
+///
+/// As for [`__nyk_str_same`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn __nyk_str_cmp(a: *const c_char, b: *const c_char) -> c_int {
+    let [a, b] = [a, b].map(|s| NykVal::new(TAG_STRING, s as usize as i64));
+    // SAFETY: guaranteed by the caller.
+    unsafe { a.str_bytes().cmp(b.str_bytes()) as c_int }
 }
 
 // ---- functions -----------------------------------------------------------------
@@ -3406,7 +3446,7 @@ mod builtin_tests {
             __nyk_import_get(
                 &mut out,
                 c"__test_import_global".as_ptr(),
-                c"answer".as_ptr(),
+                NykVal::static_str(c"answer").raw as usize as *const c_char,
             );
         }
         assert_eq!(out, NykVal::int(42));
