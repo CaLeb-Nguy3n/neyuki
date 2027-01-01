@@ -1,0 +1,29 @@
+-- After an error inside a function, a loop header or a `defer` block, the
+-- parser reads what follows as code of the block it is in.
+local f = print
+local function broken(a = 1)
+end
+local x = f()?
+local function g()
+    defer do
+        local = 1
+    end
+    if f( then
+    end
+    return f()?
+end
+local h = function(a)
+    print(1 +)
+    return a?
+end
+if f(1,) {
+    f { x = 1 }
+}
+struct S {
+    a = f(1 +),
+}
+local function i(a)
+    f { a? }
+    return a?
+end
+local z = f()?

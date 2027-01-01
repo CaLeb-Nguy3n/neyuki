@@ -1,0 +1,225 @@
+-- What the source of `enum`, `struct` and `match` statements said, ported
+-- from `src/ast/matching.rs`. The parser lowers them to plain tables and
+-- `if` chains, so the checker reads their variants, fields and patterns
+-- from here.
+
+local EqM = require("ast/eq")
+
+-- An enum: `name`, `exported` (declared with `export enum`, so a module's
+-- users may name it as a type) and `variants`, each `{ name, fields }`
+-- with the field names.
+export type EnumVariant = {
+    name: string,
+    fields: {string},
+}
+
+export type EnumDecl = {
+    name: string,
+    exported: boolean,
+    variants: {EnumVariant},
+}
+
+-- One field of a `struct` declaration: `ty` is the annotation as written
+-- (nil for an untyped field), `optional` says its type is `T?`, so it
+-- defaults to `nil`, `has_default` that the declaration gives a default
+-- value, and `span` is where the field name is written.
+export type StructField = {
+    name: string,
+    ty: string?,
+    optional: boolean,
+    has_default: boolean,
+    span: Span,
+}
+
+-- A `struct Name { ... }` declaration: a fixed set of fields, in order.
+export type StructDecl = {
+    name: string,
+    exported: boolean,
+    fields: {StructField},
+    name_span: Span,
+}
+
+-- An argument of a variant pattern: `_` or a name (any value), a literal,
+-- or a computed value or any other pattern that fits only some values.
+enum PatternArg
+    Any,
+    Literal(value),
+    Computed,
+end
+
+-- A `case` pattern as the checker sees it. `Range` holds two `Int` or
+-- `Float` literals with `lo <= hi`; `Or` at least two alternatives;
+-- `Struct` the fields it names as `{ name, pattern }` records; `Variant`
+-- has `enum_name` nil for `Some(v)`, which fits that variant of any enum,
+-- and `args` nil for `Shape.Circle` without parentheses.
+enum Pattern
+    Binding(name),
+    Any,
+    Literal(value),
+    Range(lo, hi),
+    Or(alts),
+    Struct(name, fields),
+    Computed,
+    Variant(enum_name, variant, args),
+end
+
+local MatchingM = {
+    Pattern = Pattern,
+    PatternArg = PatternArg,
+}
+
+function MatchingM.variant(decl: EnumDecl, name: string): EnumVariant?
+    for _, v in ipairs(decl.variants) do
+        if v.name == name then return v end
+    end
+    return nil
+end
+
+function MatchingM.field(decl: StructDecl, name: string): StructField?
+    for _, f in ipairs(decl.fields) do
+        if f.name == name then return f end
+    end
+    return nil
+end
+
+-- Whether a construction must give the field a value.
+function MatchingM.is_required(field: StructField): boolean
+    return not field.optional and not field.has_default
+end
+
+-- The fields as a record type, `{ x: number, label: string? }`.
+function MatchingM.record_type(decl: StructDecl): string
+    if #decl.fields == 0 then return "{}" end
+    local fields = {}
+    for i, f in ipairs(decl.fields) do
+        fields[i] = `{f.name}: {f.ty ?? "any"}`
+    end
+    return "{ " .. table.concat(fields, ", ") .. " }"
+end
+
+-- Whether the pattern fits every value: a name or `_`, or an or-pattern
+-- with one of those as an alternative.
+function MatchingM.is_catch_all(pattern): boolean
+    local v = pattern.__variant
+    if v == "Binding" or v == "Any" then return true end
+    if v == "Or" then
+        for _, alt in ipairs(pattern.alts) do
+            if MatchingM.is_catch_all(alt) then return true end
+        end
+    end
+    return false
+end
+
+-- Whether the pattern, or an alternative of it, names an enum variant.
+function MatchingM.has_variant(pattern): boolean
+    local v = pattern.__variant
+    if v == "Variant" then return true end
+    if v == "Or" then
+        for _, alt in ipairs(pattern.alts) do
+            if MatchingM.has_variant(alt) then return true end
+        end
+    end
+    return false
+end
+
+-- The alternatives of an or-pattern, or the pattern itself.
+function MatchingM.alternatives(pattern): {any}
+    if pattern.__variant == "Or" then return pattern.alts end
+    return { pattern }
+end
+
+-- Rust's derived `PartialEq` on patterns and their arguments; literals
+-- compare as the syntax tree does.
+MatchingM.equal = EqM.equal
+
+-- Orders two number literals (`Int` or `Float`) by value: -1, 0 or 1, or
+-- nil when they are not both numbers or a float is NaN.
+function MatchingM.compare_numbers(a, b): int?
+    local va, vb = a.__variant, b.__variant
+    if (va != "Int" and va != "Float") or (vb != "Int" and vb != "Float") then return nil end
+    local x, y = a.value, b.value
+    if va == "Int" and vb == "Int" then
+        if x < y then return -1 end
+        if x > y then return 1 end
+        return 0
+    end
+    x, y = x + 0.0, y + 0.0
+    if x < y then return -1 end
+    if x > y then return 1 end
+    if x == y then return 0 end
+    return nil
+end
+
+-- A `match`: `span` covers `match` and the matched expression, `cases`
+-- are the cases in the order they are tried (without `case _`), each
+-- `{ pattern, guarded, span }`, and `defaults` the span of every `default`
+-- and `case _`. Wherever it is written, the last default runs when no case
+-- matched and the others never do.
+export type MatchCase = {
+    pattern: any,
+    guarded: boolean,
+    span: Span,
+}
+
+export type MatchDecl = {
+    span: Span,
+    cases: {MatchCase},
+    defaults: {Span},
+}
+
+-- A name a pattern binds. The parser lowers it to a local at the top of the
+-- case body and replaces it in the guard, so neither says where the name is
+-- written or that the guard reads it.
+export type PatternBinding = {
+    span: Span,
+    used_in_guard: boolean,
+}
+
+-- Side table from the statements `enum`, `struct` and `match` were lowered
+-- to, to what they declared, mirroring `AttributePool`.
+local PoolMethods = {}
+PoolMethods.__index = PoolMethods
+
+function MatchingM.pool()
+    return setmetatable({ enums = {}, structs = {}, matches = {}, bindings = {} }, PoolMethods)
+end
+
+function PoolMethods:insert_enum(id: int, decl: EnumDecl)
+    self.enums[id] = decl
+end
+
+function PoolMethods:insert_struct(id: int, decl: StructDecl)
+    self.structs[id] = decl
+end
+
+function PoolMethods:insert_match(id: int, decl: MatchDecl)
+    self.matches[id] = decl
+end
+
+function PoolMethods:insert_binding(id: int, span)
+    self.bindings[id] = { span = span, used_in_guard = false }
+end
+
+function PoolMethods:mark_used_in_guard(id: int)
+    local binding = self.bindings[id]
+    if binding != nil then binding.used_in_guard = true end
+end
+
+function PoolMethods:get_enum(id: int): EnumDecl?
+    return self.enums[id]
+end
+
+function PoolMethods:get_struct(id: int): StructDecl?
+    return self.structs[id]
+end
+
+function PoolMethods:get_match(id: int): MatchDecl?
+    return self.matches[id]
+end
+
+-- The pattern name that the local `id` was lowered from.
+function PoolMethods:get_binding(id: int): PatternBinding?
+    return self.bindings[id]
+end
+
+return MatchingM

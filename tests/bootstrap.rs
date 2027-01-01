@@ -17,10 +17,14 @@
 //! the Stage 1 compiler also compiles every script in `tests/` and `examples/`,
 //! which must match the Rust compiler as well.
 //!
+//! Both compilers compile the programs in `tests/fixtures/sema/`, some of
+//! which they must reject, and must agree on the exit status, the report they
+//! print and the bytecode.
+//!
 //! It also runs the Neyuki tests in `bootstrap/tests/`.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::{Mutex, OnceLock};
 
 fn neyuki() -> Command {
@@ -176,6 +180,9 @@ fn scripts_compile_like_the_rust_compiler() {
     for dir in ["tests", "examples"] {
         sources(&root.join(dir), &format!("{dir}/"), &mut names);
     }
+    // Some of these fixtures are meant to be rejected; see
+    // `errors_are_reported_like_the_rust_compiler`.
+    names.retain(|name| !name.starts_with(SEMA_FIXTURES));
 
     // One script that uses every bundled module through `--!importall`, so the
     // self-hosted compiler's list of them cannot fall behind `lib/`.
@@ -208,6 +215,86 @@ fn scripts_compile_like_the_rust_compiler() {
         compile_self_hosted(path, &output(&self_hosted, name));
     });
     assert_same(&outputs, &rust, &self_hosted);
+}
+
+/// Where the programs both compilers must report alike are, relative to the
+/// repository.
+const SEMA_FIXTURES: &str = "tests/fixtures/sema/";
+
+/// Runs `cmd` from `bootstrap/` and returns what it did, whether it failed or
+/// not.
+fn output_of(mut cmd: Command, what: &str) -> Output {
+    cmd.current_dir(bootstrap_dir())
+        .output()
+        .unwrap_or_else(|e| panic!("{what}: cannot run neyuki: {e}"))
+}
+
+/// What differs between the Rust compiler's `rust` and the self-hosted
+/// compiler's `self_hosted` run of `what`, if anything.
+fn compare_runs(what: &str, rust: &Output, self_hosted: &Output) -> Option<String> {
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let mut differences = Vec::new();
+    if rust.status.code() != self_hosted.status.code() {
+        differences.push(format!(
+            "exit status {:?} (Rust) vs {:?} (self-hosted)",
+            rust.status.code(),
+            self_hosted.status.code()
+        ));
+    }
+    if rust.stderr != self_hosted.stderr {
+        differences.push(format!(
+            "stderr differs\n--- Rust:\n{}\n--- self-hosted:\n{}",
+            text(&rust.stderr),
+            text(&self_hosted.stderr)
+        ));
+    }
+    (!differences.is_empty()).then(|| format!("{what}: {}", differences.join("\n")))
+}
+
+/// Compiles every program in `tests/fixtures/sema/` with both compilers: the
+/// exit status, the report (with its spans and snippets) and, for a program
+/// that compiles, the bytecode must be the same.
+#[test]
+fn errors_are_reported_like_the_rust_compiler() {
+    let work = &stage1().work;
+    let compiler = output(&work.join("stage1"), "compiler.nyk");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut names = Vec::new();
+    sources(&root.join(SEMA_FIXTURES), SEMA_FIXTURES, &mut names);
+    assert!(!names.is_empty(), "no fixtures in {SEMA_FIXTURES}");
+
+    let rust_dir = work.join("sema-rust");
+    let self_hosted_dir = work.join("sema-self-hosted");
+    create_parents(&rust_dir, &names);
+    create_parents(&self_hosted_dir, &names);
+    let failures = Mutex::new(Vec::new());
+    parallel(&names, |name| {
+        let path = format!("../{name}");
+        let (rust_out, self_hosted_out) = (output(&rust_dir, name), output(&self_hosted_dir, name));
+
+        let mut cmd = neyuki();
+        cmd.arg("compile").arg(&path).arg(&rust_out);
+        let rust = output_of(cmd, &format!("the Rust compiler ({name})"));
+        let mut cmd = neyuki();
+        cmd.arg(&compiler).arg(&path).arg(&self_hosted_out);
+        let self_hosted = output_of(cmd, &format!("the self-hosted compiler ({name})"));
+        let mut found = compare_runs(&format!("compile {name}"), &rust, &self_hosted);
+        if found.is_none()
+            && rust.status.success()
+            && std::fs::read(&rust_out).unwrap() != std::fs::read(&self_hosted_out).unwrap()
+        {
+            found = Some(format!("compile {name}: the bytecode differs"));
+        }
+
+        failures.lock().unwrap().extend(found);
+    });
+    let failures = failures.into_inner().unwrap();
+    assert!(
+        failures.is_empty(),
+        "the self-hosted compiler reports errors unlike the Rust one. After a change to the \
+         Rust parser or diagnostics, port it to bootstrap/.\n\n{}",
+        failures.join("\n\n")
+    );
 }
 
 /// The Neyuki tests in `bootstrap/tests/` (lexer, parser and compiler).

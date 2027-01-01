@@ -1,0 +1,31 @@
+-- `defer` takes a call or a block that is only left through its end.
+local x, a, f, g = 1, {}, print, print
+defer x
+defer 1 + f()
+defer (f())
+defer a?.b
+defer if x then f() else g()
+defer match x { case 1: f() default: g() }
+defer do
+    return 1
+end
+defer do
+    if x then return 1 end
+end
+for i = 1, 2 do
+    defer {
+        break
+    }
+    defer do
+        do continue end
+    end
+end
+defer do
+    for i = 1, 2 do break end
+    local h = function() return 1 end
+    h()
+end
+local function h()
+    defer do g()? end
+    defer a?.close(g()?)
+end

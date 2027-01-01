@@ -1,0 +1,33 @@
+-- Reserved words, and the words reserved for later, cannot name a variable.
+local end = 1
+local a, while = 1, 2
+print(and)
+function f(do) end
+for in = 1, 2 do end
+for k, then in pairs({}) do end
+local { end } = t
+local { a as for } = t
+local defer = 1
+
+local async = 1
+local b, await = 1, 2
+print(export)
+import = 1
+local g = function(x, impl) end
+for interface = 1, 2 do end
+local function trait() end
+function yield.x() end
+local { yield } = t
+enum import { A }
+struct export { x: number }
+
+match a {
+    case async: print(1)
+}
+match a {
+    case Some(await): print(1)
+    case Point { yield }: print(2)
+}
+match a {
+    case end: print(1)
+}

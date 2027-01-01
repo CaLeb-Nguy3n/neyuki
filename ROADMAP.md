@@ -50,6 +50,8 @@ This document outlines the architectural milestones and engineering trajectory f
   - [x] AST representation using Neyuki `enum` / sum types.
   - [x] IR construction and constant folder.
   - [x] Bytecode emitter.
+  - [x] Syntax error reports identical to `neyuki compile`.
+  - [ ] Semantic checker.
 - [x] Two-stage bootstrap verification:
   - [x] Stage 1: Rust compiler compiles `bootstrap/compiler.nyk` to `compiler.nykb`.
   - [x] Stage 2: `compiler.nykb` compiles `bootstrap/compiler.nyk` to `compiler_stage2.nykb`.

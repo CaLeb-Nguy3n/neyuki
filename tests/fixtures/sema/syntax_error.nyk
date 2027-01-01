@@ -1,0 +1,4 @@
+-- Syntax errors are reported together, before any check.
+local = 1
+print(1 +)
+local ok = 2

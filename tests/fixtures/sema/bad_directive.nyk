@@ -1,0 +1,3 @@
+--!importall now
+-- A malformed header directive is a syntax error.
+print(1)

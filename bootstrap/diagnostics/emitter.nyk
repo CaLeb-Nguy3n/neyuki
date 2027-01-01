@@ -1,0 +1,96 @@
+-- Renders diagnostics with the source lines they point at, ported from
+-- `src/diagnostics/emitter.rs`.
+
+local DiagnosticsM = require("diagnostics/mod")
+
+local EmitterM = {}
+
+local rep = string.rep
+
+-- `{:pad$}` of a number: right-aligned in `pad` columns.
+local function right(n: int, pad: int): string
+    local text = tostring(n)
+    return rep(" ", pad - #text) .. text
+end
+
+local function render_primary(out: {string}, source_name: string, lines: {string}, label)
+    local line_idx = label.span.start.line
+    local col_idx = math.max(label.span.start.column, 1)
+    local pad = math.max(#tostring(line_idx), 2)
+    local blank = rep(" ", pad)
+
+    table.insert(out, `{blank}--> {source_name}:{line_idx}:{col_idx}\n`)
+    table.insert(out, `{blank} |\n`)
+
+    -- The source line, if it is within bounds.
+    if line_idx >= 1 and line_idx <= #lines then
+        table.insert(out, `{right(line_idx, pad)} | {lines[line_idx]}\n`)
+
+        -- The caret underline. Span ends are exclusive.
+        local end_col = col_idx
+        local finish = label.span["end"]
+        if finish.line == label.span.start.line then
+            end_col = math.max(finish.column, col_idx)
+        end
+        local width = math.max(end_col - col_idx, 1)
+        local carets = rep(" ", col_idx - 1) .. rep("^", width)
+        if label.message != "" then
+            table.insert(out, `{blank} | {carets} {label.message}\n`)
+        else
+            table.insert(out, `{blank} | {carets}\n`)
+        end
+    end
+
+    table.insert(out, `{blank} |\n`)
+end
+
+local function render_one(out: {string}, source_name: string, lines: {string}, diag)
+    -- 1. The header: severity[code]: message
+    if diag.code != nil then
+        table.insert(out, `{diag.severity}[{diag.code}]: {diag.message}\n`)
+    else
+        table.insert(out, `{diag.severity}: {diag.message}\n`)
+    end
+
+    -- 2. Where it is.
+    if diag.primary_label != nil then
+        render_primary(out, source_name, lines, diag.primary_label)
+    end
+
+    -- 3. The secondary labels.
+    for _, sec in ipairs(diag.secondary_labels) do
+        local line_idx = sec.span.start.line
+        if line_idx >= 1 and line_idx <= #lines then
+            local pad = #tostring(line_idx)
+            table.insert(out, `{right(line_idx, pad)} | {lines[line_idx]}\n`)
+            local col = math.max(sec.span.start.column, 1) - 1
+            table.insert(out, `{rep(" ", pad)} | {rep(" ", col)}--- {sec.message}\n`)
+        end
+    end
+
+    -- 4. The notes.
+    local pad = 2
+    if diag.primary_label != nil then
+        pad = math.max(#tostring(diag.primary_label.span.start.line), 2)
+    end
+    for _, note in ipairs(diag.notes) do
+        table.insert(out, `{rep(" ", pad)} = note: {note}\n`)
+    end
+
+    -- 5. The help.
+    if diag.help != nil then
+        table.insert(out, `{rep(" ", pad)} = help: {diag.help}\n`)
+    end
+end
+
+function EmitterM.render_report(source_name: string, source: string, diagnostics: {any}): string
+    local out = {}
+    local lines = DiagnosticsM.lines(source)
+    for i, diag in ipairs(diagnostics) do
+        if i > 1 then table.insert(out, "\n") end
+        render_one(out, source_name, lines, diag)
+    end
+    return table.concat(out)
+end
+
+return EmitterM

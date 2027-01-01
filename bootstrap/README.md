@@ -10,6 +10,9 @@ bytecode, byte for byte.
 | --- | --- |
 | `lexer.nyk`, `parser/` | `src/lexer`, `src/parser` |
 | `ast/` | `src/ast` |
+| `parser/case_pattern.nyk` | `src/parser/case_pattern.rs` (the patterns of a `case`) |
+| `directives.nyk` | `src/directives.rs` (`--!strict`, `--!nonstrict`, `--!importall`) |
+| `diagnostics/` | `src/diagnostics` (diagnostics and the report renderer) |
 | `compiler.nyk` | `neyuki compile` (the command line) |
 | `compiler/mod.nyk` | `compile_program` in `src/compiler/mod.rs` (the pipeline) |
 | `compiler/normalize.nyk` | the AST depth check and normalization |
@@ -48,7 +51,9 @@ Every Stage 2 file must equal its Stage 1 file bit for bit. `tests/bootstrap.rs`
 checks this with `cargo test --test bootstrap`. It also compiles every script in
 `tests/` and `examples/` with both compilers and compares the bytecode, so a
 change to the Rust parser or compiler that needs porting here fails the test
-suite. By hand, from `bootstrap/`:
+suite. Both compilers also compile the programs in `tests/fixtures/sema/`,
+some of which they reject, and must agree on the exit status and the report.
+By hand, from `bootstrap/`:
 
 ```bash
 mkdir -p /tmp/stage1/compiler && neyuki compile compiler.nyk /tmp/stage1/compiler.nykb

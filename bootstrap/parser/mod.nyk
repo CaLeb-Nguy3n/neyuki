@@ -16,6 +16,7 @@ local StmtP = require("parser/stmt")
 local Types = require("parser/types")
 local Tokenizer = require("parser/tokenizer/mod")
 local Attr = require("ast/attr")
+local MatchingM = require("ast/matching")
 local SpanM = require("ast/span")
 local LiteralM = require("ast/literal")
 
@@ -49,6 +50,9 @@ export type Parser = {
     depth: int,
     span_pool: SpanPool,
     attribute_pool: AttributePool,
+    -- What `enum`, `struct` and `match` statements declared, for the
+    -- checker (see `ast/matching`).
+    match_pool: any,
     errors: {any},
     recovering: boolean,
     statements_count: int,
@@ -92,6 +96,7 @@ local function make(tokens: {any}, lex_error: string?): Parser
         depth = 0,
         span_pool = SpanM.pool(),
         attribute_pool = Attr.pool(),
+        match_pool = MatchingM.pool(),
         errors = {},
         recovering = false,
         statements_count = 0,
@@ -182,6 +187,19 @@ function ParserMethods:commit(_snapshot: ParserSnapshot)
 end
 
 -- Recovery ----------------------------------------------------------------------
+
+-- What the parse functions change for the constructs they are in. Rust's put
+-- it back on the way out of an error as well; an error raised with `fail`
+-- skips that, so the places that go on after one restore it.
+function ParserMethods:context()
+    return { depth = self.depth, no_table_call = self.no_table_call, try_scope = self.try_scope }
+end
+
+function ParserMethods:restore_context(context)
+    self.depth = context.depth
+    self.no_table_call = context.no_table_call
+    self.try_scope = context.try_scope
+end
 
 function ParserMethods:synchronize()
     self:synchronize_from(self.pos + 1, {})
@@ -291,6 +309,12 @@ function ParserMethods:take_attribute_pool()
     return pool
 end
 
+function ParserMethods:take_match_pool()
+    local pool = self.match_pool
+    self.match_pool = MatchingM.pool()
+    return pool
+end
+
 function ParserMethods:stats(): ParserStats
     return { tokens_total = #self.tokens, statements_parsed = self.statements_count }
 end
@@ -385,14 +409,14 @@ function ParserMethods:parse_program_with_recovery(): ({any}, any, any, {any})
         end
 
         local stmt_start = self.pos
-        local depth = self.depth
+        local context = self:context()
         self.top_level_stmt = true
         local ok, stmt = self:try(self.parse_statement, self)
         if ok then
             StmtP.push_stmt(self, stmt, program)
             self:consume_semicolon_if_any()
         else
-            self.depth = depth
+            self:restore_context(context)
             self:record_error_msg(stmt)
             self:synchronize_from(stmt_start, {})
         end

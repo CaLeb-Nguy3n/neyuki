@@ -1,0 +1,20 @@
+-- Fields, keys, methods and renamed destructuring may use reserved words.
+local t = { end = 1, import = 2 }
+print(t.end, t.import, t["while"])
+t.yield = 1
+t.yield += 1
+function t:for()
+    return self.end
+end
+function t.await()
+    return 1
+end
+print(t:for(), t?:for(), t.await(), t?.async)
+local { end as finish, import as i } = t
+print(finish, i)
+struct P { yield: number }
+local p = P { yield = 3 }
+match p {
+    case P { yield = y }: print(y)
+}
+print(type(t))

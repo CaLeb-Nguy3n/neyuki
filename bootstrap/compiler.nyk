@@ -4,14 +4,28 @@
 --     neyuki compiler.nyk [-O0|-O1] <file> [out]
 --
 -- writes the bytecode for <file> to [out] (default: <file> with a `b`
--- appended), byte for byte what the Rust compiler writes.
+-- appended), byte for byte what the Rust compiler writes. Syntax errors are
+-- reported on stderr as `neyuki compile` reports them.
 
 local fs = require("@neyuki/fs")
+local io = require("@neyuki/io")
 local CompilerM = require("compiler/mod")
 
 local USAGE = "usage: compiler [-O0|-O1] <file> [out]"
 
+local function fail(message: string)
+    io.stderr:write(message .. "\n")
+    os.exit(1)
+end
+
 local args = os.args()
+
+local function read_source(path: string): string
+    local ok, source = pcall(fs.read, path)
+    if not ok then fail(`{path}: failed to read {path}: {source}`) end
+    return source
+end
+
 local opt_level = "O1"
 local first = 1
 if args[1] == "-O0" or args[1] == "-O1" then
@@ -19,22 +33,20 @@ if args[1] == "-O0" or args[1] == "-O1" then
     first = 2
 end
 local path = args[first]
-if path == nil then
-    warn(USAGE)
-    os.exit(1)
-end
+if path == nil then fail(USAGE) end
 local out_path = args[first + 1] ?? (path .. "b")
 
-local ok, source = pcall(fs.read, path)
-if not ok then
-    warn(`failed to read {path}: {source}`)
-    os.exit(1)
-end
-
+local source = read_source(path)
 local bytecode, err = CompilerM.compile_to_bytecode(source, path, opt_level)
 if bytecode == nil then
-    warn(err)
-    os.exit(1)
+    -- As `neyuki compile` prints it: a report as it is, anything else
+    -- after the path.
+    if err:sub(1, 6) == "error[" or err:sub(1, 13) == "runtime error" then
+        io.stderr:write(err)
+        if err:sub(-1) != "\n" then io.stderr:write("\n") end
+        os.exit(1)
+    end
+    fail(`{path}: {err}`)
 end
 fs.writeBuffer(out_path, bytecode)
 print(`compiled {path} -> {out_path} ({buffer.len(bytecode)} bytes)`)

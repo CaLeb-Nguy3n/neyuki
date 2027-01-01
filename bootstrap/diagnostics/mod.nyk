@@ -1,0 +1,127 @@
+-- Compiler diagnostics, ported from `src/diagnostics/`: a message with a
+-- severity, a code, labelled spans, notes and help.
+--
+-- Severities and codes are their strings (`"error"`, `"E0001"`), which is
+-- how Rust prints them. A diagnostic span is a `{ start, end }` pair of
+-- `{ line, column }` locations, like a syntax tree span.
+
+local DiagnosticsM = {}
+
+DiagnosticsM.ERROR = "error"
+DiagnosticsM.WARNING = "warning"
+DiagnosticsM.INFO = "info"
+DiagnosticsM.HELP = "help"
+
+export type Label = {
+    span: Span,
+    message: string,
+}
+
+export type Diagnostic = {
+    severity: string,
+    code: string?,
+    message: string,
+    primary_label: Label?,
+    secondary_labels: {Label},
+    notes: {string},
+    help: string?,
+}
+
+-- `Span::single_line`.
+function DiagnosticsM.single_line(line: int, start_col: int, end_col: int): Span
+    local start = { line = line, column = start_col }
+    return { start = start, ["end"] = { line = line, column = end_col } }
+end
+
+-- `Span::line`: column 1 of `line`.
+function DiagnosticsM.line(line: int): Span
+    return DiagnosticsM.single_line(line, 1, 1)
+end
+
+local Methods = {}
+Methods.__index = Methods
+
+function DiagnosticsM.new(severity: string, message: string): Diagnostic
+    return setmetatable({
+        severity = severity,
+        code = nil,
+        message = message,
+        primary_label = nil,
+        secondary_labels = {},
+        notes = {},
+        help = nil,
+    }, Methods)
+end
+
+function DiagnosticsM.error(message: string): Diagnostic
+    return DiagnosticsM.new(DiagnosticsM.ERROR, message)
+end
+
+function DiagnosticsM.warning(message: string): Diagnostic
+    return DiagnosticsM.new(DiagnosticsM.WARNING, message)
+end
+
+-- The builders change the diagnostic and return it, so they chain like
+-- Rust's.
+function Methods:with_code(code: string): Diagnostic
+    self.code = code
+    return self
+end
+
+function Methods:with_label(span: Span, message: string): Diagnostic
+    self.primary_label = { span = span, message = message }
+    return self
+end
+
+function Methods:with_secondary_label(span: Span, message: string): Diagnostic
+    table.insert(self.secondary_labels, { span = span, message = message })
+    return self
+end
+
+function Methods:with_note(note: string): Diagnostic
+    table.insert(self.notes, note)
+    return self
+end
+
+function Methods:with_help(help: string): Diagnostic
+    self.help = help
+    return self
+end
+
+-- Rust's `Display`: `error[E0001]: message (at line 3)`.
+function Methods:to_string(): string
+    local out = `{self.severity}: {self.message}`
+    if self.code != nil then
+        out = `{self.severity}[{self.code}]: {self.message}`
+    end
+    if self.primary_label != nil then
+        out ..= ` (at line {self.primary_label.span.start.line})`
+    end
+    return out
+end
+
+Methods.__tostring = Methods.to_string
+
+-- `source.lines()`: the text split at `\n`, each line ended by `\r\n`
+-- without its `\r`, and no empty last line after a final `\n`.
+function DiagnosticsM.lines(source: string): {string}
+    local lines = {}
+    local pos = 1
+    local len = #source
+    while pos <= len do
+        local nl = source:find("\n", pos, true)
+        local line = nil
+        if nl == nil then
+            line = source:sub(pos)
+            pos = len + 1
+        else
+            line = source:sub(pos, nl - 1)
+            pos = nl + 1
+            if line:sub(-1) == "\r" then line = line:sub(1, -2) end
+        end
+        table.insert(lines, line)
+    end
+    return lines
+end
+
+return DiagnosticsM

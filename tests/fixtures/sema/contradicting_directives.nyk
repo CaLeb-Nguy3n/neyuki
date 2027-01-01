@@ -1,0 +1,2 @@
+--!strict, nonstrict
+print(1)

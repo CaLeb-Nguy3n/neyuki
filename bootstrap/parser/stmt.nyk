@@ -31,6 +31,7 @@ local BinOp = Op.BinOp
 local parse_expr = ExprP.parse_precedence
 local parse_header_expr = ExprP.parse_header_expr
 local TyM = require("ast/ty")
+local MatchingM = require("ast/matching")
 local read_type_annotation = Types.read_type_annotation
 
 local StmtP = {}
@@ -447,6 +448,12 @@ local function lower_struct(parser, name: string, fields: {any}, defaults: {any}
     return Expr.Call(last.initializer, thunks, NodeId.next())
 end
 
+-- Where a token is written.
+local function token_span(tok)
+    local width = utf8.len(tok.value) ?? #tok.value
+    return SpanM.new(SpanM.location(tok.line, tok.col), SpanM.location(tok.line, tok.col + width))
+end
+
 -- `struct Name { field: type = default, ... }`, lowered to a table that is
 -- also the metatable of its instances (see `lower_struct`).
 local function parse_struct(parser, exported: boolean, at: int)
@@ -460,6 +467,7 @@ local function parse_struct(parser, exported: boolean, at: int)
         parser:fail(reserved_word_error(parser:peek().line, parser:peek().value))
     end
     local name_tok = parser:advance_token()
+    local name_span = token_span(name_tok)
     parser:expect_symbol("{")
 
     local fields, defaults = {}, {}
@@ -492,8 +500,10 @@ local function parse_struct(parser, exported: boolean, at: int)
         end
         table.insert(fields, {
             name = field_name,
+            ty = ty,
             optional = ty != nil and type_admits_nil(ty),
             has_default = has_default,
+            span = token_span(field_tok),
         })
         if not (parser:check_symbol("}") or parser:check_symbol(",") or parser:check_symbol(";"))
             and parser:peek().line == parser.tokens[parser.pos - 1].line then
@@ -504,7 +514,14 @@ local function parse_struct(parser, exported: boolean, at: int)
     parser:expect_symbol_or_recover("}")
 
     local initializer = lower_struct(parser, name_tok.value, fields, defaults)
-    return Stmt.Local(name_tok.value, true, false, nil, initializer, NodeId.next())
+    local id = NodeId.next()
+    parser.match_pool:insert_struct(id, {
+        name = name_tok.value,
+        exported = exported,
+        fields = fields,
+        name_span = name_span,
+    })
+    return Stmt.Local(name_tok.value, true, false, nil, initializer, id)
 end
 
 -- Statements --------------------------------------------------------------
@@ -1079,10 +1096,11 @@ end
 -- `enum Name ... end` becomes a constant table: a unit variant is a table
 -- holding its tags, and a variant with fields a constructor returning one
 -- with each field by name and by position.
-local function parse_enum(parser)
+local function parse_enum(parser, exported: boolean)
     parser:expect_word("enum")
     local enum_name = parser:expect_binding_name()
     local table_entries = {}
+    local variants = {}
 
     -- `enum E { A, B }` closes with `}`, `enum E A B end` with `end`.
     local close = parser:open_block(nil)
@@ -1102,6 +1120,7 @@ local function parse_enum(parser)
             end
             parser:expect_symbol(")")
         end
+        table.insert(variants, { name = variant_name, fields = fields })
 
         if #fields == 0 then
             local variant_table = Expr.Table(enum_tag_entries(enum_name, variant_name), NodeId.next())
@@ -1124,8 +1143,10 @@ local function parse_enum(parser)
 
     parser:close_block(close)
 
+    local id = NodeId.next()
+    parser.match_pool:insert_enum(id, { name = enum_name, exported = exported, variants = variants })
     local initializer = Expr.Table(table_entries, NodeId.next())
-    return Stmt.Local(enum_name, true, false, nil, initializer, NodeId.next())
+    return Stmt.Local(enum_name, true, false, nil, initializer, id)
 end
 
 StmtP.parse_enum = parse_enum
@@ -1227,53 +1248,57 @@ end
 --
 -- A function gets a local `from` at the top of its body instead, so that its
 -- own declarations of that name and assignments to it work as usual. `id` is
--- the id of the local that `from` is in the case body.
-local function substitute_expr(expr, from: string, to, id: int)
+-- the id of the local that `from` is in the case body. `found.value` is
+-- set when `expr` used `from`.
+local function substitute_into(expr, from: string, to, id: int, found)
     local v = expr.__variant
     if v == "Variable" then
-        if expr.name == from then return to end
+        if expr.name == from then
+            found.value = true
+            return to
+        end
         return expr
     elseif v == "Paren" then
-        return Expr.Paren(substitute_expr(expr.expr, from, to, id), expr.id)
+        return Expr.Paren(substitute_into(expr.expr, from, to, id, found), expr.id)
     elseif v == "Try" then
-        return Expr.Try(substitute_expr(expr.expr, from, to, id), expr.id)
+        return Expr.Try(substitute_into(expr.expr, from, to, id, found), expr.id)
     elseif v == "Interp" then
         local parts = {}
         for i, part in ipairs(expr.parts) do
             if part.__variant == "Expr" then
-                part = InterpPart.Expr(substitute_expr(part.expr, from, to, id))
+                part = InterpPart.Expr(substitute_into(part.expr, from, to, id, found))
             end
             parts[i] = part
         end
         return Expr.Interp(parts, expr.id)
     elseif v == "Unary" then
-        return Expr.Unary(expr.op, substitute_expr(expr.expr, from, to, id), expr.id)
+        return Expr.Unary(expr.op, substitute_into(expr.expr, from, to, id, found), expr.id)
     elseif v == "Binary" then
-        return Expr.Binary(substitute_expr(expr.left, from, to, id), expr.op, substitute_expr(expr.right, from, to, id), expr.id)
+        return Expr.Binary(substitute_into(expr.left, from, to, id, found), expr.op, substitute_into(expr.right, from, to, id, found), expr.id)
     elseif v == "Call" then
         local args = {}
         for i, arg in ipairs(expr.args) do
-            args[i] = substitute_expr(arg, from, to, id)
+            args[i] = substitute_into(arg, from, to, id, found)
         end
-        return Expr.Call(substitute_expr(expr.callee, from, to, id), args, expr.id)
+        return Expr.Call(substitute_into(expr.callee, from, to, id, found), args, expr.id)
     elseif v == "MethodCall" then
         local args = {}
         for i, arg in ipairs(expr.args) do
-            args[i] = substitute_expr(arg, from, to, id)
+            args[i] = substitute_into(arg, from, to, id, found)
         end
-        return Expr.MethodCall(substitute_expr(expr.object, from, to, id), expr.method, args, expr.id)
+        return Expr.MethodCall(substitute_into(expr.object, from, to, id, found), expr.method, args, expr.id)
     elseif v == "Member" then
-        return Expr.Member(substitute_expr(expr.object, from, to, id), expr.field, expr.id)
+        return Expr.Member(substitute_into(expr.object, from, to, id, found), expr.field, expr.id)
     elseif v == "Index" then
-        return Expr.Index(substitute_expr(expr.object, from, to, id), substitute_expr(expr.index, from, to, id), expr.id)
+        return Expr.Index(substitute_into(expr.object, from, to, id, found), substitute_into(expr.index, from, to, id, found), expr.id)
     elseif v == "Table" then
         local entries = {}
         for i, entry in ipairs(expr.entries) do
             local computed = entry.computed
             if computed != nil then
-                computed = substitute_expr(computed, from, to, id)
+                computed = substitute_into(computed, from, to, id, found)
             end
-            entries[i] = ExprM.table_entry(entry.key, computed, substitute_expr(entry.value, from, to, id))
+            entries[i] = ExprM.table_entry(entry.key, computed, substitute_into(entry.value, from, to, id, found))
         end
         return Expr.Table(entries, expr.id)
     elseif v == "Function" then
@@ -1281,6 +1306,7 @@ local function substitute_expr(expr, from: string, to, id: int)
             if param.name == from then return expr end
         end
         if not mentions(expr.body, from) then return expr end
+        found.value = true
         local body = { Stmt.Local(from, false, false, nil, to, id) }
         for _, stmt in ipairs(expr.body) do
             table.insert(body, stmt)
@@ -1288,6 +1314,14 @@ local function substitute_expr(expr, from: string, to, id: int)
         return Expr.Function(expr.params, body, expr.id)
     end
     return expr
+end
+
+-- `substitute_into`, returning the new expression and whether `expr` used
+-- `from`.
+local function substitute_expr(expr, from: string, to, id: int)
+    local found = { value = false }
+    local out = substitute_into(expr, from, to, id, found)
+    return out, found.value
 end
 
 StmtP.substitute_expr = substitute_expr
@@ -1322,6 +1356,8 @@ local function return_one(value)
     local single = single_value(value)
     return Stmt.Return({ single }, NodeId.next())
 end
+
+StmtP.return_one = return_one
 
 -- Whether statements use the `...` of the function around them. Like
 -- `mentions`, this goes through every table in the tree, and it does not
@@ -1414,6 +1450,8 @@ local function call_on_the_spot(parser, body: {any}, start)
     parser:record_span(call.id, start)
     return call
 end
+
+StmtP.call_on_the_spot = call_on_the_spot
 
 -- "true" or "false" for a literal condition, which picks its branch up
 -- front, and nil for any other.
@@ -1510,48 +1548,51 @@ local function parse_clause_body(parser, close: string, into: {any}, as_expr: bo
     return into
 end
 
-local case_pattern_helpers = {
-    call_on_the_spot = call_on_the_spot,
-    return_one = return_one,
-}
-
--- The pattern, guard and `:` of a `case`. `case_colon_pos` marks the `:`
--- that ends it, so it is not read as a method call.
-local function parse_case_head(parser, match_var_name: string)
-    local condition, bindings, pat_has_variant, pat_is_catch_all =
-        CasePattern.parse_pattern_test(parser, match_var_name, case_pattern_helpers)
+-- The pattern, guard and `:` of a `case` that starts at `case_start`.
+-- `case_colon_pos` marks the `:` that ends it, so it is not read as a
+-- method call. Returns the condition, the locals the pattern binds and the
+-- case as the checker sees it.
+local function parse_case_head(parser, match_var_name: string, case_start)
+    local condition, bindings, pattern = CasePattern.parse_pattern_test(parser, match_var_name)
     local guarded = parser:check_word("if")
+    local case = { pattern = pattern, guarded = guarded, span = SpanM.new(case_start, parser:current_loc()) }
     if parser:match_word("if") then
         local guard = parse_expr(parser)
         for _, b in ipairs(bindings) do
             if b.__variant == "Local" and b.initializer != nil then
-                guard = substitute_expr(guard, b.name, b.initializer, b.id)
+                local found = false
+                guard, found = substitute_expr(guard, b.name, b.initializer, b.id)
+                if found then parser.match_pool:mark_used_in_guard(b.id) end
             end
         end
         condition = binary(condition, BinOp.And, guard)
     end
     parser:expect_symbol(":")
-    return condition, bindings, pat_has_variant, pat_is_catch_all, guarded
+    return condition, bindings, case
 end
 
--- `match` lowers to a `do` block holding the value in a local and an
--- `if` chain over the cases.
+-- `match` lowers to an `if true` block holding the value in a local and an
+-- `if` chain over the cases. The parser's `match_pool` keeps the cases for
+-- the checker.
 local function parse_match(parser, as_expr: boolean?)
     local match_start = parser:current_loc()
     parser:expect_word("match")
     local target_expr = parse_header_expr(parser)
+    local match_span = SpanM.new(match_start, parser:current_loc())
+    local match_cases, defaults = {}, {}
 
     local match_var_id = NodeId.next()
     local match_var_name = `__match_val_{match_var_id}`
 
     local cases = {}
     local default_body = nil
-    local has_variant, has_catch_all = false, false
     -- `match x { case ... }` closes with `}`, `match x case ... end` with `end`.
     local close = parser:open_block(nil)
 
     while not parser:at_block_end(close) and not parser:is_eof() do
+        local case_start = parser:current_loc()
         if parser:match_word("default") then
+            table.insert(defaults, SpanM.new(case_start, parser:current_loc()))
             parser:expect_symbol(":")
             default_body = parse_clause_body(parser, close, {}, as_expr)
         elseif parser:match_word("case") then
@@ -1559,16 +1600,15 @@ local function parse_match(parser, as_expr: boolean?)
                 and is_symbol_token(parser.tokens[parser.pos + 1], ":")
             if is_default then
                 parser.pos += 1
+                table.insert(defaults, SpanM.new(case_start, parser:current_loc()))
                 parser:expect_symbol(":")
                 default_body = parse_clause_body(parser, close, {}, as_expr)
             else
                 parser.case_colon_pos = find_case_colon(parser)
-                local ok, condition, bindings, pat_has_variant, pat_is_catch_all, guarded =
-                    parser:try(parse_case_head, parser, match_var_name)
+                local ok, condition, bindings, case = parser:try(parse_case_head, parser, match_var_name, case_start)
                 parser.case_colon_pos = nil
                 if not ok then parser:fail(condition) end
-                if pat_has_variant then has_variant = true end
-                if pat_is_catch_all and not guarded then has_catch_all = true end
+                table.insert(match_cases, case)
                 table.insert(cases, { condition = condition, body = parse_clause_body(parser, close, bindings, as_expr) })
             end
         else
@@ -1578,7 +1618,13 @@ local function parse_match(parser, as_expr: boolean?)
 
     parser:close_block(close)
 
-    -- A value no case fits raises an error when the cases are variants.
+    -- A value no case fits is a bug when the cases are variants of an enum,
+    -- so it raises an error instead of skipping the `match`.
+    local has_variant, has_catch_all = false, false
+    for _, case in ipairs(match_cases) do
+        if MatchingM.has_variant(case.pattern) then has_variant = true end
+        if not case.guarded and MatchingM.is_catch_all(case.pattern) then has_catch_all = true end
+    end
     if has_variant and default_body == nil and not has_catch_all then
         local message = binary(
             ExprM.string("no case matched value "),
@@ -1586,7 +1632,7 @@ local function parse_match(parser, as_expr: boolean?)
             Expr.Call(Expr.Variable("tostring", NodeId.next()), { Expr.Variable(match_var_name, NodeId.next()) }, NodeId.next())
         )
         local raise = Stmt.Expr(Expr.Call(Expr.Variable("error", NodeId.next()), { message }, NodeId.next()), NodeId.next())
-        parser:record_span(raise.id, match_start)
+        parser.span_pool:insert(raise.id, match_span)
         default_body = { raise }
     end
 
@@ -1603,6 +1649,7 @@ local function parse_match(parser, as_expr: boolean?)
     end
 
     local id = NodeId.next()
+    parser.match_pool:insert_match(id, { span = match_span, cases = match_cases, defaults = defaults })
     local outer_cond = ExprM.bool(true)
     local holder = Stmt.Local(match_var_name, true, false, nil, target_expr, NodeId.next())
     return StmtM.if_stmt(outer_cond, { holder, inner_if }, {}, nil, id)
@@ -1802,14 +1849,14 @@ parse_statement = function(parser)
         parser.top_level_stmt = top_level
         stmt = parse_struct(parser, struct_exported, struct_at)
     elseif is_enum_statement(parser) then
-        stmt = parse_enum(parser)
+        stmt = parse_enum(parser, false)
     elseif is_export_enum(parser) then
         parser.pos += 1
         if not top_level then
             local line = parser:peek().line
             parser:fail(`[line {line}] 'export enum' is only allowed at the top level of a file`)
         end
-        stmt = parse_enum(parser)
+        stmt = parse_enum(parser, true)
     elseif is_match_statement(parser) then
         stmt = parse_match(parser)
     elseif parser:check_keyword("do") then
@@ -1875,12 +1922,12 @@ parse_block_until_any = function(parser, end_words: {string}): {any}
 
         if parser.recovering then
             local stmt_start = parser.pos
-            local depth = parser.depth
+            local context = parser:context()
             local ok, stmt = parser:try(parse_statement, parser)
             if ok then
                 push_stmt(parser, stmt, block)
             else
-                parser.depth = depth
+                parser:restore_context(context)
                 parser:record_error_msg(stmt)
                 parser:synchronize_from(stmt_start, end_words)
             end

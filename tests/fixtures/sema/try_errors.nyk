@@ -1,0 +1,24 @@
+-- `?` returns from a function and ends its expression.
+local f, a = print, {}
+local x = f()?
+f()?
+print(`{f()?}`)
+local y = if a then f()? else 1
+local function g(b)
+    return b?[1]
+end
+local function h(b)
+    return b?(1)
+end
+local function i(b)
+    b? = 1
+end
+local function j(b)
+    b? += 1
+end
+local function k()
+    struct S { a = f()? }
+end
+local function l(b)
+    return b? ?
+end

@@ -1,0 +1,61 @@
+-- File header directives, ported from `src/directives.rs`: `--!name`
+-- comments before the first line of code.
+--
+-- The header is the run of blank and `--` comment lines at the top of a
+-- file. Each `--!` line in it names one or more directives, either one per
+-- line or as a comma list (`--!strict, importall`). A `--!` line after the
+-- first line of code is an ordinary comment.
+
+local DiagnosticsM = require("diagnostics/mod")
+
+local DirectivesM = {}
+
+-- The directives a file's header names: `import_all`, and `strict`, which
+-- is true for `--!strict`, false for `--!nonstrict` and nil when the
+-- project decides.
+export type Directives = {
+    import_all: boolean,
+    strict: boolean?,
+}
+
+-- Reads the directives in `source`'s header. A malformed directive gives
+-- nil, its line and the message instead.
+function DirectivesM.parse(source: string): (Directives?, int?, string?)
+    local found = { import_all = false, strict = nil }
+    for line_no, raw in ipairs(DiagnosticsM.lines(source)) do
+        local line = raw:trim()
+        if line != "" and line:sub(1, 2) != "--" then break end
+        if line:sub(1, 3) == "--!" then
+            -- `split(',')` keeps empty items, so a trailing comma is one.
+            for item in (line:sub(4) .. ","):gmatch("([^,]*),") do
+                -- `--!strict, importall` and `--!strict, --!importall` both
+                -- read.
+                local name = item:trim()
+                if name:sub(1, 3) == "--!" then name = name:sub(4):trim() end
+                if name == "importall" then
+                    found.import_all = true
+                elseif name == "strict" or name == "nonstrict" then
+                    local strict = name == "strict"
+                    if found.strict != nil and found.strict != strict then
+                        return nil, line_no, "'--!strict' and '--!nonstrict' contradict each other"
+                    end
+                    found.strict = strict
+                elseif name == "" then
+                    return nil, line_no, "empty directive after '--!'"
+                else
+                    return nil, line_no, `unknown directive '--!{name}' (known: importall, strict, nonstrict)`
+                end
+            end
+        end
+    end
+    return found
+end
+
+-- Whether the header asks for `--!importall`. A malformed header names
+-- nothing; the compiler reports it.
+function DirectivesM.has_import_all(source: string): boolean
+    local directives = DirectivesM.parse(source)
+    return directives != nil and directives.import_all
+end
+
+return DirectivesM

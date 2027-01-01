@@ -114,7 +114,8 @@ describe("errors", function()
     it("reports syntax errors with the chunk and position", function()
         local proto, err = CompilerM.compile_program("local = 1", "bad.nyk", "O1")
         expect(proto):toBe(nil)
-        expect(err:sub(1, 10)):toBe("bad.nyk:1:")
+        expect(err:sub(1, 15)):toBe("error[E0050]: e")
+        expect(err:find("--> bad.nyk:1:7", 1, true) != nil):toBe(true)
     end)
 
     it("reports a return of more values than fit in a frame", function()
@@ -133,7 +134,7 @@ end)
 
 describe("--!importall", function()
     local function imports(body: string): string
-        return ImportAllM.imports((CompilerM.parse(body, "test.nyk")))
+        return ImportAllM.imports(CompilerM.parse(body, "test.nyk").stmts)
     end
 
     it("must come before code", function()

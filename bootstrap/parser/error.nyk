@@ -1,8 +1,7 @@
 -- Parse errors and their diagnostics.
---
--- Rust's `to_diagnostic` is left out until the diagnostics module is ported.
 
 local _Lexer = require("lexer")
+local DiagnosticsM = require("diagnostics/mod")
 
 enum ErrorCode
     UnexpectedToken,
@@ -113,6 +112,21 @@ function ErrorMethods:to_string(): string
 end
 
 ErrorMethods.__tostring = ErrorMethods.to_string
+
+-- This error as a compiler diagnostic.
+function ErrorMethods:to_diagnostic()
+    local line = math.max(self.line, 1)
+    local col = math.max(self.col, 1)
+    local len = 1
+    if self.labels[1] != nil then len = math.max(self.labels[1].len, 1) end
+    local diag = DiagnosticsM.error(self.message)
+    :with_code(ErrorM.code_to_diag_code(self.code))
+    :with_label(DiagnosticsM.single_line(line, col, col + len), "syntax error")
+    if self.hint != nil then
+        diag = diag:with_help(self.hint)
+    end
+    return diag
+end
 
 local function contains(haystack: string, needle: string): boolean
     return haystack:find(needle, 1, true) != nil

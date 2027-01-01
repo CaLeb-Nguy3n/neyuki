@@ -1,0 +1,25 @@
+-- Every form of `defer` and `?` that compiles.
+local function open(name)
+    if name == "" then return Result.Err("no name") end
+    return Result.Ok({ name = name, close = function(self) print("close", self.name) end })
+end
+local function use(name, log)
+    local file = open(name)?
+    defer file:close()
+    defer log?.write("done")
+    defer log?:flush()
+    defer do
+        for i = 1, 3 do
+            if i == 2 then break end
+        end
+        print("block")
+    end
+    defer { print("braces") }
+    match file.name {
+        case n if Result.Ok(n == "b")?: print("guard", n)
+        default: print("other")
+    }
+    local text = if name == "b" then open(name)? else file
+    return Result.Ok(`{open(name)?} {(text?.name) ?? ""}`)
+end
+print(use("a", nil), use("b", nil), use("", nil))

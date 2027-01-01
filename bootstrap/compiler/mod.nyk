@@ -7,6 +7,12 @@
 -- for a type error still compiles here.
 
 local Parser = require("parser/mod")
+local ParseErrorM = require("parser/error")
+local SpanM = require("ast/span")
+local AttrM = require("ast/attr")
+local MatchingM = require("ast/matching")
+local DirectivesM = require("directives")
+local EmitterM = require("diagnostics/emitter")
 local NormalizeM = require("compiler/normalize")
 local ImportAllM = require("compiler/import_all")
 local FoldM = require("compiler/constant_fold")
@@ -22,41 +28,102 @@ local ProtoM = require("compiler/proto")
 
 local CompilerM = {}
 
-local function render_errors(chunk: string, errors: {any}): string
-    local lines = {}
-    for _, err in ipairs(errors) do
-        table.insert(lines, `{chunk}:{err.line}:{err.col}: {err.message}`)
+-- A parsed program: `stmts`, the line each node starts on (`lines`), and
+-- the parser's `spans`, `attributes` and `matches` pools.
+export type Parsed = {
+    stmts: {any},
+    lines: {[int]: int},
+    spans: any,
+    attributes: any,
+    matches: any,
+}
+
+-- `finalize_parsed_stmts`: reads the directives, checks the depth of the
+-- tree, normalizes it and adds the `--!importall` imports. Returns the
+-- statements, or nil, the line of the error and its message.
+local function finalize(stmts: {any}, source: string, spans, run_import_all: boolean)
+    local directives, line, err = DirectivesM.parse(source)
+    if directives == nil then return nil, line, err end
+    local sanity = NormalizeM.check_sanity(stmts)
+    if sanity != nil then return nil, 1, sanity end
+    stmts = NormalizeM.normalize(stmts)
+    if run_import_all and directives.import_all then
+        local imports = CompilerM.parse_source(ImportAllM.imports(stmts))
+        local program = imports.stmts
+        for _, stmt in ipairs(stmts) do
+            table.insert(program, stmt)
+        end
+        stmts = program
     end
-    return table.concat(lines, "\n")
+    return stmts
 end
 
--- Parses `source` into statements and their start lines, or returns nil
--- and the rendered syntax errors.
-function CompilerM.parse(source: string, chunk: string)
-    local ok, stmts, spans, _attrs, errors = pcall(function()
-        return Parser.new(source):parse_program_with_recovery()
+-- Rust's `parse`: parses without recovery and finalizes the statements.
+-- Returns a `Parsed`, or nil and the first error.
+function CompilerM.parse_source(source: string)
+    local parser = Parser.new(source)
+    local ok, stmts, spans = pcall(function()
+        return parser:parse_program()
+    end)
+    if not ok then return nil, tostring(stmts) end
+    if stmts == nil then return nil, spans end
+    local finalized, _line, err = finalize(stmts, source, spans, true)
+    if finalized == nil then return nil, err end
+    return {
+        stmts = finalized,
+        lines = spans:start_lines(),
+        spans = spans,
+        attributes = parser:take_attribute_pool(),
+        matches = parser:take_match_pool(),
+    }
+end
+
+-- Rust's `parse_with_recovery`: parses with statement- and block-level
+-- recovery, so every syntax error is found. Returns a `Parsed` with the
+-- syntax errors in `errors`.
+function CompilerM.parse_with_recovery(source: string)
+    local parser = Parser.new(source)
+    local ok, stmts, spans, attributes, errors = pcall(function()
+        return parser:parse_program_with_recovery()
     end)
     if not ok then
-        return nil, `{chunk}:1:1: {tostring(stmts)}`
+        return {
+            stmts = {},
+            lines = {},
+            spans = SpanM.pool(),
+            attributes = AttrM.pool(),
+            matches = MatchingM.pool(),
+            errors = { ParseErrorM.new(1, 1, tostring(stmts)) },
+        }
     end
-    if #errors == 0 then
-        local err = NormalizeM.check_sanity(stmts)
-        if err != nil then
-            return nil, `{chunk}:1:1: {err}`
+    local finalized, line, err = finalize(stmts, source, spans, #errors == 0)
+    if finalized == nil then
+        table.insert(errors, ParseErrorM.new(line, 1, err))
+    else
+        stmts = finalized
+    end
+    return {
+        stmts = stmts,
+        lines = spans:start_lines(),
+        spans = spans,
+        attributes = attributes,
+        matches = parser:take_match_pool(),
+        errors = errors,
+    }
+end
+
+-- Parses `source`. Returns a `Parsed`, or nil and the syntax errors
+-- rendered as a report for `chunk`.
+function CompilerM.parse(source: string, chunk: string)
+    local parsed = CompilerM.parse_with_recovery(source)
+    if #parsed.errors > 0 then
+        local diags = {}
+        for i, e in ipairs(parsed.errors) do
+            diags[i] = e:to_diagnostic()
         end
-        stmts = NormalizeM.normalize(stmts)
-        if ImportAllM.has_import_all(source) then
-            local program = Parser.new(ImportAllM.imports(stmts)):parse_program()
-            for _, stmt in ipairs(stmts) do
-                table.insert(program, stmt)
-            end
-            stmts = program
-        end
+        return nil, EmitterM.render_report(chunk, source, diags)
     end
-    if #errors > 0 then
-        return nil, render_errors(chunk, errors)
-    end
-    return stmts, spans:start_lines()
+    return parsed
 end
 
 -- Compiles parsed statements to a `Proto` at "O0" or "O1".
@@ -79,10 +146,10 @@ end
 -- Compiles `source` to a `Proto` whose source is `chunk`, or returns nil
 -- and an error message.
 function CompilerM.compile_program(source: string, chunk: string, opt_level: string)
-    local stmts, lines = CompilerM.parse(source, chunk)
-    if stmts == nil then return nil, lines end
-    local proto, err = CompilerM.lower(stmts, lines, opt_level)
-    if proto == nil then return nil, err end
+    local parsed, err = CompilerM.parse(source, chunk)
+    if parsed == nil then return nil, err end
+    local proto, lower_err = CompilerM.lower(parsed.stmts, parsed.lines, opt_level)
+    if proto == nil then return nil, lower_err end
     ProtoM.set_source(proto, chunk)
     return proto
 end
