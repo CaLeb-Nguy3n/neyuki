@@ -16,6 +16,10 @@
 //! - Operator result types match VM and `libnyk_rt` runtime semantics,
 //!   accounting for float promotion (`%`, `//`, negative integer `^`) and
 //!   table metamethods (`+`, `-`, `*`, `/`, `^`, unary `-`, `#`, `..`).
+//!
+//! `int` is an integer of any size: native code stores one that does not fit
+//! in 64 bits with the tag `TAG_BIGINT`, not `TAG_INT`. A backend that keeps
+//! an `int` local in an `i64` must check for both a big value and overflow.
 
 use std::collections::VecDeque;
 

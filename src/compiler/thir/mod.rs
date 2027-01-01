@@ -170,4 +170,86 @@ return z, x, r, f";
             }
         );
     }
+
+    fn binding_types(code: &str) -> impl Fn(&str) -> NeyukiType {
+        let stmts = compile_source(code).expect("syntax error");
+        let thir = lower_hir_to_thir(&lower_ast(&stmts, None, OptLevel::O0));
+        move |name| {
+            let binding = thir.bindings.iter().find(|b| b.name == name);
+            binding.expect("missing binding").ty.clone()
+        }
+    }
+
+    #[test]
+    fn test_thir_types_stay_small_when_a_variable_wraps_itself() {
+        // Each of these once doubled the type of the variable.
+        for (init, step, want) in [
+            (
+                "nil",
+                "v = { next = v, value = 1 }",
+                NeyukiType::Optional(Box::new(NeyukiType::Table)),
+            ),
+            ("{}", "v = { v }", NeyukiType::Table),
+            ("{}", "v = v or { next = v }", NeyukiType::Table),
+        ] {
+            let code = format!("local v = {init}\n{}", format!("{step}\n").repeat(200));
+            assert_eq!(binding_types(&code)("v"), want, "{step}");
+        }
+        let code = format!(
+            "local v = function() return 1 end\n{}",
+            "v = function() return v end\n".repeat(200)
+        );
+        assert!(matches!(
+            binding_types(&code)("v"),
+            NeyukiType::Function { return_type, .. } if *return_type == NeyukiType::Any
+        ));
+    }
+
+    #[test]
+    fn test_thir_variable_without_initializer_is_any_before_its_assignment() {
+        let ty = binding_types(
+            "\
+local cache
+local function get()
+  if cache then return cache end
+  return nil
+end
+cache = 5
+local v = get()
+local a, b = 1
+local function second() return b end
+b = 2
+local w = second()",
+        );
+        assert_eq!(ty("v"), NeyukiType::Any);
+        assert_eq!(ty("w"), NeyukiType::Any);
+        assert_eq!(ty("a"), NeyukiType::Int);
+    }
+
+    #[test]
+    fn test_thir_assignment_keeps_a_declared_type() {
+        let ty = binding_types(
+            "\
+local n: int = 0
+n = tonumber(\"3\")
+local m = n + 1
+local function f(p: string)
+  p = g()
+  local q = p
+end
+local o: int? = 5
+if o != nil then
+  local before = o
+  o = nil
+  local after = o
+end",
+        );
+        let optional_int = NeyukiType::Optional(Box::new(NeyukiType::Int));
+        assert_eq!(ty("n"), NeyukiType::Int);
+        assert_eq!(ty("m"), NeyukiType::Int);
+        assert_eq!(ty("q"), NeyukiType::String);
+        assert_eq!(ty("before"), NeyukiType::Int);
+        assert_eq!(ty("after"), optional_int);
+        assert_eq!(ty("o"), optional_int);
+    }
 }

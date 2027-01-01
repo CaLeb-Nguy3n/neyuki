@@ -62,7 +62,9 @@ impl ThirLowerer {
                 } else if let Some(init) = &lowered_init {
                     init.ty.clone()
                 } else {
-                    NeyukiType::Nil
+                    // Nil only until it is assigned, which code lowered
+                    // before the assignment may run after.
+                    NeyukiType::Any
                 };
                 let bkind = if *is_global {
                     BindingKind::Global
@@ -72,6 +74,9 @@ impl ThirLowerer {
                 let binding =
                     self.ctx
                         .alloc_binding(name.clone(), bkind, *is_const, effective_ty.clone());
+                if type_name.is_some() {
+                    self.ctx.declare_type(binding, effective_ty.clone());
+                }
                 ThirStmtKind::Local {
                     binding,
                     name: name.clone(),
@@ -93,23 +98,12 @@ impl ThirLowerer {
                 } else {
                     BindingKind::Local
                 };
-                let trailing_multi = lowered_inits.last().is_some_and(|e| {
-                    matches!(
-                        e.kind,
-                        ThirExprKind::Call { .. }
-                            | ThirExprKind::MethodCall { .. }
-                            | ThirExprKind::Vararg
-                    )
-                });
                 let mut bindings = Vec::with_capacity(names.len());
                 for (idx, name) in names.iter().enumerate() {
-                    let ty = if let Some(init) = lowered_inits.get(idx) {
-                        init.ty.clone()
-                    } else if trailing_multi {
-                        NeyukiType::Any
-                    } else {
-                        NeyukiType::Nil
-                    };
+                    let ty = lowered_inits
+                        .get(idx)
+                        .map(|e| e.ty.clone())
+                        .unwrap_or(NeyukiType::Any);
                     bindings.push(self.ctx.alloc_binding(name.clone(), bkind, *is_const, ty));
                 }
                 ThirStmtKind::LocalMany {
@@ -402,10 +396,13 @@ impl ThirLowerer {
             let binding = if p.variadic {
                 None
             } else {
-                Some(
+                let id =
                     self.ctx
-                        .alloc_binding(p.name.clone(), BindingKind::Param, false, ty.clone()),
-                )
+                        .alloc_binding(p.name.clone(), BindingKind::Param, false, ty.clone());
+                if p.type_name.is_some() {
+                    self.ctx.declare_type(id, ty.clone());
+                }
+                Some(id)
             };
             thir_params.push(ThirParam {
                 binding,
